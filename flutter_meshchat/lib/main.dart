@@ -1,0 +1,133 @@
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:tray_manager/tray_manager.dart';
+import 'package:window_manager/window_manager.dart';
+
+import 'core/theme/app_theme.dart';
+import 'state/app_controller.dart';
+import 'ui/screens/auth_screen.dart';
+import 'ui/screens/home_shell.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final controller = AppController();
+  await controller.initialize();
+
+  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    await windowManager.ensureInitialized();
+    const options = WindowOptions(
+      size: Size(1120, 740),
+      minimumSize: Size(640, 520),
+      title: 'MeshChat • Offline Wi-Fi Mesh',
+    );
+    await windowManager.waitUntilReadyToShow(options, () async {
+      await windowManager.show();
+      await windowManager.focus();
+    });
+    await windowManager.setPreventClose(true);
+  }
+
+  runApp(MeshChatRootApp(controller: controller));
+}
+
+class MeshChatRootApp extends StatefulWidget {
+  final AppController controller;
+  const MeshChatRootApp({super.key, required this.controller});
+
+  @override
+  State<MeshChatRootApp> createState() => _MeshChatRootAppState();
+}
+
+class _MeshChatRootAppState extends State<MeshChatRootApp>
+    with WidgetsBindingObserver, WindowListener, TrayListener {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.controller.addListener(_onChanged);
+    if (widget.controller.isDesktop) {
+      windowManager.addListener(this);
+      trayManager.addListener(this);
+      _initSystemTray();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.controller.removeListener(_onChanged);
+    if (widget.controller.isDesktop) {
+      windowManager.removeListener(this);
+      trayManager.removeListener(this);
+    }
+    super.dispose();
+  }
+
+  Future<void> _initSystemTray() async {
+    await trayManager.setToolTip('MeshChat • Offline Wi-Fi Mesh');
+    await trayManager.setContextMenu(
+      Menu(
+        items: [
+          MenuItem(key: 'show_window', label: 'Open MeshChat'),
+          MenuItem.separator(),
+          MenuItem(key: 'exit_app', label: 'Exit & Stop Mesh'),
+        ],
+      ),
+    );
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.setAppForeground(true);
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      widget.controller.setAppForeground(false);
+    }
+  }
+
+  @override
+  Future<void> onWindowClose() async {
+    if (widget.controller.settings.windowsMinimizeToTray) {
+      await windowManager.hide();
+    } else {
+      await widget.controller.meshEngine.stopMesh();
+      await windowManager.destroy();
+    }
+  }
+
+  @override
+  Future<void> onTrayIconMouseDown() async {
+    await windowManager.show();
+    await windowManager.focus();
+  }
+
+  @override
+  Future<void> onTrayMenuItemClick(MenuItem menuItem) async {
+    if (menuItem.key == 'show_window') {
+      await windowManager.show();
+      await windowManager.focus();
+    } else if (menuItem.key == 'exit_app') {
+      await widget.controller.meshEngine.stopMesh();
+      await windowManager.destroy();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'MeshChat',
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.light(),
+      darkTheme: AppTheme.dark(),
+      themeMode: widget.controller.themeMode,
+      home: widget.controller.account == null
+          ? AuthScreen(controller: widget.controller)
+          : HomeShell(controller: widget.controller),
+    );
+  }
+}

@@ -1,0 +1,310 @@
+import 'dart:io';
+import 'package:flutter/material.dart';
+
+import '../core/crypto/crypto_service.dart';
+import '../core/db/local_database.dart';
+import '../models/mesh_models.dart';
+import '../network/platform_bridge.dart';
+import '../network/voice_call_engine.dart';
+import '../network/wifi_mesh_engine.dart';
+
+class AppController extends ChangeNotifier {
+  final LocalDatabase db = LocalDatabase();
+  late final VoiceCallEngine voiceCallEngine;
+  late final WifiMeshEngine meshEngine;
+
+  LocalAccount? _account;
+  UserMeshSettings _settings = const UserMeshSettings();
+  List<PeerContact> _peers = [];
+  List<ChatMessage> _activeMessages = [];
+  String? _selectedPeerUsername;
+  String? _authError;
+  bool _isBusy = false;
+  bool _isForeground = true;
+  bool _hasPermissions = true;
+
+  AppController() {
+    voiceCallEngine = VoiceCallEngine()..addListener(notifyListeners);
+    meshEngine = WifiMeshEngine(db: db, voiceCallEngine: voiceCallEngine)
+      ..addListener(notifyListeners);
+    meshEngine.onPeersUpdated = _reloadPeers;
+    meshEngine.onMessagesUpdated = (peer) {
+      if (_selectedPeerUsername == peer) {
+        _reloadMessages(peer);
+      }
+    };
+  }
+
+  LocalAccount? get account => _account;
+  UserMeshSettings get settings => _settings;
+  List<PeerContact> get peers => _peers;
+  List<PeerContact> get friends => _peers.where((p) => p.isFriend).toList();
+  List<ChatMessage> get activeMessages => _activeMessages;
+  String? get selectedPeerUsername => _selectedPeerUsername;
+  String? get authError => _authError;
+  bool get isBusy => _isBusy;
+  bool get hasPermissions => _hasPermissions;
+
+  PeerContact? get selectedPeer {
+    if (_selectedPeerUsername == null) return null;
+    for (final p in _peers) {
+      if (p.username == _selectedPeerUsername) return p;
+    }
+    return null;
+  }
+
+  ThemeMode get themeMode {
+    switch (_settings.themeOption) {
+      case AppThemeOption.light:
+        return ThemeMode.light;
+      case AppThemeOption.dark:
+        return ThemeMode.dark;
+      case AppThemeOption.system:
+        return ThemeMode.system;
+    }
+  }
+
+  Future<void> initialize() async {
+    await _loadSettings();
+    final activeUsername = await db.getSetting('active_username');
+    if (activeUsername != null && activeUsername.isNotEmpty) {
+      _account = await db.getAccount(activeUsername);
+    }
+    _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
+    if (_account != null) {
+      await _reloadPeers();
+      await meshEngine.syncState(
+        account: _account,
+        settings: _settings,
+        isForeground: _isForeground,
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> requestPermissions() async {
+    _hasPermissions = await PlatformBridge.requestWifiMeshPermissions();
+    await meshEngine.syncState(
+      account: _account,
+      settings: _settings,
+      isForeground: _isForeground,
+    );
+    notifyListeners();
+  }
+
+  Future<void> setAppForeground(bool foreground) async {
+    _isForeground = foreground;
+    await meshEngine.syncState(
+      account: _account,
+      settings: _settings,
+      isForeground: foreground,
+    );
+  }
+
+  Future<void> register({
+    required String displayName,
+    required String username,
+    required String password,
+  }) async {
+    final cleanUser = username.trim().toLowerCase().replaceAll(' ', '');
+    final cleanName = displayName.trim();
+    if (cleanName.isEmpty || cleanUser.length < 3 || password.length < 4) {
+      _authError = 'Enter display name, @username (3+ chars), password (4+ chars).';
+      notifyListeners();
+      return;
+    }
+
+    _isBusy = true;
+    _authError = null;
+    notifyListeners();
+
+    final existing = await db.getAccount(cleanUser);
+    if (existing != null) {
+      _isBusy = false;
+      _authError = 'Username @$cleanUser already exists on this device.';
+      notifyListeners();
+      return;
+    }
+
+    final salt = CryptoService.generateSaltBase64();
+    final hash = await CryptoService.hashPassword(password, salt);
+    final keys = await CryptoService.generateEcKeyPair();
+    final account = LocalAccount(
+      username: cleanUser,
+      displayName: cleanName,
+      passwordHash: hash,
+      passwordSalt: salt,
+      publicKeyBase64: keys.publicKeyBase64,
+      privateKeyJson: keys.privateKeyJson,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    await db.saveAccount(account);
+    await db.setSetting('active_username', account.username);
+    _account = account;
+    _isBusy = false;
+    await _reloadPeers();
+    await meshEngine.syncState(
+      account: _account,
+      settings: _settings,
+      isForeground: _isForeground,
+    );
+    notifyListeners();
+  }
+
+  Future<void> login({
+    required String username,
+    required String password,
+  }) async {
+    final cleanUser = username.trim().toLowerCase().replaceAll(' ', '');
+    _isBusy = true;
+    _authError = null;
+    notifyListeners();
+
+    final existing = await db.getAccount(cleanUser);
+    if (existing == null ||
+        !await CryptoService.verifyPassword(
+          password,
+          existing.passwordSalt,
+          existing.passwordHash,
+        )) {
+      _isBusy = false;
+      _authError = 'Invalid offline credentials for @$cleanUser.';
+      notifyListeners();
+      return;
+    }
+
+    await db.setSetting('active_username', existing.username);
+    _account = existing;
+    _isBusy = false;
+    await _reloadPeers();
+    await meshEngine.syncState(
+      account: _account,
+      settings: _settings,
+      isForeground: _isForeground,
+    );
+    notifyListeners();
+  }
+
+  Future<void> updateDisplayName(String newName) async {
+    final current = _account;
+    final clean = newName.trim();
+    if (current == null || clean.isEmpty) return;
+    final updated = current.copyWith(displayName: clean);
+    await db.saveAccount(updated);
+    _account = updated;
+    await meshEngine.syncState(
+      account: _account,
+      settings: _settings,
+      isForeground: _isForeground,
+    );
+    notifyListeners();
+  }
+
+  Future<void> logout() async {
+    await db.setSetting('active_username', '');
+    _account = null;
+    _peers = [];
+    _activeMessages = [];
+    _selectedPeerUsername = null;
+    await meshEngine.stopMesh();
+    notifyListeners();
+  }
+
+  Future<void> openChat(String peerUsername) async {
+    _selectedPeerUsername = peerUsername;
+    meshEngine.setActiveChatPeer(peerUsername);
+    if (_account != null) {
+      await db.clearUnread(_account!.username, peerUsername);
+      await _reloadPeers();
+      await _reloadMessages(peerUsername);
+    }
+    notifyListeners();
+  }
+
+  void closeChat() {
+    _selectedPeerUsername = null;
+    meshEngine.setActiveChatPeer(null);
+    notifyListeners();
+  }
+
+  Future<void> addFriendAndOpen(PeerContact peer) async {
+    if (_account == null) return;
+    await db.upsertPeer(
+      PeerContact(
+        ownerUsername: _account!.username,
+        username: peer.username,
+        displayName: peer.displayName,
+        publicKeyBase64: peer.publicKeyBase64,
+        isFriend: true,
+        reachability: peer.reachability,
+        hopCount: peer.hopCount,
+        viaPeerName: peer.viaPeerName,
+        lastIpAddress: peer.lastIpAddress,
+        deviceAddress: peer.deviceAddress,
+        lastMessagePreview: peer.lastMessagePreview,
+        lastSeenMs: peer.lastSeenMs,
+      ),
+    );
+    await _reloadPeers();
+    await openChat(peer.username);
+  }
+
+  Future<void> updateSettings(UserMeshSettings updated) async {
+    _settings = updated;
+    await db.setSetting('theme_option', updated.themeOption.name);
+    await db.setSetting(
+      'mesh_extender_enabled',
+      updated.meshExtenderEnabled.toString(),
+    );
+    await db.setSetting('hop_limit', updated.hopLimit.toString());
+    await db.setSetting(
+      'background_running_enabled',
+      updated.backgroundRunningEnabled.toString(),
+    );
+    await db.setSetting(
+      'windows_minimize_to_tray',
+      updated.windowsMinimizeToTray.toString(),
+    );
+
+    await meshEngine.syncState(
+      account: _account,
+      settings: _settings,
+      isForeground: _isForeground,
+    );
+    notifyListeners();
+  }
+
+  Future<void> _loadSettings() async {
+    final themeStr = await db.getSetting('theme_option');
+    final extStr = await db.getSetting('mesh_extender_enabled');
+    final hopStr = await db.getSetting('hop_limit');
+    final bgStr = await db.getSetting('background_running_enabled');
+    final trayStr = await db.getSetting('windows_minimize_to_tray');
+
+    _settings = UserMeshSettings(
+      themeOption: AppThemeOption.values.firstWhere(
+        (e) => e.name == themeStr,
+        orElse: () => AppThemeOption.system,
+      ),
+      meshExtenderEnabled: extStr == null ? true : extStr == 'true',
+      hopLimit: int.tryParse(hopStr ?? '5') ?? 5,
+      backgroundRunningEnabled: bgStr == null ? true : bgStr == 'true',
+      windowsMinimizeToTray: trayStr == null ? true : trayStr == 'true',
+    );
+  }
+
+  Future<void> _reloadPeers() async {
+    if (_account == null) return;
+    _peers = await db.getPeers(_account!.username);
+    notifyListeners();
+  }
+
+  Future<void> _reloadMessages(String peerUsername) async {
+    if (_account == null) return;
+    _activeMessages = await db.getMessages(_account!.username, peerUsername);
+    notifyListeners();
+  }
+
+  bool get isDesktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+}

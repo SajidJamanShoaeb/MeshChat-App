@@ -1,0 +1,222 @@
+import 'dart:io';
+import 'package:flutter/material.dart';
+import '../../models/mesh_models.dart';
+import '../../network/platform_bridge.dart';
+import '../../state/app_controller.dart';
+
+class SettingsScreen extends StatefulWidget {
+  final AppController controller;
+  const SettingsScreen({super.key, required this.controller});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  late final TextEditingController _nameCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(
+      text: widget.controller.account?.displayName ?? '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.controller;
+    final settings = ctrl.settings;
+    final account = ctrl.account;
+    final theme = Theme.of(context);
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Offline Profile (@${account?.username ?? ""})',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _nameCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Broadcast Display Name',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    FilledButton(
+                      onPressed: () => ctrl.updateDisplayName(_nameCtrl.text),
+                      child: const Text('Save'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Meshtastic Wi-Fi Signal Extender',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Mesh Extender / Repeater Mode'),
+                  subtitle: Text(
+                    settings.meshExtenderEnabled
+                        ? 'ON: Automatically relays encrypted multi-hop packets for nearby users.'
+                        : 'OFF: Direct chats only — saves battery & CPU.',
+                  ),
+                  value: settings.meshExtenderEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(meshExtenderEnabled: v),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text('Max HopCount TTL: ${settings.hopLimit} hops'),
+                Slider(
+                  min: 1,
+                  max: 7,
+                  divisions: 6,
+                  label: '${settings.hopLimit} hops',
+                  value: settings.hopLimit.toDouble(),
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(hopLimit: v.round()),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Background Running & OS Power Control',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                if (Platform.isAndroid) ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Background Foreground Service'),
+                    subtitle: const Text(
+                      'When OFF, all Wi-Fi Direct/mDNS sockets and relay listeners stop when minimized.',
+                    ),
+                    value: settings.backgroundRunningEnabled,
+                    onChanged: (v) => ctrl.updateSettings(
+                      settings.copyWith(backgroundRunningEnabled: v),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: PlatformBridge.requestIgnoreBatteryOptimizations,
+                    icon: const Icon(Icons.battery_saver),
+                    label: const Text('Allow Unrestricted Background Battery'),
+                  ),
+                ] else ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Minimize to Windows System Tray'),
+                    subtitle: const Text(
+                      'Keep Windows PC running as a Mesh Repeater in tray; turn OFF to exit on window close.',
+                    ),
+                    value: settings.windowsMinimizeToTray,
+                    onChanged: (v) => ctrl.updateSettings(
+                      settings.copyWith(windowsMinimizeToTray: v),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Appearance (Material Design 3)',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<AppThemeOption>(
+                  segments: const [
+                    ButtonSegment(
+                      value: AppThemeOption.system,
+                      label: Text('System'),
+                      icon: Icon(Icons.brightness_auto),
+                    ),
+                    ButtonSegment(
+                      value: AppThemeOption.light,
+                      label: Text('Light'),
+                      icon: Icon(Icons.light_mode),
+                    ),
+                    ButtonSegment(
+                      value: AppThemeOption.dark,
+                      label: Text('Dark'),
+                      icon: Icon(Icons.dark_mode),
+                    ),
+                  ],
+                  selected: {settings.themeOption},
+                  onSelectionChanged: (sel) => ctrl.updateSettings(
+                    settings.copyWith(themeOption: sel.first),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            foregroundColor: theme.colorScheme.error,
+          ),
+          onPressed: ctrl.logout,
+          icon: const Icon(Icons.logout),
+          label: const Text('Log Out & Disconnect Wi-Fi Mesh'),
+        ),
+      ],
+    );
+  }
+}

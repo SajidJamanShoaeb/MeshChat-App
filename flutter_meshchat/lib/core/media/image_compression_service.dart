@@ -1,0 +1,59 @@
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:image/image.dart' as img;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+class CompressedImageResult {
+  final Uint8List jpegBytes;
+  final String localPath;
+
+  const CompressedImageResult({
+    required this.jpegBytes,
+    required this.localPath,
+  });
+}
+
+class ImageCompressionService {
+  static Future<CompressedImageResult?> compressAndSave({
+    required String sourcePath,
+    required String messageId,
+  }) async {
+    final rawBytes = await File(sourcePath).readAsBytes();
+    final decoded = img.decodeImage(rawBytes);
+    if (decoded == null) return null;
+
+    final resized = decoded.width > 960 || decoded.height > 960
+        ? img.copyResize(
+            decoded,
+            width: decoded.width >= decoded.height ? 960 : null,
+            height: decoded.height > decoded.width ? 960 : null,
+          )
+        : decoded;
+
+    var quality = 78;
+    var jpeg = Uint8List.fromList(img.encodeJpg(resized, quality: quality));
+    while (jpeg.length > 380000 && quality > 35) {
+      quality -= 12;
+      jpeg = Uint8List.fromList(img.encodeJpg(resized, quality: quality));
+    }
+
+    final savedPath = await saveIncomingBytes(messageId: messageId, bytes: jpeg);
+    return CompressedImageResult(jpegBytes: jpeg, localPath: savedPath);
+  }
+
+  static Future<String> saveIncomingBytes({
+    required String messageId,
+    required Uint8List bytes,
+  }) async {
+    final baseDir = await getApplicationDocumentsDirectory();
+    final mediaDir = Directory(p.join(baseDir.path, 'chat_media'));
+    if (!await mediaDir.exists()) {
+      await mediaDir.create(recursive: true);
+    }
+    final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    final filePath = p.join(mediaDir.path, 'img_$sanitizedId.jpg');
+    await File(filePath).writeAsBytes(bytes, flush: true);
+    return filePath;
+  }
+}

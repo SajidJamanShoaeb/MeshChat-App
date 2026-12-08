@@ -1,0 +1,136 @@
+import 'package:flutter/material.dart';
+import '../../state/app_controller.dart';
+
+class MeshMonitorScreen extends StatelessWidget {
+  final AppController controller;
+  const MeshMonitorScreen({super.key, required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final engine = controller.meshEngine;
+    final discovered = engine.discoveredPeers;
+    final routes = engine.activeRoutes;
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      engine.isRunning ? Icons.hub : Icons.hub_outlined,
+                      color: theme.colorScheme.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        engine.statusBanner,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: engine.manualScanBurst,
+                      icon: const Icon(Icons.radar),
+                      label: const Text('Scan'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
+                  'Routes: ${routes.length}  •  '
+                  'Packets Relayed: ${engine.packetsRelayed}',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Text('Discovered Pre-Connect Wi-Fi Nodes', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        if (discovered.isEmpty)
+          const Card(
+            child: ListTile(
+              leading: Icon(Icons.wifi_find),
+              title: Text('Scanning DNS-SD, mDNS (_meshchat._tcp) & Hotspot UDP...'),
+            ),
+          )
+        else
+          ...discovered.map(
+            (d) => Card(
+              child: ListTile(
+                leading: const Icon(Icons.wifi),
+                title: Text('${d.displayName} (@${d.username})'),
+                subtitle: Text('${d.transportLabel} • ${d.address}:${d.tcpPort}'),
+                trailing: FilledButton.tonal(
+                  onPressed: () =>
+                      engine.connectToDiscoveredPeer(d.address, port: d.tcpPort),
+                  child: const Text('Connect'),
+                ),
+              ),
+            ),
+          ),
+        const SizedBox(height: 14),
+        Text('Meshtastic Multi-Hop Routing Table', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        if (routes.isEmpty)
+          const Card(
+            child: ListTile(
+              leading: Icon(Icons.route),
+              title: Text('No active mesh routes yet'),
+            ),
+          )
+        else
+          ...routes.map(
+            (r) => Card(
+              child: ListTile(
+                leading: Icon(r.isDirect ? Icons.link : Icons.alt_route),
+                title: Text('${r.displayName} (@${r.peerId})'),
+                subtitle: Text(
+                  r.isDirect
+                      ? 'Direct Wi-Fi Link • 1 hop'
+                      : 'Mesh Relay via ${r.viaNodeName ?? "node"} • ${r.hopCount} hops',
+                ),
+              ),
+            ),
+          ),
+        const SizedBox(height: 14),
+        Text('Live Mesh Telemetry Feed', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: engine.recentEvents.isEmpty
+                ? const Text('No events recorded yet.')
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: engine.recentEvents
+                        .take(15)
+                        .map(
+                          (e) => Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Text(
+                              e,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                        )
+                        .toList(),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+}
