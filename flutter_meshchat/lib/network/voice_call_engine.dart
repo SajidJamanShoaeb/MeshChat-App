@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
-import 'package:record/record.dart';
 
 import '../models/mesh_models.dart';
 import 'platform_bridge.dart';
@@ -17,7 +15,6 @@ class VoiceCallEngine extends ChangeNotifier {
   VoiceCallState get state => _state;
 
   RawDatagramSocket? _udpSocket;
-  AudioRecorder? _recorder;
   StreamSubscription<Uint8List>? _micSub;
   Timer? _durationTimer;
   int _seq = 0;
@@ -118,9 +115,7 @@ class VoiceCallEngine extends ChangeNotifier {
     _durationTimer = null;
     await _micSub?.cancel();
     _micSub = null;
-    await _recorder?.stop();
-    await _recorder?.dispose();
-    _recorder = null;
+    await PlatformBridge.stopMic();
 
     _udpSocket?.close();
     _udpSocket = null;
@@ -170,24 +165,14 @@ class VoiceCallEngine extends ChangeNotifier {
       return;
     }
 
-    _recorder = AudioRecorder();
-    final stream = await _recorder!.startStream(
-      const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        sampleRate: sampleRate,
-        numChannels: 1,
-      ),
-    );
-
-    _micSub = stream.listen((pcmBytes) {
+    _micSub = PlatformBridge.micPcmStream().listen((pcmBytes) {
       if (_state.phase != VoiceCallPhase.active) return;
       final targetIp = _state.peerIp;
       final socket = _udpSocket;
       if (targetIp == null || socket == null) return;
 
-      final payload = _state.isMuted
-          ? Uint8List(pcmBytes.length)
-          : pcmBytes;
+      final payload =
+          _state.isMuted ? Uint8List(pcmBytes.length) : pcmBytes;
       final frame = Uint8List(_headerBytes + payload.length);
       final bd = ByteData.sublistView(frame, 0, _headerBytes);
       bd.setInt32(0, _voiceMagic, Endian.big);
@@ -197,9 +182,9 @@ class VoiceCallEngine extends ChangeNotifier {
       try {
         socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
         _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
-      } catch (_) {
-        // Ignore transient UDP socket errors
-      }
+      } catch (_) {}
     });
+
+    await PlatformBridge.startMic(sampleRate: sampleRate);
   }
 }

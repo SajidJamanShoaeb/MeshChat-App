@@ -9,7 +9,9 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
@@ -26,10 +28,12 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
 
     private var eventSink: EventChannel.EventSink? = null
+    private var micEventSink: EventChannel.EventSink? = null
     private var wifiP2pManager: WifiP2pManager? = null
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var localServiceInfo: WifiP2pDnsSdServiceInfo? = null
@@ -37,6 +41,9 @@ class MainActivity : FlutterActivity() {
     private var receiverRegistered = false
     private var multicastLock: WifiManager.MulticastLock? = null
     private var audioTrack: AudioTrack? = null
+    private var audioRecord: AudioRecord? = null
+    private val micRunning = AtomicBoolean(false)
+    private var micThread: Thread? = null
 
     private val p2pReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -86,6 +93,17 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     eventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/audio_mic")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    micEventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    micEventSink = null
                 }
             })
 
@@ -192,9 +210,75 @@ class MainActivity : FlutterActivity() {
                         stopAudioTrack()
                         result.success(true)
                     }
+                    "startMic" -> {
+                        val sampleRate = call.argument<Int>("sampleRate") ?: 16000
+                        startAudioRecord(sampleRate)
+                        result.success(true)
+                    }
+                    "stopMic" -> {
+                        stopAudioRecord()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioRecord(sampleRate: Int) {
+        stopAudioRecord()
+        val frameBytes = 640
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(frameBytes * 2)
+
+        val rec = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf
+            )
+        }.getOrNull() ?: return
+
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            return
+        }
+
+        audioRecord = rec
+        micRunning.set(true)
+        rec.startRecording()
+
+        micThread = Thread {
+            val buf = ByteArray(frameBytes)
+            while (micRunning.get()) {
+                val read = rec.read(buf, 0, buf.size)
+                if (read > 0) {
+                    val copy = buf.copyOf(read)
+                    runOnUiThread {
+                        micEventSink?.success(copy)
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopAudioRecord() {
+        micRunning.set(false)
+        runCatching { micThread?.join(300) }
+        micThread = null
+        runCatching {
+            audioRecord?.stop()
+            audioRecord?.release()
+        }
+        audioRecord = null
     }
 
     private fun initWifiP2p() {
@@ -398,6 +482,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        stopAudioRecord()
         stopAudioTrack()
         if (multicastLock?.isHeld == true) {
             runCatching { multicastLock?.release() }

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:bonsoir/bonsoir.dart';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
@@ -282,8 +281,11 @@ class WifiMeshEngine extends ChangeNotifier {
 
       _bonsoirDiscovery = BonsoirDiscovery(type: mdnsServiceType);
       await _bonsoirDiscovery!.ready;
-      _bonsoirDiscovery!.eventStream?.listen((event) {
-        if (event.type == BonsoirDiscoveryEventType.discoveryServiceResolved) {
+      _bonsoirDiscovery!.eventStream?.listen((event) async {
+        if (event.type == BonsoirDiscoveryEventType.discoveryServiceFound) {
+          await event.service?.resolve(_bonsoirDiscovery!.serviceResolver);
+        } else if (event.type ==
+            BonsoirDiscoveryEventType.discoveryServiceResolved) {
           final resolved = event.service as ResolvedBonsoirService?;
           final host = resolved?.host;
           final attrs = resolved?.attributes ?? {};

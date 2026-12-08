@@ -25,7 +25,7 @@ class EncryptedPayload {
 
 class CryptoService {
   static final _random = Random.secure();
-  static final _ecdh = Ecdh.p256(lengthBits: 256);
+  static final _ecdh = Ecdh.p256(length: 32);
   static final _aesGcm = AesGcm.with256bits();
   static final _pbkdf2 = Pbkdf2(
     macAlgorithm: Hmac.sha256(),

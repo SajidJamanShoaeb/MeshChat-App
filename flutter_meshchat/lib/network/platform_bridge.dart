@@ -7,6 +7,7 @@ class PlatformBridge {
   static const _wifiEvents = EventChannel('meshchat/wifi_p2p_events');
   static const _serviceChannel = MethodChannel('meshchat/service');
   static const _audioChannel = MethodChannel('meshchat/audio_player');
+  static const _micEvents = EventChannel('meshchat/audio_mic');
 
   static Stream<Map<dynamic, dynamic>> wifiEventsStream() {
     if (!Platform.isAndroid) return const Stream.empty();
@@ -122,6 +123,21 @@ class PlatformBridge {
     }
     final res = await _serviceChannel.invokeMethod<Map>('getBatteryTelemetry');
     return res?.cast<String, dynamic>() ?? const {};
+  }
+
+  static Stream<Uint8List> micPcmStream() {
+    return _micEvents
+        .receiveBroadcastStream()
+        .where((event) => event is Uint8List)
+        .cast<Uint8List>();
+  }
+
+  static Future<void> startMic({int sampleRate = 16000}) async {
+    await _audioChannel.invokeMethod('startMic', {'sampleRate': sampleRate});
+  }
+
+  static Future<void> stopMic() async {
+    await _audioChannel.invokeMethod('stopMic');
   }
 
   static Future<void> startAudioPlayer({int sampleRate = 16000}) async {

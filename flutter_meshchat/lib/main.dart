@@ -69,7 +69,6 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
       Menu(
         items: [
           MenuItem(key: 'show_window', label: 'Open MeshChat'),
-          MenuItem.separator(),
           MenuItem(key: 'exit_app', label: 'Exit & Stop Mesh'),
         ],
       ),

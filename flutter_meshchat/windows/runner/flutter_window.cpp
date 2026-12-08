@@ -90,7 +90,10 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window, UINT const message,
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() { StopWaveOut(); }
+FlutterWindow::~FlutterWindow() {
+  StopWaveIn();
+  StopWaveOut();
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -115,6 +118,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  StopWaveIn();
   StopWaveOut();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -125,6 +129,10 @@ void FlutterWindow::OnDestroy() {
 LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                                       WPARAM const wparam,
                                       LPARAM const lparam) noexcept {
+  if (message == kWmMicData) {
+    DrainMicQueueToFlutter();
+    return 0;
+  }
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam, lparam);
@@ -136,23 +144,47 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 }
 
 void FlutterWindow::SetupAudioChannel() {
-  audio_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
-      flutter_controller_->engine()->messenger(), "meshchat/audio_player",
-      &flutter::StandardMethodCodec::GetInstance());
+  mic_event_channel_ =
+      std::make_unique<flutter::EventChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "meshchat/audio_mic",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  auto handler = std::make_unique<
+      flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
+      [this](const flutter::EncodableValue* arguments,
+             std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events)
+          -> std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> {
+        std::lock_guard<std::mutex> lock(mic_mutex_);
+        mic_sink_ = std::move(events);
+        return nullptr;
+      },
+      [this](const flutter::EncodableValue* arguments)
+          -> std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> {
+        std::lock_guard<std::mutex> lock(mic_mutex_);
+        mic_sink_.reset();
+        return nullptr;
+      });
+  mic_event_channel_->SetStreamHandler(std::move(handler));
+
+  audio_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "meshchat/audio_player",
+          &flutter::StandardMethodCodec::GetInstance());
 
   audio_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-        if (call.method_name() == "start") {
-          int sample_rate = 16000;
-          if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
-            auto it = args->find(flutter::EncodableValue("sampleRate"));
-            if (it != args->end()) {
-              if (const auto* val = std::get_if<int>(&it->second)) {
-                sample_rate = *val;
-              }
+        int sample_rate = 16000;
+        if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+          auto it = args->find(flutter::EncodableValue("sampleRate"));
+          if (it != args->end()) {
+            if (const auto* val32 = std::get_if<int32_t>(&it->second)) {
+              sample_rate = *val32;
             }
           }
+        }
+
+        if (call.method_name() == "start") {
           StartWaveOut(sample_rate);
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "writePcm") {
@@ -170,10 +202,110 @@ void FlutterWindow::SetupAudioChannel() {
         } else if (call.method_name() == "stop") {
           StopWaveOut();
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "startMic") {
+          StartWaveIn(sample_rate);
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "stopMic") {
+          StopWaveIn();
+          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }
       });
+}
+
+void CALLBACK FlutterWindow::WaveInProc(HWAVEIN hwi, UINT uMsg,
+                                        DWORD_PTR dwInstance,
+                                        DWORD_PTR dwParam1,
+                                        DWORD_PTR dwParam2) {
+  if (uMsg != WIM_DATA) return;
+  auto* self = reinterpret_cast<FlutterWindow*>(dwInstance);
+  auto* hdr = reinterpret_cast<WAVEHDR*>(dwParam1);
+  if (!self || !hdr || !self->mic_active_.load()) return;
+
+  if (hdr->dwBytesRecorded > 0) {
+    std::vector<uint8_t> pcm(
+        reinterpret_cast<uint8_t*>(hdr->lpData),
+        reinterpret_cast<uint8_t*>(hdr->lpData) + hdr->dwBytesRecorded);
+    {
+      std::lock_guard<std::mutex> lock(self->mic_mutex_);
+      if (self->mic_pcm_queue_.size() < 32) {
+        self->mic_pcm_queue_.push(std::move(pcm));
+      }
+    }
+    HWND hwnd = self->GetHandle();
+    if (hwnd) {
+      PostMessage(hwnd, kWmMicData, 0, 0);
+    }
+  }
+  if (self->mic_active_.load()) {
+    waveInAddBuffer(hwi, hdr, sizeof(WAVEHDR));
+  }
+}
+
+void FlutterWindow::StartWaveIn(int sample_rate) {
+  StopWaveIn();
+  std::lock_guard<std::mutex> lock(mic_mutex_);
+
+  WAVEFORMATEX wfx = {};
+  wfx.wFormatTag = WAVE_FORMAT_PCM;
+  wfx.nChannels = 1;
+  wfx.nSamplesPerSec = static_cast<DWORD>(sample_rate);
+  wfx.wBitsPerSample = 16;
+  wfx.nBlockAlign = (wfx.nChannels * wfx.wBitsPerSample) / 8;
+  wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+  if (waveInOpen(&wave_in_, WAVE_MAPPER, &wfx,
+                 reinterpret_cast<DWORD_PTR>(&FlutterWindow::WaveInProc),
+                 reinterpret_cast<DWORD_PTR>(this),
+                 CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+    wave_in_ = nullptr;
+    return;
+  }
+
+  constexpr DWORD kFrameBytes = 640;
+  for (int i = 0; i < 4; ++i) {
+    auto* hdr = new WAVEHDR();
+    std::memset(hdr, 0, sizeof(WAVEHDR));
+    hdr->lpData = new char[kFrameBytes];
+    hdr->dwBufferLength = kFrameBytes;
+    waveInPrepareHeader(wave_in_, hdr, sizeof(WAVEHDR));
+    waveInAddBuffer(wave_in_, hdr, sizeof(WAVEHDR));
+    mic_headers_.push_back(hdr);
+  }
+  mic_active_.store(true);
+  waveInStart(wave_in_);
+}
+
+void FlutterWindow::StopWaveIn() {
+  mic_active_.store(false);
+  std::lock_guard<std::mutex> lock(mic_mutex_);
+  if (wave_in_) {
+    waveInStop(wave_in_);
+    waveInReset(wave_in_);
+    for (WAVEHDR* hdr : mic_headers_) {
+      waveInUnprepareHeader(wave_in_, hdr, sizeof(WAVEHDR));
+      delete[] hdr->lpData;
+      delete hdr;
+    }
+    mic_headers_.clear();
+    waveInClose(wave_in_);
+    wave_in_ = nullptr;
+  }
+  while (!mic_pcm_queue_.empty()) {
+    mic_pcm_queue_.pop();
+  }
+}
+
+void FlutterWindow::DrainMicQueueToFlutter() {
+  std::queue<std::vector<uint8_t>> local;
+  std::lock_guard<std::mutex> lock(mic_mutex_);
+  if (!mic_sink_) return;
+  local.swap(mic_pcm_queue_);
+  while (!local.empty()) {
+    mic_sink_->Success(flutter::EncodableValue(local.front()));
+    local.pop();
+  }
 }
 
 void FlutterWindow::StartWaveOut(int sample_rate) {
@@ -195,7 +327,6 @@ void FlutterWindow::WriteWaveOutPcm(const std::vector<uint8_t>& pcm) {
   std::lock_guard<std::mutex> lock(audio_mutex_);
   if (!wave_out_ || pcm.empty()) return;
 
-  // Reclaim finished buffers first
   auto it = inflight_headers_.begin();
   while (it != inflight_headers_.end()) {
     WAVEHDR* hdr = *it;
