@@ -1,0 +1,6 @@
+{
+  "name": "MeshChat",
+  "description": "Offline peer-to-peer mesh messaging app powered by Nearby Connections, multi-hop encrypted routing, and local Room storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
