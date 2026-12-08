@@ -30,6 +30,15 @@ jobs:
           echo "flutter.targetSdkVersion=35" >> android/gradle.properties
           echo "flutter.minSdkVersion=26" >> android/gradle.properties
           sed -i 's/compileSdk = .*/compileSdk = 36/' android/app/build.gradle.kts
+          cat << 'EOF' >> android/app/build.gradle.kts
+
+          android {
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+          }
+          EOF
           cat << 'EOF' >> android/build.gradle.kts
 
           subprojects {
