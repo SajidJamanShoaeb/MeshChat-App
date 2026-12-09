@@ -147,7 +147,7 @@ class _AuthScreenState extends State<AuthScreen> {
                         icon: Icon(_isRegister ? Icons.person_add : Icons.login),
                         label: Text(
                           ctrl.isBusy
-                              ? 'Generating ECDH P-256 Identity...'
+                              ? 'Creating X25519 Offline Identity...'
                               : (_isRegister
                                   ? 'Create Offline Account'
                                   : 'Unlock Local Account'),

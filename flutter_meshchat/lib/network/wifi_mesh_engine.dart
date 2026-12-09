@@ -28,6 +28,7 @@ class _SocketSession {
 class WifiMeshEngine extends ChangeNotifier {
   static const int meshTcpPort = 48210;
   static const int meshUdpPort = 48211;
+  static const String multicastGroup = '239.255.77.77';
   static const String mdnsServiceType = '_meshchat._tcp';
 
   final LocalDatabase db;
@@ -122,9 +123,9 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> _startMesh(LocalAccount account) async {
     _isRunning = true;
     _localIp = await _findLocalWifiIp();
-    _statusBanner = Platform.isWindows
-        ? 'Windows Wi-Fi mDNS + UDP LAN Mesh Active'
-        : 'Android Wi-Fi Direct + mDNS Mesh Active';
+    _statusBanner = Platform.isAndroid
+        ? 'Android Wi-Fi Direct + mDNS Mesh Active'
+        : 'Desktop Wi-Fi mDNS + UDP Multicast Mesh Active';
 
     await _startTcpServer();
     await _startUdpBeaconListener();
@@ -322,6 +323,9 @@ class WifiMeshEngine extends ChangeNotifier {
         reuseAddress: true,
       );
       sock.broadcastEnabled = true;
+      try {
+        sock.joinMulticast(InternetAddress(multicastGroup));
+      } catch (_) {}
       _udpSocket = sock;
       sock.listen((event) {
         if (event != RawSocketEvent.read) return;
@@ -365,6 +369,7 @@ class WifiMeshEngine extends ChangeNotifier {
         utf8.encode('MESHCHAT_BEACON|${account.username}|${account.displayName}');
 
     final targets = <String>{
+      multicastGroup,
       '192.168.43.255', // Android Hotspot
       '192.168.49.255', // Wi-Fi Direct
       '192.168.137.255', // Windows Mobile Hotspot

@@ -25,7 +25,8 @@ class EncryptedPayload {
   });
 }
 
-// Top-level worker functions executed inside Isolate.run() so UI frames never block.
+// Top-level Isolate workers using pure-Dart X25519 + PBKDF2-HMAC-SHA256 + AES-256-GCM
+// (Works natively across Android, Linux, Windows, macOS, and iOS without UnimplementedError).
 Future<String> _isolateHashPassword((String password, String saltBase64) args) async {
   final (password, saltBase64) = args;
   final pbkdf2 = Pbkdf2(
@@ -42,21 +43,20 @@ Future<String> _isolateHashPassword((String password, String saltBase64) args) a
   return base64Encode(hashBytes);
 }
 
-Future<EcKeyPairBundle> _isolateGenerateEcKeyPair(Object? _) async {
-  final ecdh = Ecdh.p256(length: 32);
-  final keyPair = await ecdh.newKeyPair();
-  final extracted = await keyPair.extract();
-  final pubJson = jsonEncode({
-    'x': base64Encode(extracted.x),
-    'y': base64Encode(extracted.y),
-  });
+Future<EcKeyPairBundle> _isolateGenerateX25519KeyPair(Object? _) async {
+  final x25519 = X25519();
+  final keyPair = await x25519.newKeyPair();
+  final SimplePublicKey publicKey = await keyPair.extractPublicKey();
+  final List<int> privateBytes = await keyPair.extractPrivateKeyBytes();
+
+  final pubBase64 = base64Encode(publicKey.bytes);
   final privJson = jsonEncode({
-    'd': base64Encode(extracted.d),
-    'x': base64Encode(extracted.x),
-    'y': base64Encode(extracted.y),
+    'kty': 'x25519',
+    'd': base64Encode(privateBytes),
+    'p': pubBase64,
   });
   return EcKeyPairBundle(
-    publicKeyBase64: base64Encode(utf8.encode(pubJson)),
+    publicKeyBase64: pubBase64,
     privateKeyJson: privJson,
   );
 }
@@ -112,23 +112,19 @@ Future<SecretKey> _deriveSharedAesKeyInWorker({
   required String remotePublicKeyBase64,
 }) async {
   final privMap = jsonDecode(localPrivateKeyJson) as Map<String, dynamic>;
-  final pubMap = jsonDecode(utf8.decode(base64Decode(remotePublicKeyBase64)))
-      as Map<String, dynamic>;
+  final localPrivBytes = base64Decode(privMap['d'] as String);
+  final localPubBytes = base64Decode(privMap['p'] as String);
+  final remotePubBytes = base64Decode(remotePublicKeyBase64);
 
-  final localPair = EcKeyPairData(
-    d: base64Decode(privMap['d'] as String),
-    x: base64Decode(privMap['x'] as String),
-    y: base64Decode(privMap['y'] as String),
-    type: KeyPairType.p256,
+  final localPair = SimpleKeyPairData(
+    localPrivBytes,
+    publicKey: SimplePublicKey(localPubBytes, type: KeyPairType.x25519),
+    type: KeyPairType.x25519,
   );
-  final remotePub = EcPublicKey(
-    x: base64Decode(pubMap['x'] as String),
-    y: base64Decode(pubMap['y'] as String),
-    type: KeyPairType.p256,
-  );
+  final remotePub = SimplePublicKey(remotePubBytes, type: KeyPairType.x25519);
 
-  final ecdh = Ecdh.p256(length: 32);
-  final shared = await ecdh.sharedSecretKey(
+  final x25519 = X25519();
+  final shared = await x25519.sharedSecretKey(
     keyPair: localPair,
     remotePublicKey: remotePub,
   );
@@ -171,12 +167,10 @@ class CryptoService {
 
   static Future<EcKeyPairBundle> generateEcKeyPair() async {
     try {
-      return await Isolate.run(() => _isolateGenerateEcKeyPair(null))
+      return await Isolate.run(() => _isolateGenerateX25519KeyPair(null))
           .timeout(const Duration(milliseconds: 2500));
     } catch (_) {
-      final seedPair = await _isolateGenerateEcKeyPair(null)
-          .timeout(const Duration(milliseconds: 1500));
-      return seedPair;
+      return _isolateGenerateX25519KeyPair(null);
     }
   }
 
