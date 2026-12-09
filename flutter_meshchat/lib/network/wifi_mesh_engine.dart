@@ -276,11 +276,11 @@ class WifiMeshEngine extends ChangeNotifier {
         },
       );
       _bonsoirBroadcast = BonsoirBroadcast(service: service);
-      await _bonsoirBroadcast!.ready;
-      await _bonsoirBroadcast!.start();
+      await _bonsoirBroadcast!.ready.timeout(const Duration(seconds: 3));
+      await _bonsoirBroadcast!.start().timeout(const Duration(seconds: 3));
 
       _bonsoirDiscovery = BonsoirDiscovery(type: mdnsServiceType);
-      await _bonsoirDiscovery!.ready;
+      await _bonsoirDiscovery!.ready.timeout(const Duration(seconds: 3));
       _bonsoirDiscovery!.eventStream?.listen((event) async {
         if (event.type == BonsoirDiscoveryEventType.discoveryServiceFound) {
           await event.service?.resolve(_bonsoirDiscovery!.serviceResolver);
@@ -308,7 +308,7 @@ class WifiMeshEngine extends ChangeNotifier {
           }
         }
       });
-      await _bonsoirDiscovery!.start();
+      await _bonsoirDiscovery!.start().timeout(const Duration(seconds: 3));
     } catch (e) {
       _appendEvent('mDNS init warning: $e');
     }

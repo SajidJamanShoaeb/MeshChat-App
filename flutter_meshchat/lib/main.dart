@@ -14,17 +14,21 @@ Future<void> main() async {
   await controller.initialize();
 
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-    await windowManager.ensureInitialized();
-    const options = WindowOptions(
-      size: Size(1120, 740),
-      minimumSize: Size(640, 520),
-      title: 'MeshChat • Offline Wi-Fi Mesh',
-    );
-    await windowManager.waitUntilReadyToShow(options, () async {
-      await windowManager.show();
-      await windowManager.focus();
-    });
-    await windowManager.setPreventClose(true);
+    try {
+      await windowManager.ensureInitialized();
+      const options = WindowOptions(
+        size: Size(1120, 740),
+        minimumSize: Size(640, 520),
+        title: 'MeshChat • Offline Wi-Fi Mesh',
+      );
+      await windowManager.waitUntilReadyToShow(options, () async {
+        await windowManager.show();
+        await windowManager.focus();
+      });
+      if (Platform.isWindows) {
+        await windowManager.setPreventClose(true);
+      }
+    } catch (_) {}
   }
 
   runApp(MeshChatRootApp(controller: controller));
@@ -45,7 +49,7 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onChanged);
-    if (widget.controller.isDesktop) {
+    if (Platform.isWindows) {
       windowManager.addListener(this);
       trayManager.addListener(this);
       _initSystemTray();
@@ -56,7 +60,7 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_onChanged);
-    if (widget.controller.isDesktop) {
+    if (Platform.isWindows) {
       windowManager.removeListener(this);
       trayManager.removeListener(this);
     }
@@ -64,15 +68,17 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   }
 
   Future<void> _initSystemTray() async {
-    await trayManager.setToolTip('MeshChat • Offline Wi-Fi Mesh');
-    await trayManager.setContextMenu(
-      Menu(
-        items: [
-          MenuItem(key: 'show_window', label: 'Open MeshChat'),
-          MenuItem(key: 'exit_app', label: 'Exit & Stop Mesh'),
-        ],
-      ),
-    );
+    try {
+      await trayManager.setToolTip('MeshChat • Offline Wi-Fi Mesh');
+      await trayManager.setContextMenu(
+        Menu(
+          items: [
+            MenuItem(key: 'show_window', label: 'Open MeshChat'),
+            MenuItem(key: 'exit_app', label: 'Exit & Stop Mesh'),
+          ],
+        ),
+      );
+    } catch (_) {}
   }
 
   void _onChanged() {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 
@@ -65,40 +66,37 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
-    await _loadSettings();
-    final activeUsername = await db.getSetting('active_username');
-    if (activeUsername != null && activeUsername.isNotEmpty) {
-      _account = await db.getAccount(activeUsername);
+    try {
+      await _loadSettings().timeout(const Duration(seconds: 3));
+      final activeUsername = await db
+          .getSetting('active_username')
+          .timeout(const Duration(seconds: 3));
+      if (activeUsername != null && activeUsername.isNotEmpty) {
+        _account = await db
+            .getAccount(activeUsername)
+            .timeout(const Duration(seconds: 3));
+      }
+      _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
+      if (_account != null) {
+        await _reloadPeers();
+        unawaited(_syncMeshSafely());
+      }
+    } catch (_) {
+      // Proceed cleanly to Auth screen if local startup checks fail
+    } finally {
+      notifyListeners();
     }
-    _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
-    if (_account != null) {
-      await _reloadPeers();
-      await meshEngine.syncState(
-        account: _account,
-        settings: _settings,
-        isForeground: _isForeground,
-      );
-    }
-    notifyListeners();
   }
 
   Future<void> requestPermissions() async {
     _hasPermissions = await PlatformBridge.requestWifiMeshPermissions();
-    await meshEngine.syncState(
-      account: _account,
-      settings: _settings,
-      isForeground: _isForeground,
-    );
     notifyListeners();
+    unawaited(_syncMeshSafely());
   }
 
   Future<void> setAppForeground(bool foreground) async {
     _isForeground = foreground;
-    await meshEngine.syncState(
-      account: _account,
-      settings: _settings,
-      isForeground: foreground,
-    );
+    unawaited(_syncMeshSafely());
   }
 
   Future<void> register({
@@ -109,7 +107,8 @@ class AppController extends ChangeNotifier {
     final cleanUser = username.trim().toLowerCase().replaceAll(' ', '');
     final cleanName = displayName.trim();
     if (cleanName.isEmpty || cleanUser.length < 3 || password.length < 4) {
-      _authError = 'Enter display name, @username (3+ chars), password (4+ chars).';
+      _authError =
+          'Enter display name, @username (3+ chars), password (4+ chars).';
       notifyListeners();
       return;
     }
@@ -118,38 +117,50 @@ class AppController extends ChangeNotifier {
     _authError = null;
     notifyListeners();
 
-    final existing = await db.getAccount(cleanUser);
-    if (existing != null) {
+    try {
+      final existing = await db.getAccount(cleanUser);
+      if (existing != null) {
+        _authError = 'Username @$cleanUser already exists on this device.';
+        return;
+      }
+
+      final salt = CryptoService.generateSaltBase64();
+      final results = await Future.wait<Object>([
+        CryptoService.hashPassword(password, salt),
+        CryptoService.generateEcKeyPair(),
+      ]).timeout(const Duration(seconds: 3));
+
+      final hash = results[0] as String;
+      final keys = results[1] as EcKeyPairBundle;
+
+      final account = LocalAccount(
+        username: cleanUser,
+        displayName: cleanName,
+        passwordHash: hash,
+        passwordSalt: salt,
+        publicKeyBase64: keys.publicKeyBase64,
+        privateKeyJson: keys.privateKeyJson,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      );
+
+      await db.saveAccount(account);
+      await db.setSetting('active_username', account.username);
+
+      // Immediately unlock UI & transition to Chats / Home screen (< 1s)
+      _account = account;
       _isBusy = false;
-      _authError = 'Username @$cleanUser already exists on this device.';
       notifyListeners();
-      return;
+
+      unawaited(_reloadPeers());
+      unawaited(_syncMeshSafely());
+    } catch (e) {
+      _authError = 'Could not create offline account ($e). Please try again.';
+    } finally {
+      if (_isBusy) {
+        _isBusy = false;
+        notifyListeners();
+      }
     }
-
-    final salt = CryptoService.generateSaltBase64();
-    final hash = await CryptoService.hashPassword(password, salt);
-    final keys = await CryptoService.generateEcKeyPair();
-    final account = LocalAccount(
-      username: cleanUser,
-      displayName: cleanName,
-      passwordHash: hash,
-      passwordSalt: salt,
-      publicKeyBase64: keys.publicKeyBase64,
-      privateKeyJson: keys.privateKeyJson,
-      createdAt: DateTime.now().millisecondsSinceEpoch,
-    );
-
-    await db.saveAccount(account);
-    await db.setSetting('active_username', account.username);
-    _account = account;
-    _isBusy = false;
-    await _reloadPeers();
-    await meshEngine.syncState(
-      account: _account,
-      settings: _settings,
-      isForeground: _isForeground,
-    );
-    notifyListeners();
   }
 
   Future<void> login({
@@ -161,29 +172,44 @@ class AppController extends ChangeNotifier {
     _authError = null;
     notifyListeners();
 
-    final existing = await db.getAccount(cleanUser);
-    if (existing == null ||
-        !await CryptoService.verifyPassword(
-          password,
-          existing.passwordSalt,
-          existing.passwordHash,
-        )) {
-      _isBusy = false;
-      _authError = 'Invalid offline credentials for @$cleanUser.';
-      notifyListeners();
-      return;
-    }
+    try {
+      final existing = await db.getAccount(cleanUser);
+      if (existing == null ||
+          !await CryptoService.verifyPassword(
+            password,
+            existing.passwordSalt,
+            existing.passwordHash,
+          )) {
+        _authError = 'Invalid offline credentials for @$cleanUser.';
+        return;
+      }
 
-    await db.setSetting('active_username', existing.username);
-    _account = existing;
-    _isBusy = false;
-    await _reloadPeers();
-    await meshEngine.syncState(
-      account: _account,
-      settings: _settings,
-      isForeground: _isForeground,
-    );
-    notifyListeners();
+      await db.setSetting('active_username', existing.username);
+
+      _account = existing;
+      _isBusy = false;
+      notifyListeners();
+
+      unawaited(_reloadPeers());
+      unawaited(_syncMeshSafely());
+    } catch (e) {
+      _authError = 'Offline login failed ($e).';
+    } finally {
+      if (_isBusy) {
+        _isBusy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> _syncMeshSafely() async {
+    try {
+      await meshEngine.syncState(
+        account: _account,
+        settings: _settings,
+        isForeground: _isForeground,
+      );
+    } catch (_) {}
   }
 
   Future<void> updateDisplayName(String newName) async {
@@ -193,12 +219,8 @@ class AppController extends ChangeNotifier {
     final updated = current.copyWith(displayName: clean);
     await db.saveAccount(updated);
     _account = updated;
-    await meshEngine.syncState(
-      account: _account,
-      settings: _settings,
-      isForeground: _isForeground,
-    );
     notifyListeners();
+    unawaited(_syncMeshSafely());
   }
 
   Future<void> logout() async {
@@ -207,19 +229,19 @@ class AppController extends ChangeNotifier {
     _peers = [];
     _activeMessages = [];
     _selectedPeerUsername = null;
-    await meshEngine.stopMesh();
     notifyListeners();
+    unawaited(meshEngine.stopMesh());
   }
 
   Future<void> openChat(String peerUsername) async {
     _selectedPeerUsername = peerUsername;
     meshEngine.setActiveChatPeer(peerUsername);
+    notifyListeners();
     if (_account != null) {
       await db.clearUnread(_account!.username, peerUsername);
       await _reloadPeers();
       await _reloadMessages(peerUsername);
     }
-    notifyListeners();
   }
 
   void closeChat() {
@@ -252,6 +274,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> updateSettings(UserMeshSettings updated) async {
     _settings = updated;
+    notifyListeners();
     await db.setSetting('theme_option', updated.themeOption.name);
     await db.setSetting(
       'mesh_extender_enabled',
@@ -267,12 +290,7 @@ class AppController extends ChangeNotifier {
       updated.windowsMinimizeToTray.toString(),
     );
 
-    await meshEngine.syncState(
-      account: _account,
-      settings: _settings,
-      isForeground: _isForeground,
-    );
-    notifyListeners();
+    unawaited(_syncMeshSafely());
   }
 
   Future<void> _loadSettings() async {
@@ -306,5 +324,6 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool get isDesktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+  bool get isDesktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 }
