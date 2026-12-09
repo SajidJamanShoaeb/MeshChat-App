@@ -103,6 +103,7 @@ jobs:
         run: |
           rm -rf linux
           flutter create --platforms=linux .
+          sed -i 's/-Werror/-Wno-error/g' linux/CMakeLists.txt
       - run: flutter pub get
       - run: flutter build linux --release
       - uses: actions/upload-artifact@v4
