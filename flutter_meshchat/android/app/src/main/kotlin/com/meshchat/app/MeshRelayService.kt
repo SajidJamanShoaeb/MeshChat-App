@@ -58,10 +58,11 @@ class MeshRelayService : Service() {
     }
 
     private fun buildNotification(peerCount: Int, relayedCount: Int, extenderOn: Boolean): Notification {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: Intent()
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopIntent = PendingIntent.getService(

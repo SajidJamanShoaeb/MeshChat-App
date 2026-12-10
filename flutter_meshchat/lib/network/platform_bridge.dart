@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/services.dart';
-import 'package:permission_handler/permission_handler.dart';
+
+import '../services/permission_service.dart';
 
 class PlatformBridge {
   static const _wifiChannel = MethodChannel('meshchat/wifi_p2p');
@@ -18,43 +19,16 @@ class PlatformBridge {
         .cast<Map<dynamic, dynamic>>();
   }
 
-  static Future<bool> requestWifiMeshPermissions() async {
-    if (!Platform.isAndroid) return true;
-    try {
-      final statuses = await [
-        Permission.nearbyWifiDevices,
-        Permission.locationWhenInUse,
-        Permission.notification,
-      ].request().timeout(const Duration(seconds: 10));
-      final nearbyOk = statuses[Permission.nearbyWifiDevices]?.isGranted ?? false;
-      final locOk = statuses[Permission.locationWhenInUse]?.isGranted ?? false;
-      return nearbyOk || locOk;
-    } catch (_) {
-      return false;
-    }
+  static Future<bool> requestWifiMeshPermissions() {
+    return PermissionService.requestMeshPermissions();
   }
 
-  static Future<bool> hasWifiMeshPermissions() async {
-    if (!Platform.isAndroid) return true;
-    try {
-      final nearby = await Permission.nearbyWifiDevices.isGranted
-          .timeout(const Duration(seconds: 2));
-      final loc = await Permission.locationWhenInUse.isGranted
-          .timeout(const Duration(seconds: 2));
-      return nearby || loc;
-    } catch (_) {
-      return false;
-    }
+  static Future<bool> hasWifiMeshPermissions() {
+    return PermissionService.hasMeshPermissions();
   }
 
-  static Future<bool> requestMicrophonePermission() async {
-    if (!Platform.isAndroid) return true;
-    try {
-      final status = await Permission.microphone.request();
-      return status.isGranted;
-    } catch (_) {
-      return false;
-    }
+  static Future<bool> requestMicrophonePermission() {
+    return PermissionService.requestMicrophonePermission();
   }
 
   static Future<void> _safeInvoke(MethodChannel ch, String method, [Map<String, dynamic>? args]) async {

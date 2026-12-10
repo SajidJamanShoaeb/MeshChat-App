@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:bonsoir/bonsoir.dart';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
@@ -165,8 +166,12 @@ class WifiMeshEngine extends ChangeNotifier {
     await _p2pEventSub?.cancel();
     _p2pEventSub = null;
 
-    await _bonsoirBroadcast?.stop();
-    await _bonsoirDiscovery?.stop();
+    try {
+      await _bonsoirBroadcast?.stop();
+    } catch (_) {}
+    try {
+      await _bonsoirDiscovery?.stop();
+    } catch (_) {}
     _bonsoirBroadcast = null;
     _bonsoirDiscovery = null;
 
@@ -184,7 +189,9 @@ class WifiMeshEngine extends ChangeNotifier {
     } catch (_) {}
     _serverSocket = null;
 
-    _udpSocket?.close();
+    try {
+      _udpSocket?.close();
+    } catch (_) {}
     _udpSocket = null;
 
     if (Platform.isAndroid) {
@@ -282,33 +289,38 @@ class WifiMeshEngine extends ChangeNotifier {
 
       _bonsoirDiscovery = BonsoirDiscovery(type: mdnsServiceType);
       await _bonsoirDiscovery!.ready.timeout(const Duration(seconds: 3));
-      _bonsoirDiscovery!.eventStream?.listen((event) async {
-        if (event.type == BonsoirDiscoveryEventType.discoveryServiceFound) {
-          await event.service?.resolve(_bonsoirDiscovery!.serviceResolver);
-        } else if (event.type ==
-            BonsoirDiscoveryEventType.discoveryServiceResolved) {
-          final resolved = event.service as ResolvedBonsoirService?;
-          final host = resolved?.host;
-          final attrs = resolved?.attributes ?? {};
-          final username = attrs['u'] ?? '';
-          final displayName = attrs['n'] ?? username;
-          if (host != null &&
-              username.isNotEmpty &&
-              username != account.username) {
-            _discoveredPeers[host] = DiscoveredServicePeer(
-              address: host,
-              username: username,
-              displayName: displayName,
-              keyFingerprint: attrs['k'] ?? '',
-              transportLabel: 'mDNS / Hotspot LAN',
-              tcpPort: resolved?.port ?? meshTcpPort,
-              lastSeenMs: DateTime.now().millisecondsSinceEpoch,
-            );
-            notifyListeners();
-            _connectTcp(host, resolved?.port ?? meshTcpPort);
-          }
-        }
-      });
+      _bonsoirDiscovery!.eventStream?.listen(
+        (event) async {
+          try {
+            if (event.type == BonsoirDiscoveryEventType.discoveryServiceFound) {
+              await event.service?.resolve(_bonsoirDiscovery!.serviceResolver);
+            } else if (event.type ==
+                BonsoirDiscoveryEventType.discoveryServiceResolved) {
+              final resolved = event.service as ResolvedBonsoirService?;
+              final host = resolved?.host;
+              final attrs = resolved?.attributes ?? {};
+              final username = attrs['u'] ?? '';
+              final displayName = attrs['n'] ?? username;
+              if (host != null &&
+                  username.isNotEmpty &&
+                  username != account.username) {
+                _discoveredPeers[host] = DiscoveredServicePeer(
+                  address: host,
+                  username: username,
+                  displayName: displayName,
+                  keyFingerprint: attrs['k'] ?? '',
+                  transportLabel: 'mDNS / Hotspot LAN',
+                  tcpPort: resolved?.port ?? meshTcpPort,
+                  lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+                );
+                notifyListeners();
+                _connectTcp(host, resolved?.port ?? meshTcpPort);
+              }
+            }
+          } catch (_) {}
+        },
+        onError: (_) {},
+      );
       await _bonsoirDiscovery!.start().timeout(const Duration(seconds: 3));
     } catch (e) {
       _appendEvent('mDNS init warning: $e');
@@ -327,37 +339,40 @@ class WifiMeshEngine extends ChangeNotifier {
         sock.joinMulticast(InternetAddress(multicastGroup));
       } catch (_) {}
       _udpSocket = sock;
-      sock.listen((event) {
-        if (event != RawSocketEvent.read) return;
-        final dg = sock.receive();
-        if (dg == null) return;
-        final msg = utf8.decode(dg.data, allowMalformed: true);
-        final senderIp = dg.address.address;
-        if (senderIp == _localIp) return;
-        final self = _account;
-        if (self == null) return;
+      sock.listen(
+        (event) {
+          if (event != RawSocketEvent.read) return;
+          final dg = sock.receive();
+          if (dg == null) return;
+          final msg = utf8.decode(dg.data, allowMalformed: true);
+          final senderIp = dg.address.address;
+          if (senderIp == _localIp) return;
+          final self = _account;
+          if (self == null) return;
 
-        if (msg.startsWith('MESHCHAT_BEACON|')) {
-          final parts = msg.split('|');
-          if (parts.length >= 3) {
-            final username = parts[1];
-            final displayName = parts[2];
-            if (username.isNotEmpty && username != self.username) {
-              _discoveredPeers[senderIp] = DiscoveredServicePeer(
-                address: senderIp,
-                username: username,
-                displayName: displayName,
-                keyFingerprint: '',
-                transportLabel: 'Hotspot UDP LAN',
-                tcpPort: meshTcpPort,
-                lastSeenMs: DateTime.now().millisecondsSinceEpoch,
-              );
-              notifyListeners();
-              _connectTcp(senderIp, meshTcpPort);
+          if (msg.startsWith('MESHCHAT_BEACON|')) {
+            final parts = msg.split('|');
+            if (parts.length >= 3) {
+              final username = parts[1];
+              final displayName = parts[2];
+              if (username.isNotEmpty && username != self.username) {
+                _discoveredPeers[senderIp] = DiscoveredServicePeer(
+                  address: senderIp,
+                  username: username,
+                  displayName: displayName,
+                  keyFingerprint: '',
+                  transportLabel: 'Hotspot UDP LAN',
+                  tcpPort: meshTcpPort,
+                  lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+                );
+                notifyListeners();
+                _connectTcp(senderIp, meshTcpPort);
+              }
             }
           }
-        }
-      });
+        },
+        onError: (_) {},
+      );
     } catch (_) {}
   }
 
@@ -394,7 +409,7 @@ class WifiMeshEngine extends ChangeNotifier {
         meshTcpPort,
         shared: true,
       );
-      _serverSocket!.listen(_handleSocket);
+      _serverSocket!.listen(_handleSocket, onError: (_) {});
     } catch (e) {
       _appendEvent('TCP bind warning: $e');
     }

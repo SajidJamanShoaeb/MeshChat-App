@@ -22,8 +22,18 @@ jobs:
           channel: 'stable'
       - name: Clean android folder and configure SDK 36 safely
         run: |
+          cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
+          mkdir -p /tmp/meshchat_kt
+          cp android/app/src/main/kotlin/com/meshchat/app/MainActivity.kt /tmp/meshchat_kt/ || true
+          cp android/app/src/main/kotlin/com/meshchat/app/MeshRelayService.kt /tmp/meshchat_kt/ || true
           rm -rf android
           flutter create --platforms=android .
+          rm -rf android/app/src/main/kotlin/com/example
+          cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/kotlin/com/meshchat/app
+          cp /tmp/meshchat_kt/MainActivity.kt android/app/src/main/kotlin/com/meshchat/app/MainActivity.kt || true
+          cp /tmp/meshchat_kt/MeshRelayService.kt android/app/src/main/kotlin/com/meshchat/app/MeshRelayService.kt || true
+          sed -i 's/com\.example\.meshchat/com.meshchat.app/g' android/app/build.gradle.kts
           echo "android.newDsl=false" >> android/gradle.properties
           echo "android.builtInKotlin=false" >> android/gradle.properties
           echo "flutter.compileSdkVersion=36" >> android/gradle.properties
@@ -37,6 +47,10 @@ jobs:
                   checkReleaseBuilds = false
                   abortOnError = false
               }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.15.0")
           }
           EOF
           cat << 'EOF' >> android/build.gradle.kts

@@ -96,6 +96,13 @@ class AppController extends ChangeNotifier {
 
   Future<void> setAppForeground(bool foreground) async {
     _isForeground = foreground;
+    if (foreground) {
+      final latestPerm = await PlatformBridge.hasWifiMeshPermissions();
+      if (latestPerm != _hasPermissions) {
+        _hasPermissions = latestPerm;
+        notifyListeners();
+      }
+    }
     unawaited(_syncMeshSafely());
   }
 
