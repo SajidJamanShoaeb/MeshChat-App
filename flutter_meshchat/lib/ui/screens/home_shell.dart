@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/mesh_models.dart';
 import '../../state/app_controller.dart';
+import '../widgets/user_avatar.dart';
 import 'chat_screen.dart';
 import 'mesh_monitor_screen.dart';
 import 'settings_screen.dart';
@@ -68,10 +69,10 @@ class _HomeShellState extends State<HomeShell> {
                       labelType: NavigationRailLabelType.all,
                       leading: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: CircleAvatar(
-                          backgroundColor:
-                              Theme.of(context).colorScheme.primaryContainer,
-                          child: const Icon(Icons.wifi_tethering),
+                        child: UserAvatar(
+                          displayName: ctrl.account?.displayName ?? 'M',
+                          avatarBase64: ctrl.account?.avatarBase64 ?? '',
+                          radius: 20,
                         ),
                       ),
                       destinations: const [
@@ -218,20 +219,37 @@ class _ChatsAndFriendsPane extends StatelessWidget {
           ...discovered.map(
             (d) => Card(
               child: ListTile(
-                leading: CircleAvatar(
-                  backgroundColor: theme.colorScheme.secondaryContainer,
-                  child: Icon(
-                    d.address.startsWith('ble:')
-                        ? Icons.bluetooth
-                        : Icons.wifi,
-                  ),
+                leading: UserAvatar(
+                  displayName: d.displayName,
+                  avatarBase64: d.avatarBase64,
+                  isOnline: true,
                 ),
                 title: Text('${d.displayName} (@${d.username})'),
-                subtitle: Text(d.transportLabel),
+                subtitle: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      _TransportBadge(
+                        label: d.transportBadge,
+                        hasWifi: d.hasWifi,
+                        hasBle: d.hasBle,
+                      ),
+                      Text(
+                        d.detailSubtitle,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
                 trailing: FilledButton.tonal(
                   onPressed: () async {
                     await controller.meshEngine.connectToDiscoveredPeer(
-                      d.address,
+                      d.preferredAddress,
                       port: d.tcpPort,
                     );
                     await controller.addFriendAndOpen(
@@ -239,11 +257,15 @@ class _ChatsAndFriendsPane extends StatelessWidget {
                         ownerUsername: controller.account!.username,
                         username: d.username,
                         displayName: d.displayName,
-                        publicKeyBase64: '',
+                        publicKeyBase64: d.publicKeyBase64,
+                        avatarBase64: d.avatarBase64,
                         isFriend: true,
                         reachability: PeerReachability.directWifi,
                         hopCount: 1,
-                        deviceAddress: d.address,
+                        lastIpAddress: d.wifiAddress,
+                        deviceAddress: d.bleDeviceId != null
+                            ? 'ble:${d.bleDeviceId}'
+                            : d.preferredAddress,
                         lastSeenMs: DateTime.now().millisecondsSinceEpoch,
                       ),
                     );
@@ -275,7 +297,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'No saved friends yet. Nearby Wi-Fi Direct phones and Windows PCs will appear above.',
+                    'No saved friends yet. Nearby Wi-Fi Direct phones and Windows/Linux PCs will appear above.',
                     textAlign: TextAlign.center,
                   ),
                 ],
@@ -285,6 +307,47 @@ class _ChatsAndFriendsPane extends StatelessWidget {
         else
           ...friends.map((peer) => _FriendTile(peer: peer, controller: controller)),
       ],
+    );
+  }
+}
+
+class _TransportBadge extends StatelessWidget {
+  final String label;
+  final bool hasWifi;
+  final bool hasBle;
+
+  const _TransportBadge({
+    required this.label,
+    required this.hasWifi,
+    required this.hasBle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: hasWifi
+            ? theme.colorScheme.primaryContainer
+            : theme.colorScheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (hasWifi) const Icon(Icons.wifi, size: 12),
+          if (hasWifi && hasBle) const SizedBox(width: 3),
+          if (hasBle) const Icon(Icons.bluetooth, size: 12),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: theme.textTheme.labelSmall?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -304,34 +367,11 @@ class _FriendTile extends StatelessWidget {
       color: selected ? theme.colorScheme.secondaryContainer : null,
       child: ListTile(
         onTap: () => controller.openChat(peer.username),
-        leading: Stack(
-          children: [
-            CircleAvatar(
-              backgroundColor: theme.colorScheme.primaryContainer,
-              child: Text(
-                peer.displayName.isNotEmpty
-                    ? peer.displayName[0].toUpperCase()
-                    : '?',
-              ),
-            ),
-            if (peer.isActiveOnline)
-              Positioned(
-                right: 0,
-                bottom: 0,
-                child: Container(
-                  width: 13,
-                  height: 13,
-                  decoration: BoxDecoration(
-                    color: AppTheme.meshAccentMint,
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: theme.colorScheme.surface,
-                      width: 2,
-                    ),
-                  ),
-                ),
-              ),
-          ],
+        leading: UserAvatar(
+          displayName: peer.displayName,
+          avatarBase64: peer.avatarBase64,
+          isOnline: peer.isActiveOnline,
+          onlineDotColor: AppTheme.meshAccentMint,
         ),
         title: Text(
           peer.displayName,

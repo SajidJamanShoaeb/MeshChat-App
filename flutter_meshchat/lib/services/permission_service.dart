@@ -1,12 +1,18 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Cross-platform permission helper for MeshChat.
-/// - Returns true immediately on Windows, Linux, and macOS (no MissingPluginException).
-/// - On Android (API 26 - 35), requests Location, Nearby Wi-Fi, and Bluetooth permissions.
-/// - Opens Android App Settings if any required permission is permanently denied.
+/// - Returns true immediately on Windows, Linux, and macOS.
+/// - On Android (API 26 - 35), uses exact OS-level permission checks so the
+///   red permission banner hides reliably when NEARBY_WIFI_DEVICES OR
+///   ACCESS_FINE_LOCATION (plus Bluetooth permissions on Android 12+) are granted.
 class PermissionService {
+  static const MethodChannel _nativeChannel = MethodChannel('meshchat/wifi_p2p');
+  static const String _permPrefKey = 'meshchat_discovery_perm_granted';
+
   static final List<Permission> _androidMeshPermissions = <Permission>[
     Permission.location,
     Permission.nearbyWifiDevices,
@@ -15,20 +21,41 @@ class PermissionService {
     Permission.bluetoothAdvertise,
   ];
 
-  /// Returns true if desktop, or if required Android discovery permissions are already granted.
+  /// Returns true if desktop, or if required Android discovery permissions are granted.
   static Future<bool> hasMeshPermissions() async {
     if (kIsWeb || !Platform.isAndroid) {
       return true;
     }
 
     try {
-      final locationGranted = await Permission.location.isGranted
+      final nativeGranted = await _nativeChannel
+          .invokeMethod<bool>('hasDiscoveryPermissions')
           .timeout(const Duration(seconds: 2));
-      final nearbyWifiGranted = await Permission.nearbyWifiDevices.isGranted
+      if (nativeGranted == true) {
+        await _saveGrantedFlag(true);
+        return true;
+      }
+      if (nativeGranted == false) {
+        await _saveGrantedFlag(false);
+        return false;
+      }
+    } catch (_) {}
+
+    try {
+      final nearbyOk = await Permission.nearbyWifiDevices.isGranted
           .timeout(const Duration(seconds: 2));
-      return locationGranted && nearbyWifiGranted;
+      final locationOk = await Permission.location.isGranted
+              .timeout(const Duration(seconds: 2)) ||
+          await Permission.locationWhenInUse.isGranted
+              .timeout(const Duration(seconds: 2));
+      final bleScan = await Permission.bluetoothScan.status
+          .timeout(const Duration(seconds: 2));
+      final bleOk = bleScan.isGranted || bleScan.isRestricted;
+      final granted = (nearbyOk || locationOk) && bleOk;
+      await _saveGrantedFlag(granted);
+      return granted;
     } catch (_) {
-      return false;
+      return await _readGrantedFlag();
     }
   }
 
@@ -40,15 +67,9 @@ class PermissionService {
     }
 
     try {
-      final Map<Permission, PermissionStatus> statuses =
-          await _androidMeshPermissions.request();
-
-      final locationOk = statuses[Permission.location]?.isGranted ?? false;
-      final nearbyWifiOk =
-          statuses[Permission.nearbyWifiDevices]?.isGranted ?? false;
-      final bleScanOk = statuses[Permission.bluetoothScan]?.isGranted ?? false;
-
-      if (nearbyWifiOk && locationOk) {
+      final statuses = await _androidMeshPermissions.request();
+      final grantedNow = await hasMeshPermissions();
+      if (grantedNow) {
         return true;
       }
 
@@ -58,30 +79,54 @@ class PermissionService {
                   false) ||
               (statuses[Permission.bluetoothScan]?.isPermanentlyDenied ?? false);
 
-      if (!nearbyWifiOk && !locationOk && corePermanentlyDenied) {
+      if (corePermanentlyDenied) {
         await openAppSettings();
-        return false;
+        return await hasMeshPermissions();
       }
 
-      return nearbyWifiOk || locationOk || bleScanOk;
+      return false;
     } catch (_) {
       return false;
     }
   }
 
-  /// Requests microphone permission cleanly for offline Wi-Fi UDP voice calls.
+  /// Requests microphone permission cleanly for offline Wi-Fi voice calls.
   static Future<bool> requestMicrophonePermission() async {
     if (kIsWeb || !Platform.isAndroid) {
       return true;
     }
 
     try {
+      if (await Permission.microphone.isGranted) {
+        return true;
+      }
       final status = await Permission.microphone.request();
+      if (status.isGranted) {
+        return true;
+      }
       if (status.isPermanentlyDenied) {
         await openAppSettings();
-        return false;
+        return await Permission.microphone.isGranted;
       }
-      return status.isGranted;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> _saveGrantedFlag(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(seconds: 1));
+      await prefs.setBool(_permPrefKey, value);
+    } catch (_) {}
+  }
+
+  static Future<bool> _readGrantedFlag() async {
+    try {
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(seconds: 1));
+      return prefs.getBool(_permPrefKey) ?? false;
     } catch (_) {
       return false;
     }

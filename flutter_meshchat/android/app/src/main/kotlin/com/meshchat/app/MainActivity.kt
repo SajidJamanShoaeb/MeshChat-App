@@ -12,11 +12,14 @@ import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
@@ -26,6 +29,8 @@ import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
@@ -39,6 +44,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
@@ -49,6 +56,7 @@ class MainActivity : FlutterActivity() {
         private const val REQ_BLUETOOTH_ENABLE = 4803
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var eventSink: EventChannel.EventSink? = null
     private var micEventSink: EventChannel.EventSink? = null
     private var wifiP2pManager: WifiP2pManager? = null
@@ -57,10 +65,20 @@ class MainActivity : FlutterActivity() {
     private var serviceRequest: WifiP2pDnsSdServiceRequest? = null
     private var receiverRegistered = false
     private var multicastLock: WifiManager.MulticastLock? = null
+
     private var audioTrack: AudioTrack? = null
+    private val playerRunning = AtomicBoolean(false)
+    private var playerThread: Thread? = null
+    private val playQueue = ArrayBlockingQueue<ByteArray>(48)
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var speakerRoutingEnabled = true
+
     private var audioRecord: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
     private val micRunning = AtomicBoolean(false)
     private var micThread: Thread? = null
+
     private var pendingLocationResult: MethodChannel.Result? = null
     private var pendingWifiResult: MethodChannel.Result? = null
     private var pendingBluetoothResult: MethodChannel.Result? = null
@@ -130,6 +148,9 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/wifi_p2p")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "hasDiscoveryPermissions" -> {
+                        result.success(hasDiscoveryPermissions())
+                    }
                     "initWifiP2p" -> {
                         initWifiP2p()
                         result.success(true)
@@ -228,13 +249,17 @@ class MainActivity : FlutterActivity() {
                     }
                     "writePcm" -> {
                         val bytes = call.argument<ByteArray>("pcm")
-                        if (bytes != null) {
-                            audioTrack?.write(bytes, 0, bytes.size)
+                        if (bytes != null && bytes.isNotEmpty() && playerRunning.get()) {
+                            if (!playQueue.offer(bytes)) {
+                                playQueue.poll()
+                                playQueue.offer(bytes)
+                            }
                         }
                         result.success(true)
                     }
                     "setSpeakerphone" -> {
-                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        speakerRoutingEnabled = enabled
                         configureAudioRoute(enabled)
                         result.success(true)
                     }
@@ -244,8 +269,8 @@ class MainActivity : FlutterActivity() {
                     }
                     "startMic" -> {
                         val sampleRate = call.argument<Int>("sampleRate") ?: 16000
-                        startAudioRecord(sampleRate)
-                        result.success(true)
+                        val started = startAudioRecord(sampleRate)
+                        result.success(started)
                     }
                     "stopMic" -> {
                         stopAudioRecord()
@@ -256,15 +281,54 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    private fun hasDiscoveryPermissions(): Boolean {
+        val fineLoc = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val nearbyWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            false
+        }
+        val wifiOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            nearbyWifi || fineLoc
+        } else {
+            fineLoc
+        }
+        val bleOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.BLUETOOTH_SCAN
+            ) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return wifiOk && bleOk
+    }
+
     @SuppressLint("MissingPermission")
-    private fun startAudioRecord(sampleRate: Int) {
+    private fun startAudioRecord(sampleRate: Int): Boolean {
         stopAudioRecord()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+
         val frameBytes = 640
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(frameBytes * 2)
+        ).coerceAtLeast(frameBytes * 4)
 
         val rec = runCatching {
             AudioRecord(
@@ -274,11 +338,24 @@ class MainActivity : FlutterActivity() {
                 AudioFormat.ENCODING_PCM_16BIT,
                 minBuf
             )
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
 
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             rec.release()
-            return
+            return false
+        }
+
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
         }
 
         audioRecord = rec
@@ -291,21 +368,29 @@ class MainActivity : FlutterActivity() {
                 val read = rec.read(buf, 0, buf.size)
                 if (read > 0) {
                     val copy = buf.copyOf(read)
-                    runOnUiThread {
+                    mainHandler.post {
                         micEventSink?.success(copy)
                     }
                 }
             }
         }.apply {
             isDaemon = true
+            name = "MeshChatMicThread"
             start()
         }
+        return true
     }
 
     private fun stopAudioRecord() {
         micRunning.set(false)
         runCatching { micThread?.join(300) }
         micThread = null
+        runCatching {
+            echoCanceler?.release()
+            noiseSuppressor?.release()
+        }
+        echoCanceler = null
+        noiseSuppressor = null
         runCatching {
             audioRecord?.stop()
             audioRecord?.release()
@@ -365,7 +450,7 @@ class MainActivity : FlutterActivity() {
                 val displayName = record["n"]?.trim().orEmpty().ifBlank { username }
                 val fingerprint = record["k"].orEmpty()
                 val port = record["p"]?.toIntOrNull() ?: 48210
-                runOnUiThread {
+                mainHandler.post {
                     eventSink?.success(
                         mapOf(
                             "event" to "dnsSdPeer",
@@ -450,12 +535,16 @@ class MainActivity : FlutterActivity() {
 
     private fun startAudioTrack(sampleRate: Int) {
         stopAudioTrack()
+        requestVoiceAudioFocus()
+        configureAudioRoute(speakerRoutingEnabled)
+
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(1280)
-        audioTrack = AudioTrack.Builder()
+        ).coerceAtLeast(2560)
+
+        val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -471,17 +560,68 @@ class MainActivity : FlutterActivity() {
             )
             .setBufferSizeInBytes(minBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
-        audioTrack?.play()
+
+        track.play()
+        audioTrack = track
+        playQueue.clear()
+        playerRunning.set(true)
+
+        playerThread = Thread {
+            while (playerRunning.get()) {
+                val pcm = runCatching {
+                    playQueue.poll(40, TimeUnit.MILLISECONDS)
+                }.getOrNull() ?: continue
+                runCatching {
+                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "MeshChatPlayerThread"
+            start()
+        }
     }
 
     private fun stopAudioTrack() {
+        playerRunning.set(false)
+        playQueue.clear()
+        runCatching { playerThread?.join(300) }
+        playerThread = null
         runCatching {
+            audioTrack?.pause()
+            audioTrack?.flush()
             audioTrack?.stop()
             audioTrack?.release()
         }
         audioTrack = null
+        abandonVoiceAudioFocus()
         resetAudioRoute()
+    }
+
+    private fun requestVoiceAudioFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        runCatching {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .build()
+            audioFocusRequest = req
+            am.requestAudioFocus(req)
+        }
+    }
+
+    private fun abandonVoiceAudioFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        runCatching {
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        }
+        audioFocusRequest = null
     }
 
     private fun configureAudioRoute(speakerOn: Boolean) {

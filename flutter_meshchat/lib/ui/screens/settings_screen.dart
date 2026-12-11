@@ -1,8 +1,10 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import '../../models/mesh_models.dart';
 import '../../network/platform_bridge.dart';
 import '../../state/app_controller.dart';
+import '../widgets/user_avatar.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AppController controller;
@@ -14,6 +16,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _nameCtrl;
+  final _picker = ImagePicker();
 
   @override
   void initState() {
@@ -29,12 +32,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
+  Future<void> _pickAvatar() async {
+    final picked = await _picker.pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    await widget.controller.updateAvatarFromPath(picked.path);
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final settings = ctrl.settings;
     final account = ctrl.account;
     final theme = Theme.of(context);
+    final hasAvatar = (account?.avatarBase64 ?? '').isNotEmpty;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -51,7 +61,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    UserAvatar(
+                      displayName: account?.displayName ?? '?',
+                      avatarBase64: account?.avatarBase64 ?? '',
+                      radius: 30,
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.tonalIcon(
+                            onPressed: _pickAvatar,
+                            icon: const Icon(Icons.photo_camera_outlined),
+                            label: Text(hasAvatar ? 'Change Photo' : 'Add Photo'),
+                          ),
+                          if (hasAvatar)
+                            OutlinedButton.icon(
+                              onPressed: ctrl.clearAvatar,
+                              icon: const Icon(Icons.delete_outline),
+                              label: const Text('Remove'),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
                 Row(
                   children: [
                     Expanded(

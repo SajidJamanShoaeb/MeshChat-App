@@ -62,6 +62,7 @@ class BleMeshService {
   String _selfUsername = '';
   String _selfDisplayName = '';
   String _selfPublicKey = '';
+  String _selfAvatarBase64 = '';
 
   bool get isScanning => _scanning;
   bool get isAdvertising => _advertising;
@@ -74,15 +75,28 @@ class BleMeshService {
     _deviceIdByUsername[username.toLowerCase()] = deviceId;
   }
 
+  Future<void> updateSelfProfile({
+    required String displayName,
+    required String avatarBase64,
+  }) async {
+    _selfDisplayName = displayName;
+    _selfAvatarBase64 = avatarBase64;
+    for (final deviceId in _connectedCentralIds.toList()) {
+      await _sendHelloFrame(deviceId);
+    }
+  }
+
   Future<void> start({
     required String username,
     required String displayName,
     required String publicKeyBase64,
+    String avatarBase64 = '',
     bool forceLinuxBtEnable = false,
   }) async {
     _selfUsername = username;
     _selfDisplayName = displayName;
     _selfPublicKey = publicKeyBase64;
+    _selfAvatarBase64 = avatarBase64;
 
     if (Platform.isLinux) {
       await ensureLinuxBluetoothServiceActive(force: forceLinuxBtEnable);
@@ -376,12 +390,7 @@ class BleMeshService {
       }
 
       if (_selfUsername.isNotEmpty) {
-        await sendJsonFrame(deviceId, {
-          't': 'hello',
-          'u': _selfUsername,
-          'n': _selfDisplayName,
-          'k': _selfPublicKey,
-        });
+        await _sendHelloFrame(deviceId);
       }
       return true;
     } catch (e) {
@@ -389,6 +398,17 @@ class BleMeshService {
       onTelemetry?.call('BLE GATT connect failed ($deviceId): $e');
       return false;
     }
+  }
+
+  Future<void> _sendHelloFrame(String deviceId) async {
+    if (_selfUsername.isEmpty) return;
+    await sendJsonFrame(deviceId, {
+      't': 'hello',
+      'u': _selfUsername,
+      'n': _selfDisplayName,
+      'k': _selfPublicKey,
+      if (_selfAvatarBase64.isNotEmpty) 'a': _selfAvatarBase64,
+    });
   }
 
   Future<bool> sendJsonFrame(String deviceId, Map<String, dynamic> payload) async {

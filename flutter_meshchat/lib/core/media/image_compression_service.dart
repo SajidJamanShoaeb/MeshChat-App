@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:image/image.dart' as img;
@@ -40,6 +41,32 @@ class ImageCompressionService {
 
     final savedPath = await saveIncomingBytes(messageId: messageId, bytes: jpeg);
     return CompressedImageResult(jpegBytes: jpeg, localPath: savedPath);
+  }
+
+  /// Compresses a picked image to a small ~80x80 square JPEG base64 thumbnail
+  /// (~2-6 KB) suitable for offline Wi-Fi TCP and chunked BLE handshakes.
+  static Future<String?> compressAvatarToBase64(String sourcePath) async {
+    try {
+      final rawBytes = await File(sourcePath).readAsBytes();
+      final decoded = img.decodeImage(rawBytes);
+      if (decoded == null) return null;
+
+      final square = img.copyResizeCropSquare(
+        decoded,
+        size: 80,
+        interpolation: img.Interpolation.linear,
+      );
+
+      var quality = 72;
+      var jpeg = Uint8List.fromList(img.encodeJpg(square, quality: quality));
+      while (jpeg.length > 7500 && quality > 30) {
+        quality -= 10;
+        jpeg = Uint8List.fromList(img.encodeJpg(square, quality: quality));
+      }
+      return base64Encode(jpeg);
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<String> saveIncomingBytes({

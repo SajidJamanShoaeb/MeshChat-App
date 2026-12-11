@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../state/app_controller.dart';
+import '../widgets/user_avatar.dart';
 
 class MeshMonitorScreen extends StatelessWidget {
   final AppController controller;
@@ -55,7 +56,7 @@ class MeshMonitorScreen extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 14),
-        Text('Discovered Nodes (BLE GATT & Wi-Fi)', style: theme.textTheme.titleSmall),
+        Text('Discovered Nodes (Unified Wi-Fi & BLE)', style: theme.textTheme.titleSmall),
         const SizedBox(height: 8),
         if (discovered.isEmpty)
           const Card(
@@ -68,18 +69,18 @@ class MeshMonitorScreen extends StatelessWidget {
           ...discovered.map(
             (d) => Card(
               child: ListTile(
-                leading: Icon(
-                  d.address.startsWith('ble:') ? Icons.bluetooth : Icons.wifi,
+                leading: UserAvatar(
+                  displayName: d.displayName,
+                  avatarBase64: d.avatarBase64,
+                  isOnline: true,
                 ),
                 title: Text('${d.displayName} (@${d.username})'),
-                subtitle: Text(
-                  d.address.startsWith('ble:')
-                      ? '${d.transportLabel} • ${d.address.substring(4)}'
-                      : '${d.transportLabel} • ${d.address}:${d.tcpPort}',
-                ),
+                subtitle: Text('${d.transportBadge} • ${d.detailSubtitle}'),
                 trailing: FilledButton.tonal(
-                  onPressed: () =>
-                      engine.connectToDiscoveredPeer(d.address, port: d.tcpPort),
+                  onPressed: () => engine.connectToDiscoveredPeer(
+                    d.preferredAddress,
+                    port: d.tcpPort,
+                  ),
                   child: const Text('Connect'),
                 ),
               ),
@@ -99,7 +100,11 @@ class MeshMonitorScreen extends StatelessWidget {
           ...routes.map(
             (r) => Card(
               child: ListTile(
-                leading: Icon(r.isDirect ? Icons.link : Icons.alt_route),
+                leading: UserAvatar(
+                  displayName: r.displayName,
+                  avatarBase64: r.avatarBase64,
+                  isOnline: true,
+                ),
                 title: Text('${r.displayName} (@${r.peerId})'),
                 subtitle: Text(
                   r.isDirect

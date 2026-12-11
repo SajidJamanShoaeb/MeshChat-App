@@ -16,9 +16,17 @@ class VoiceCallEngine extends ChangeNotifier {
   VoiceCallState get state => _state;
 
   RawDatagramSocket? _udpSocket;
+  StreamSubscription<RawSocketEvent>? _udpSub;
   StreamSubscription<Uint8List>? _micSub;
   Timer? _durationTimer;
+  Timer? _punchTimer;
+  DateTime? _callStartedAt;
   int _seq = 0;
+  bool _dirtyCounters = false;
+
+  /// Optional Mesh TCP fallback sender when UDP is unreachable or multi-hop.
+  Future<void> Function(String peerUsername, Uint8List pcmBytes)?
+      onSendTcpVoicePcm;
 
   Future<int> ensureSocketBound() async {
     if (_udpSocket != null) return _udpSocket!.port;
@@ -26,17 +34,28 @@ class VoiceCallEngine extends ChangeNotifier {
       _udpSocket = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         defaultVoiceUdpPort,
+        reuseAddress: true,
       );
     } catch (_) {
-      _udpSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      _udpSocket = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        0,
+        reuseAddress: true,
+      );
     }
+    _attachUdpListener();
     return _udpSocket!.port;
+  }
+
+  Future<bool> ensureMicrophonePermission() {
+    return PlatformBridge.requestMicrophonePermission();
   }
 
   void setOutgoingRinging({
     required String callId,
     required String peerUsername,
     required String peerDisplayName,
+    String peerAvatarBase64 = '',
     required String? peerIp,
   }) {
     _state = VoiceCallState(
@@ -44,6 +63,7 @@ class VoiceCallEngine extends ChangeNotifier {
       callId: callId,
       peerUsername: peerUsername,
       peerDisplayName: peerDisplayName,
+      peerAvatarBase64: peerAvatarBase64,
       peerIp: peerIp,
       statusNote: 'Calling @$peerUsername over Wi-Fi...',
     );
@@ -54,6 +74,7 @@ class VoiceCallEngine extends ChangeNotifier {
     required String callId,
     required String peerUsername,
     required String peerDisplayName,
+    String peerAvatarBase64 = '',
     required String? peerIp,
     required int peerUdpPort,
   }) {
@@ -63,6 +84,7 @@ class VoiceCallEngine extends ChangeNotifier {
       callId: callId,
       peerUsername: peerUsername,
       peerDisplayName: peerDisplayName,
+      peerAvatarBase64: peerAvatarBase64,
       peerIp: peerIp,
       peerUdpPort: peerUdpPort > 0 ? peerUdpPort : defaultVoiceUdpPort,
       statusNote: 'Incoming Wi-Fi Voice Call',
@@ -77,6 +99,8 @@ class VoiceCallEngine extends ChangeNotifier {
     final resolvedIp = remoteIp ?? _state.peerIp;
     final resolvedPort = remotePort > 0 ? remotePort : _state.peerUdpPort;
 
+    _callStartedAt = DateTime.now();
+    _seq = 0;
     _state = _state.copyWith(
       phase: VoiceCallPhase.active,
       peerIp: resolvedIp,
@@ -86,7 +110,7 @@ class VoiceCallEngine extends ChangeNotifier {
       packetsReceived: 0,
       statusNote: resolvedIp != null
           ? 'Connected ($resolvedIp)'
-          : 'Connected (awaiting UDP packet)',
+          : 'Connected (Mesh Voice)',
     );
     notifyListeners();
 
@@ -95,8 +119,15 @@ class VoiceCallEngine extends ChangeNotifier {
     await PlatformBridge.setSpeakerphone(_state.isSpeakerOn);
 
     _startDurationTimer();
-    _listenUdpAudio();
+    _startUdpHolePunch();
     await _startMicrophoneCapture();
+  }
+
+  void receiveFallbackVoicePcm(Uint8List pcmBytes) {
+    if (_state.phase != VoiceCallPhase.active || pcmBytes.isEmpty) return;
+    PlatformBridge.writeAudioPcm(pcmBytes);
+    _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
+    _dirtyCounters = true;
   }
 
   void toggleMute() {
@@ -114,10 +145,15 @@ class VoiceCallEngine extends ChangeNotifier {
   Future<void> endCall([String reason = '']) async {
     _durationTimer?.cancel();
     _durationTimer = null;
+    _punchTimer?.cancel();
+    _punchTimer = null;
+    _callStartedAt = null;
     await _micSub?.cancel();
     _micSub = null;
     await PlatformBridge.stopMic();
 
+    await _udpSub?.cancel();
+    _udpSub = null;
     _udpSocket?.close();
     _udpSocket = null;
     await PlatformBridge.stopAudioPlayer();
@@ -130,31 +166,70 @@ class VoiceCallEngine extends ChangeNotifier {
     _durationTimer?.cancel();
     _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_state.phase != VoiceCallPhase.active) return;
+      _dirtyCounters = false;
       _state = _state.copyWith(durationSeconds: _state.durationSeconds + 1);
       notifyListeners();
     });
   }
 
-  void _listenUdpAudio() {
-    final socket = _udpSocket;
-    if (socket == null) return;
-    socket.listen((event) {
-      if (event != RawSocketEvent.read || _state.phase != VoiceCallPhase.active) {
+  void _startUdpHolePunch() {
+    _punchTimer?.cancel();
+    _sendUdpKeepalive();
+    _punchTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (_state.phase != VoiceCallPhase.active) {
+        _punchTimer?.cancel();
         return;
       }
+      if (_state.packetsReceived > 0) {
+        _punchTimer?.cancel();
+        return;
+      }
+      _sendUdpKeepalive();
+    });
+  }
+
+  void _sendUdpKeepalive() {
+    final socket = _udpSocket;
+    final targetIp = _state.peerIp;
+    if (socket == null || targetIp == null || targetIp.isEmpty) return;
+    final header = Uint8List(_headerBytes);
+    final bd = ByteData.sublistView(header, 0, _headerBytes);
+    bd.setInt32(0, _voiceMagic, Endian.big);
+    bd.setInt32(4, -1, Endian.big);
+    try {
+      socket.send(header, InternetAddress(targetIp), _state.peerUdpPort);
+    } catch (_) {}
+  }
+
+  void _attachUdpListener() {
+    final socket = _udpSocket;
+    if (socket == null) return;
+    _udpSub?.cancel();
+    _udpSub = socket.listen((event) {
+      if (event != RawSocketEvent.read) return;
       final dg = socket.receive();
-      if (dg == null || dg.data.length <= _headerBytes) return;
+      if (dg == null || dg.data.length < _headerBytes) return;
       final bd = ByteData.sublistView(dg.data, 0, _headerBytes);
       if (bd.getInt32(0, Endian.big) != _voiceMagic) return;
 
-      final pcm = Uint8List.sublistView(dg.data, _headerBytes);
-      PlatformBridge.writeAudioPcm(pcm);
-      _state = _state.copyWith(
-        packetsReceived: _state.packetsReceived + 1,
-        peerIp: _state.peerIp ?? dg.address.address,
-        peerUdpPort: _state.peerIp == null ? dg.port : _state.peerUdpPort,
-      );
-      notifyListeners();
+      if (_state.phase != VoiceCallPhase.active) return;
+
+      // Update peer UDP endpoint if learned from incoming packet
+      if (_state.peerIp == null ||
+          _state.peerIp!.isEmpty ||
+          dg.port != _state.peerUdpPort) {
+        _state = _state.copyWith(
+          peerIp: dg.address.address,
+          peerUdpPort: dg.port,
+        );
+      }
+
+      if (dg.data.length > _headerBytes) {
+        final pcm = Uint8List.sublistView(dg.data, _headerBytes);
+        PlatformBridge.writeAudioPcm(pcm);
+        _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
+        _dirtyCounters = true;
+      }
     });
   }
 
@@ -166,26 +241,49 @@ class VoiceCallEngine extends ChangeNotifier {
       return;
     }
 
+    await _micSub?.cancel();
     _micSub = PlatformBridge.micPcmStream().listen((pcmBytes) {
-      if (_state.phase != VoiceCallPhase.active) return;
-      final targetIp = _state.peerIp;
-      final socket = _udpSocket;
-      if (targetIp == null || socket == null) return;
+      if (_state.phase != VoiceCallPhase.active || pcmBytes.isEmpty) return;
 
       final payload =
           _state.isMuted ? Uint8List(pcmBytes.length) : pcmBytes;
-      final frame = Uint8List(_headerBytes + payload.length);
-      final bd = ByteData.sublistView(frame, 0, _headerBytes);
-      bd.setInt32(0, _voiceMagic, Endian.big);
-      bd.setInt32(4, _seq++, Endian.big);
-      frame.setRange(_headerBytes, frame.length, payload);
 
-      try {
-        socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
+      final targetIp = _state.peerIp;
+      final socket = _udpSocket;
+      var udpAttempted = false;
+      if (targetIp != null && targetIp.isNotEmpty && socket != null) {
+        final frame = Uint8List(_headerBytes + payload.length);
+        final bd = ByteData.sublistView(frame, 0, _headerBytes);
+        bd.setInt32(0, _voiceMagic, Endian.big);
+        bd.setInt32(4, _seq++, Endian.big);
+        frame.setRange(_headerBytes, frame.length, payload);
+        try {
+          socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
+          udpAttempted = true;
+        } catch (_) {}
+      }
+
+      // Automatic TCP/Mesh fallback if UDP hasn't received audio yet (e.g. strict Linux firewall or relay)
+      final startedAt = _callStartedAt;
+      final useTcpFallback = targetIp == null ||
+          targetIp.isEmpty ||
+          (_state.packetsReceived == 0 &&
+              startedAt != null &&
+              DateTime.now().difference(startedAt).inMilliseconds > 1200);
+
+      if (useTcpFallback && onSendTcpVoicePcm != null) {
+        unawaited(onSendTcpVoicePcm!.call(_state.peerUsername, payload));
+      }
+
+      if (udpAttempted || useTcpFallback) {
         _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
-      } catch (_) {}
+        _dirtyCounters = true;
+      }
     });
 
     await PlatformBridge.startMic(sampleRate: sampleRate);
+    if (_dirtyCounters) {
+      notifyListeners();
+    }
   }
 }

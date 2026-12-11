@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import '../../core/media/image_compression_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/user_avatar.dart';
 
 class AuthScreen extends StatefulWidget {
   final AppController controller;
@@ -14,6 +17,8 @@ class _AuthScreenState extends State<AuthScreen> {
   final _displayCtrl = TextEditingController();
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  final _picker = ImagePicker();
+  String _avatarBase64 = '';
 
   @override
   void dispose() {
@@ -21,6 +26,15 @@ class _AuthScreenState extends State<AuthScreen> {
     _userCtrl.dispose();
     _passCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickProfilePhoto() async {
+    final picked = await _picker.pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    final b64 = await ImageCompressionService.compressAvatarToBase64(picked.path);
+    if (b64 != null && mounted) {
+      setState(() => _avatarBase64 = b64);
+    }
   }
 
   @override
@@ -64,7 +78,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                   ),
                                 ),
                                 Text(
-                                  'Wi-Fi Direct & mDNS • Zero Internet • Zero Bluetooth',
+                                  'Wi-Fi Direct, Hotspot & BLE • Zero Internet',
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: theme.colorScheme.onSurfaceVariant,
                                   ),
@@ -86,8 +100,50 @@ class _AuthScreenState extends State<AuthScreen> {
                       ),
                       const SizedBox(height: 18),
                       if (_isRegister) ...[
+                        Row(
+                          children: [
+                            InkWell(
+                              onTap: _pickProfilePhoto,
+                              borderRadius: BorderRadius.circular(32),
+                              child: UserAvatar(
+                                displayName: _displayCtrl.text.isNotEmpty
+                                    ? _displayCtrl.text
+                                    : 'M',
+                                avatarBase64: _avatarBase64,
+                                radius: 28,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  OutlinedButton.icon(
+                                    onPressed: _pickProfilePhoto,
+                                    icon: const Icon(Icons.add_a_photo_outlined, size: 18),
+                                    label: Text(
+                                      _avatarBase64.isEmpty
+                                          ? 'Optional Photo'
+                                          : 'Change Photo',
+                                    ),
+                                  ),
+                                  if (_avatarBase64.isNotEmpty) ...[
+                                    const SizedBox(width: 6),
+                                    IconButton(
+                                      tooltip: 'Clear photo',
+                                      onPressed: () =>
+                                          setState(() => _avatarBase64 = ''),
+                                      icon: const Icon(Icons.close),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
                         TextField(
                           controller: _displayCtrl,
+                          onChanged: (_) => setState(() {}),
                           decoration: const InputDecoration(
                             labelText: 'Display Name',
                             prefixIcon: Icon(Icons.badge_outlined),
@@ -136,6 +192,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                     displayName: _displayCtrl.text,
                                     username: _userCtrl.text,
                                     password: _passCtrl.text,
+                                    avatarBase64: _avatarBase64,
                                   );
                                 } else {
                                   ctrl.login(

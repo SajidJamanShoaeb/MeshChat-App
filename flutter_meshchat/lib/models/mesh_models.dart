@@ -18,6 +18,7 @@ enum MeshPacketType {
   callAccept,
   callDecline,
   callEnd,
+  voicePcm,
 }
 
 enum VoiceCallPhase { idle, outgoingRinging, incomingRinging, active }
@@ -29,6 +30,7 @@ class LocalAccount {
   final String passwordSalt;
   final String publicKeyBase64;
   final String privateKeyJson;
+  final String avatarBase64;
   final int createdAt;
 
   const LocalAccount({
@@ -38,10 +40,14 @@ class LocalAccount {
     required this.passwordSalt,
     required this.publicKeyBase64,
     required this.privateKeyJson,
+    this.avatarBase64 = '',
     required this.createdAt,
   });
 
-  LocalAccount copyWith({String? displayName}) {
+  LocalAccount copyWith({
+    String? displayName,
+    String? avatarBase64,
+  }) {
     return LocalAccount(
       username: username,
       displayName: displayName ?? this.displayName,
@@ -49,6 +55,7 @@ class LocalAccount {
       passwordSalt: passwordSalt,
       publicKeyBase64: publicKeyBase64,
       privateKeyJson: privateKeyJson,
+      avatarBase64: avatarBase64 ?? this.avatarBase64,
       createdAt: createdAt,
     );
   }
@@ -60,6 +67,7 @@ class LocalAccount {
         'password_salt': passwordSalt,
         'public_key': publicKeyBase64,
         'private_key': privateKeyJson,
+        'avatar_base64': avatarBase64,
         'created_at': createdAt,
       };
 
@@ -70,6 +78,7 @@ class LocalAccount {
         passwordSalt: map['password_salt'] as String,
         publicKeyBase64: map['public_key'] as String,
         privateKeyJson: map['private_key'] as String,
+        avatarBase64: (map['avatar_base64'] as String?) ?? '',
         createdAt: map['created_at'] as int,
       );
 }
@@ -79,6 +88,7 @@ class PeerContact {
   final String username;
   final String displayName;
   final String publicKeyBase64;
+  final String avatarBase64;
   final bool isFriend;
   final PeerReachability reachability;
   final int hopCount;
@@ -94,6 +104,7 @@ class PeerContact {
     required this.username,
     required this.displayName,
     required this.publicKeyBase64,
+    this.avatarBase64 = '',
     required this.isFriend,
     required this.reachability,
     required this.hopCount,
@@ -112,6 +123,7 @@ class PeerContact {
         'username': username,
         'display_name': displayName,
         'public_key': publicKeyBase64,
+        'avatar_base64': avatarBase64,
         'is_friend': isFriend ? 1 : 0,
         'reachability': reachability.name,
         'hop_count': hopCount,
@@ -128,6 +140,7 @@ class PeerContact {
         username: map['username'] as String,
         displayName: map['display_name'] as String,
         publicKeyBase64: (map['public_key'] as String?) ?? '',
+        avatarBase64: (map['avatar_base64'] as String?) ?? '',
         isFriend: (map['is_friend'] as int? ?? 0) == 1,
         reachability: PeerReachability.values.firstWhere(
           (e) => e.name == map['reachability'],
@@ -217,6 +230,7 @@ class RouteAdvertisement {
   final String peerId;
   final String displayName;
   final String publicKeyBase64;
+  final String avatarBase64;
   final int hopsAway;
   final String viaNodeName;
   final String? ipAddress;
@@ -225,6 +239,7 @@ class RouteAdvertisement {
     required this.peerId,
     required this.displayName,
     required this.publicKeyBase64,
+    this.avatarBase64 = '',
     required this.hopsAway,
     required this.viaNodeName,
     this.ipAddress,
@@ -234,6 +249,7 @@ class RouteAdvertisement {
         'peerId': peerId,
         'displayName': displayName,
         'publicKeyBase64': publicKeyBase64,
+        'avatarBase64': avatarBase64,
         'hopsAway': hopsAway,
         'viaNodeName': viaNodeName,
         'ipAddress': ipAddress,
@@ -244,6 +260,7 @@ class RouteAdvertisement {
         peerId: json['peerId'] as String? ?? '',
         displayName: json['displayName'] as String? ?? '',
         publicKeyBase64: json['publicKeyBase64'] as String? ?? '',
+        avatarBase64: json['avatarBase64'] as String? ?? '',
         hopsAway: json['hopsAway'] as int? ?? 1,
         viaNodeName: json['viaNodeName'] as String? ?? '',
         ipAddress: json['ipAddress'] as String?,
@@ -260,6 +277,7 @@ class MeshPacket {
   final String senderId;
   final String senderName;
   final String senderPublicKey;
+  final String senderAvatarBase64;
   final String receiverId;
   final int hopCount;
   final int maxHops;
@@ -278,6 +296,7 @@ class MeshPacket {
     required this.senderId,
     required this.senderName,
     required this.senderPublicKey,
+    this.senderAvatarBase64 = '',
     required this.receiverId,
     this.hopCount = defaultHopLimit,
     this.maxHops = defaultHopLimit,
@@ -304,6 +323,7 @@ class MeshPacket {
       senderId: senderId,
       senderName: senderName,
       senderPublicKey: senderPublicKey,
+      senderAvatarBase64: senderAvatarBase64,
       receiverId: receiverId,
       hopCount: hopCount ?? this.hopCount,
       maxHops: maxHops,
@@ -326,6 +346,7 @@ class MeshPacket {
         'senderId': senderId,
         'senderName': senderName,
         'senderPublicKey': senderPublicKey,
+        'senderAvatarBase64': senderAvatarBase64,
         'receiverId': receiverId,
         'hopCount': hopCount,
         'maxHops': maxHops,
@@ -353,6 +374,7 @@ class MeshPacket {
         senderId: raw['senderId'] as String? ?? '',
         senderName: raw['senderName'] as String? ?? '',
         senderPublicKey: raw['senderPublicKey'] as String? ?? '',
+        senderAvatarBase64: raw['senderAvatarBase64'] as String? ?? '',
         receiverId: raw['receiverId'] as String? ?? '',
         hopCount: raw['hopCount'] as int? ?? defaultHopLimit,
         maxHops: raw['maxHops'] as int? ?? defaultHopLimit,
@@ -378,28 +400,77 @@ class MeshPacket {
 
 class DiscoveredServicePeer {
   final String address;
+  final String? wifiAddress;
+  final String? p2pAddress;
+  final String? bleDeviceId;
   final String username;
   final String displayName;
   final String keyFingerprint;
+  final String publicKeyBase64;
+  final String avatarBase64;
   final String transportLabel;
+  final Set<String> transports;
   final int tcpPort;
   final int lastSeenMs;
 
   const DiscoveredServicePeer({
     required this.address,
+    this.wifiAddress,
+    this.p2pAddress,
+    this.bleDeviceId,
     required this.username,
     required this.displayName,
     required this.keyFingerprint,
+    this.publicKeyBase64 = '',
+    this.avatarBase64 = '',
     required this.transportLabel,
+    this.transports = const {},
     required this.tcpPort,
     required this.lastSeenMs,
   });
+
+  bool get hasWifi =>
+      transports.contains('Wi-Fi') ||
+      (wifiAddress != null && wifiAddress!.isNotEmpty) ||
+      (p2pAddress != null && p2pAddress!.isNotEmpty);
+
+  bool get hasBle =>
+      transports.contains('BLE') ||
+      (bleDeviceId != null && bleDeviceId!.isNotEmpty);
+
+  String get transportBadge {
+    if (hasWifi && hasBle) return 'Wi-Fi + BLE';
+    if (hasWifi) return 'Wi-Fi';
+    if (hasBle) return 'BLE';
+    return transportLabel;
+  }
+
+  String get preferredAddress {
+    if (wifiAddress != null && wifiAddress!.isNotEmpty) return wifiAddress!;
+    if (p2pAddress != null && p2pAddress!.isNotEmpty) return p2pAddress!;
+    if (bleDeviceId != null && bleDeviceId!.isNotEmpty) return 'ble:$bleDeviceId';
+    return address;
+  }
+
+  String get detailSubtitle {
+    if (wifiAddress != null && wifiAddress!.isNotEmpty) {
+      return '$wifiAddress:$tcpPort';
+    }
+    if (p2pAddress != null && p2pAddress!.isNotEmpty) {
+      return 'Wi-Fi Direct • $p2pAddress';
+    }
+    if (bleDeviceId != null && bleDeviceId!.isNotEmpty) {
+      return 'BLE GATT • $bleDeviceId';
+    }
+    return transportLabel;
+  }
 }
 
 class MeshRouteEntry {
   final String peerId;
   final String displayName;
   final String publicKeyBase64;
+  final String avatarBase64;
   final String nextHopLinkId;
   final String? viaNodeName;
   final int hopCount;
@@ -410,6 +481,7 @@ class MeshRouteEntry {
     required this.peerId,
     required this.displayName,
     required this.publicKeyBase64,
+    this.avatarBase64 = '',
     required this.nextHopLinkId,
     this.viaNodeName,
     required this.hopCount,
@@ -462,6 +534,7 @@ class VoiceCallState {
   final String callId;
   final String peerUsername;
   final String peerDisplayName;
+  final String peerAvatarBase64;
   final String? peerIp;
   final int peerUdpPort;
   final bool isMuted;
@@ -476,10 +549,11 @@ class VoiceCallState {
     this.callId = '',
     this.peerUsername = '',
     this.peerDisplayName = '',
+    this.peerAvatarBase64 = '',
     this.peerIp,
     this.peerUdpPort = 48212,
     this.isMuted = false,
-    this.isSpeakerOn = false,
+    this.isSpeakerOn = true,
     this.durationSeconds = 0,
     this.packetsSent = 0,
     this.packetsReceived = 0,
@@ -491,6 +565,7 @@ class VoiceCallState {
     String? callId,
     String? peerUsername,
     String? peerDisplayName,
+    String? peerAvatarBase64,
     String? peerIp,
     int? peerUdpPort,
     bool? isMuted,
@@ -505,6 +580,7 @@ class VoiceCallState {
       callId: callId ?? this.callId,
       peerUsername: peerUsername ?? this.peerUsername,
       peerDisplayName: peerDisplayName ?? this.peerDisplayName,
+      peerAvatarBase64: peerAvatarBase64 ?? this.peerAvatarBase64,
       peerIp: peerIp ?? this.peerIp,
       peerUdpPort: peerUdpPort ?? this.peerUdpPort,
       isMuted: isMuted ?? this.isMuted,

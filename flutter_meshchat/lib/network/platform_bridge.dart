@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import '../services/permission_service.dart';
+import 'desktop_audio_bridge.dart';
 
 class PlatformBridge {
   static const _wifiChannel = MethodChannel('meshchat/wifi_p2p');
@@ -185,7 +186,10 @@ class PlatformBridge {
   }
 
   static Stream<Uint8List> micPcmStream() {
-    if (!Platform.isAndroid && !Platform.isWindows) return const Stream.empty();
+    if (Platform.isLinux || Platform.isWindows) {
+      return DesktopAudioBridge.micPcmStream();
+    }
+    if (!Platform.isAndroid) return const Stream.empty();
     return _micEvents
         .receiveBroadcastStream()
         .where((event) => event is Uint8List)
@@ -193,32 +197,52 @@ class PlatformBridge {
   }
 
   static Future<void> startMic({int sampleRate = 16000}) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (Platform.isLinux || Platform.isWindows) {
+      await DesktopAudioBridge.startMic(sampleRate: sampleRate);
+      return;
+    }
+    if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'startMic', {'sampleRate': sampleRate});
   }
 
   static Future<void> stopMic() async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (Platform.isLinux || Platform.isWindows) {
+      await DesktopAudioBridge.stopMic();
+      return;
+    }
+    if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'stopMic');
   }
 
   static Future<void> startAudioPlayer({int sampleRate = 16000}) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (Platform.isLinux || Platform.isWindows) {
+      await DesktopAudioBridge.startAudioPlayer(sampleRate: sampleRate);
+      return;
+    }
+    if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'start', {'sampleRate': sampleRate});
   }
 
   static Future<void> writeAudioPcm(Uint8List pcm) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (Platform.isLinux || Platform.isWindows) {
+      await DesktopAudioBridge.writeAudioPcm(pcm);
+      return;
+    }
+    if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'writePcm', {'pcm': pcm});
   }
 
   static Future<void> setSpeakerphone(bool enabled) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'setSpeakerphone', {'enabled': enabled});
   }
 
   static Future<void> stopAudioPlayer() async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (Platform.isLinux || Platform.isWindows) {
+      await DesktopAudioBridge.stopAudioPlayer();
+      return;
+    }
+    if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'stop');
   }
 }

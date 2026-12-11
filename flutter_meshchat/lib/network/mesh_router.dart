@@ -6,6 +6,7 @@ class DirectLinkPeer {
   final String username;
   final String displayName;
   final String publicKeyBase64;
+  final String avatarBase64;
   final String? ipAddress;
 
   const DirectLinkPeer({
@@ -13,6 +14,7 @@ class DirectLinkPeer {
     required this.username,
     required this.displayName,
     required this.publicKeyBase64,
+    this.avatarBase64 = '',
     this.ipAddress,
   });
 }
@@ -95,6 +97,7 @@ class MeshRouter {
         peerId: direct.username,
         displayName: direct.displayName,
         publicKeyBase64: direct.publicKeyBase64,
+        avatarBase64: direct.avatarBase64,
         nextHopLinkId: direct.linkId,
         hopCount: 1,
         isDirect: true,
@@ -108,6 +111,7 @@ class MeshRouter {
     required String localUsername,
     required String localDisplayName,
     required String localPublicKey,
+    String localAvatarBase64 = '',
     required String? localIp,
     required int hopLimit,
   }) {
@@ -118,6 +122,7 @@ class MeshRouter {
             peerId: r.peerId,
             displayName: r.displayName,
             publicKeyBase64: r.publicKeyBase64,
+            avatarBase64: r.avatarBase64,
             hopsAway: r.hopCount,
             viaNodeName: localDisplayName,
             ipAddress: r.ipAddress,
@@ -130,6 +135,7 @@ class MeshRouter {
       senderId: localUsername,
       senderName: localDisplayName,
       senderPublicKey: localPublicKey,
+      senderAvatarBase64: localAvatarBase64,
       receiverId: MeshPacket.broadcastTarget,
       hopCount: 1,
       maxHops: 1,
@@ -192,10 +198,12 @@ class MeshRouter {
       return _processHello(fromLinkId, packet, localUsername, maxConfiguredHops);
     }
 
-    if (_seenPackets.containsKey(packet.packetId)) {
-      return DuplicateDroppedDecision();
+    if (packet.type != MeshPacketType.voicePcm) {
+      if (_seenPackets.containsKey(packet.packetId)) {
+        return DuplicateDroppedDecision();
+      }
+      _recordSeen(packet.packetId);
     }
-    _recordSeen(packet.packetId);
 
     if (packet.receiverId == localUsername) {
       return DeliverToLocalDecision(packet);
@@ -230,6 +238,9 @@ class MeshRouter {
       visitedNodes: updatedVisited.toSet(),
     );
     if (targets.isEmpty) {
+      if (packet.type == MeshPacketType.voicePcm) {
+        return RelayBlockedDecision('No relay target for voice');
+      }
       if (_relayBuffer.length >= maxRelayBuffer) {
         _relayBuffer.removeFirst();
       }
@@ -260,12 +271,14 @@ class MeshRouter {
     if (prev == null ||
         prev.username != packet.senderId ||
         prev.displayName != packet.senderName ||
+        prev.avatarBase64 != packet.senderAvatarBase64 ||
         prev.ipAddress != packet.senderIp) {
       _directLinks[fromLinkId] = DirectLinkPeer(
         linkId: fromLinkId,
         username: packet.senderId,
         displayName: packet.senderName,
         publicKeyBase64: packet.senderPublicKey,
+        avatarBase64: packet.senderAvatarBase64,
         ipAddress: packet.senderIp,
       );
       changed = true;
@@ -275,11 +288,13 @@ class MeshRouter {
     if (existingDirect == null ||
         !existingDirect.isDirect ||
         existingDirect.displayName != packet.senderName ||
+        existingDirect.avatarBase64 != packet.senderAvatarBase64 ||
         existingDirect.ipAddress != packet.senderIp) {
       _routes[packet.senderId] = MeshRouteEntry(
         peerId: packet.senderId,
         displayName: packet.senderName,
         publicKeyBase64: packet.senderPublicKey,
+        avatarBase64: packet.senderAvatarBase64,
         nextHopLinkId: fromLinkId,
         hopCount: 1,
         isDirect: true,
@@ -302,6 +317,7 @@ class MeshRouter {
           peerId: adv.peerId,
           displayName: adv.displayName,
           publicKeyBase64: adv.publicKeyBase64,
+          avatarBase64: adv.avatarBase64,
           nextHopLinkId: fromLinkId,
           viaNodeName: packet.senderName,
           hopCount: candidateHops,

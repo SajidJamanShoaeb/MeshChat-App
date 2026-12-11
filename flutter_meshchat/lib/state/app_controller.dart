@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core/crypto/crypto_service.dart';
 import '../core/db/local_database.dart';
+import '../core/media/image_compression_service.dart';
 import '../models/mesh_models.dart';
 import '../network/platform_bridge.dart';
 import '../network/voice_call_engine.dart';
@@ -46,7 +47,14 @@ class AppController extends ChangeNotifier {
   String? get selectedPeerUsername => _selectedPeerUsername;
   String? get authError => _authError;
   bool get isBusy => _isBusy;
-  bool get hasPermissions => _hasPermissions;
+
+  /// Never shows the Android permission banner once permissions are granted
+  /// OR while Wi-Fi/BLE mesh discovery is already actively running.
+  bool get hasPermissions =>
+      !Platform.isAndroid ||
+      _hasPermissions ||
+      meshEngine.isRunning ||
+      meshEngine.discoveredPeers.isNotEmpty;
 
   PeerContact? get selectedPeer {
     if (_selectedPeerUsername == null) return null;
@@ -110,7 +118,7 @@ class AppController extends ChangeNotifier {
         if (!permOk) {
           permOk = await PlatformBridge.requestWifiMeshPermissions();
         }
-        _hasPermissions = permOk;
+        _hasPermissions = permOk || meshEngine.isRunning;
         notifyListeners();
 
         if (forceHardwarePrompt || !_didAutoPromptThisSession) {
@@ -122,7 +130,7 @@ class AppController extends ChangeNotifier {
       }
 
       await _syncMeshSafely();
-      if (_account != null && _hasPermissions) {
+      if (_account != null && hasPermissions) {
         await meshEngine.manualScanBurst();
       }
     } catch (_) {
@@ -147,6 +155,7 @@ class AppController extends ChangeNotifier {
     required String displayName,
     required String username,
     required String password,
+    String avatarBase64 = '',
   }) async {
     final cleanUser = username.trim().toLowerCase().replaceAll(' ', '');
     final cleanName = displayName.trim();
@@ -184,6 +193,7 @@ class AppController extends ChangeNotifier {
         passwordSalt: salt,
         publicKeyBase64: keys.publicKeyBase64,
         privateKeyJson: keys.privateKeyJson,
+        avatarBase64: avatarBase64,
         createdAt: DateTime.now().millisecondsSinceEpoch,
       );
 
@@ -265,6 +275,28 @@ class AppController extends ChangeNotifier {
     unawaited(_syncMeshSafely());
   }
 
+  Future<void> updateAvatarFromPath(String imagePath) async {
+    final current = _account;
+    if (current == null) return;
+    final b64 = await ImageCompressionService.compressAvatarToBase64(imagePath);
+    if (b64 == null) return;
+    final updated = current.copyWith(avatarBase64: b64);
+    await db.saveAccount(updated);
+    _account = updated;
+    notifyListeners();
+    unawaited(_syncMeshSafely());
+  }
+
+  Future<void> clearAvatar() async {
+    final current = _account;
+    if (current == null) return;
+    final updated = current.copyWith(avatarBase64: '');
+    await db.saveAccount(updated);
+    _account = updated;
+    notifyListeners();
+    unawaited(_syncMeshSafely());
+  }
+
   Future<void> logout() async {
     await db.setSetting('active_username', '');
     _account = null;
@@ -295,19 +327,25 @@ class AppController extends ChangeNotifier {
 
   Future<void> addFriendAndOpen(PeerContact peer) async {
     if (_account == null) return;
+    final prev = await db.getPeer(_account!.username, peer.username);
     await db.upsertPeer(
       PeerContact(
         ownerUsername: _account!.username,
         username: peer.username,
         displayName: peer.displayName,
-        publicKeyBase64: peer.publicKeyBase64,
+        publicKeyBase64: peer.publicKeyBase64.isNotEmpty
+            ? peer.publicKeyBase64
+            : (prev?.publicKeyBase64 ?? ''),
+        avatarBase64: peer.avatarBase64.isNotEmpty
+            ? peer.avatarBase64
+            : (prev?.avatarBase64 ?? ''),
         isFriend: true,
         reachability: peer.reachability,
         hopCount: peer.hopCount,
         viaPeerName: peer.viaPeerName,
-        lastIpAddress: peer.lastIpAddress,
-        deviceAddress: peer.deviceAddress,
-        lastMessagePreview: peer.lastMessagePreview,
+        lastIpAddress: peer.lastIpAddress ?? prev?.lastIpAddress,
+        deviceAddress: peer.deviceAddress ?? prev?.deviceAddress,
+        lastMessagePreview: prev?.lastMessagePreview ?? peer.lastMessagePreview,
         lastSeenMs: peer.lastSeenMs,
       ),
     );

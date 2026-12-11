@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/mesh_models.dart';
 import '../../state/app_controller.dart';
+import '../widgets/user_avatar.dart';
 
 class ChatScreen extends StatefulWidget {
   final AppController controller;
@@ -61,34 +62,11 @@ class _ChatScreenState extends State<ChatScreen> {
                     icon: const Icon(Icons.arrow_back),
                     onPressed: widget.onBack,
                   ),
-                Stack(
-                  children: [
-                    CircleAvatar(
-                      backgroundColor: theme.colorScheme.primaryContainer,
-                      child: Text(
-                        peer.displayName.isNotEmpty
-                            ? peer.displayName[0].toUpperCase()
-                            : '?',
-                      ),
-                    ),
-                    if (peer.isActiveOnline)
-                      Positioned(
-                        right: 0,
-                        bottom: 0,
-                        child: Container(
-                          width: 12,
-                          height: 12,
-                          decoration: BoxDecoration(
-                            color: AppTheme.meshAccentMint,
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: theme.colorScheme.surface,
-                              width: 2,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
+                UserAvatar(
+                  displayName: peer.displayName,
+                  avatarBase64: peer.avatarBase64,
+                  isOnline: peer.isActiveOnline,
+                  onlineDotColor: AppTheme.meshAccentMint,
                 ),
                 const SizedBox(width: 12),
                 Expanded(

@@ -48,7 +48,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 1,
+        version: 2,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -58,6 +58,7 @@ class LocalDatabase {
               password_salt TEXT NOT NULL,
               public_key TEXT NOT NULL,
               private_key TEXT NOT NULL,
+              avatar_base64 TEXT NOT NULL DEFAULT '',
               created_at INTEGER NOT NULL
             )
           ''');
@@ -68,6 +69,7 @@ class LocalDatabase {
               username TEXT NOT NULL,
               display_name TEXT NOT NULL,
               public_key TEXT NOT NULL DEFAULT '',
+              avatar_base64 TEXT NOT NULL DEFAULT '',
               is_friend INTEGER NOT NULL DEFAULT 0,
               reachability TEXT NOT NULL DEFAULT 'offline',
               hop_count INTEGER NOT NULL DEFAULT 0,
@@ -105,6 +107,20 @@ class LocalDatabase {
               value TEXT NOT NULL
             )
           ''');
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            try {
+              await db.execute(
+                "ALTER TABLE local_accounts ADD COLUMN avatar_base64 TEXT NOT NULL DEFAULT ''",
+              );
+            } catch (_) {}
+            try {
+              await db.execute(
+                "ALTER TABLE peers ADD COLUMN avatar_base64 TEXT NOT NULL DEFAULT ''",
+              );
+            } catch (_) {}
+          }
         },
       ).timeout(_ioTimeout);
       return _db;

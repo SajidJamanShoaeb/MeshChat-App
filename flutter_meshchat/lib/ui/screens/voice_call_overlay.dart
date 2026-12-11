@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/mesh_models.dart';
 import '../../state/app_controller.dart';
+import '../widgets/user_avatar.dart';
 
 class VoiceCallOverlay extends StatelessWidget {
   final AppController controller;
@@ -25,14 +26,12 @@ class VoiceCallOverlay extends StatelessWidget {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                CircleAvatar(
+                UserAvatar(
+                  displayName: call.peerDisplayName,
+                  avatarBase64: call.peerAvatarBase64,
                   radius: 46,
-                  backgroundColor: theme.colorScheme.primaryContainer,
-                  child: Icon(
-                    Icons.graphic_eq,
-                    size: 44,
-                    color: theme.colorScheme.onPrimaryContainer,
-                  ),
+                  isOnline: call.phase == VoiceCallPhase.active,
+                  onlineDotColor: AppTheme.meshAccentMint,
                 ),
                 const SizedBox(height: 18),
                 Text(
