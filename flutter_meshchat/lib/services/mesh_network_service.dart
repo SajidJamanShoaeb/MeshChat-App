@@ -150,6 +150,67 @@ class MeshNetworkService extends ChangeNotifier {
     }
   }
 
+  /// Zero-touch Linux Bluetooth daemon check/start before BLE operations.
+  Future<bool> ensureLinuxBluetoothService() async {
+    if (!Platform.isLinux) return true;
+    try {
+      final check = await Process.run('systemctl', ['is-active', 'bluetooth'])
+          .timeout(const Duration(seconds: 3));
+      if (check.exitCode == 0 && check.stdout.toString().trim() == 'active') {
+        return true;
+      }
+      var res = await Process.run(
+        'pkexec',
+        ['systemctl', 'enable', '--now', 'bluetooth'],
+      ).timeout(const Duration(seconds: 25));
+      if (res.exitCode != 0) {
+        res = await Process.run('service', ['bluetooth', 'start'])
+            .timeout(const Duration(seconds: 5));
+      }
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Spins up a 2.4 GHz (band bg) MeshChat-Node Wi-Fi hotspot on Linux and rebinds discovery.
+  Future<String> startLinuxHotspot() async {
+    if (!Platform.isLinux) return 'Skipped (non-Linux)';
+    const args = [
+      'device',
+      'wifi',
+      'hotspot',
+      'ifname',
+      'wlan0',
+      'ssid',
+      'MeshChat-Node',
+      'band',
+      'bg',
+      'password',
+      'meshchat1234',
+    ];
+    try {
+      var res =
+          await Process.run('nmcli', args).timeout(const Duration(seconds: 12));
+      var out = '${res.stdout}\n${res.stderr}'.trim();
+      if (res.exitCode != 0 &&
+          (out.toLowerCase().contains('not authorized') ||
+              out.toLowerCase().contains('permission') ||
+              out.toLowerCase().contains('insufficient') ||
+              out.toLowerCase().contains('root'))) {
+        res = await Process.run('pkexec', ['nmcli', ...args])
+            .timeout(const Duration(seconds: 25));
+        out = '${res.stdout}\n${res.stderr}'.trim();
+      }
+      if (res.exitCode == 0) {
+        await rebindAndDiscover();
+      }
+      return 'exit=${res.exitCode} $out'.trim();
+    } catch (e) {
+      return 'error: $e';
+    }
+  }
+
   Future<void> stop() async {
     _running = false;
     _beaconTimer?.cancel();

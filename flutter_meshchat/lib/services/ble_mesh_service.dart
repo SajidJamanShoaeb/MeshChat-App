@@ -58,6 +58,7 @@ class BleMeshService {
   bool _peripheralInitialized = false;
   bool _advertising = false;
   bool _scanning = false;
+  bool _linuxBtPrompted = false;
   String _selfUsername = '';
   String _selfDisplayName = '';
   String _selfPublicKey = '';
@@ -77,13 +78,52 @@ class BleMeshService {
     required String username,
     required String displayName,
     required String publicKeyBase64,
+    bool forceLinuxBtEnable = false,
   }) async {
     _selfUsername = username;
     _selfDisplayName = displayName;
     _selfPublicKey = publicKeyBase64;
 
+    if (Platform.isLinux) {
+      await ensureLinuxBluetoothServiceActive(force: forceLinuxBtEnable);
+    }
     await startAdvertising();
     await startScan();
+  }
+
+  Future<void> ensureLinuxBluetoothServiceActive({bool force = false}) async {
+    if (!Platform.isLinux) return;
+    try {
+      final check = await Process.run('systemctl', ['is-active', 'bluetooth'])
+          .timeout(const Duration(seconds: 3));
+      final status = check.stdout.toString().trim();
+      if (check.exitCode == 0 && status == 'active') {
+        return;
+      }
+      if (_linuxBtPrompted && !force) return;
+      _linuxBtPrompted = true;
+
+      onTelemetry?.call('BLE Linux: bluetooth service is "$status", starting automatically...');
+      var startRes = await Process.run(
+        'pkexec',
+        ['systemctl', 'enable', '--now', 'bluetooth'],
+      ).timeout(const Duration(seconds: 25));
+
+      if (startRes.exitCode != 0) {
+        startRes = await Process.run('service', ['bluetooth', 'start'])
+            .timeout(const Duration(seconds: 5));
+      }
+
+      if (startRes.exitCode == 0) {
+        onTelemetry?.call('BLE Linux: bluetooth daemon enabled & running');
+      } else {
+        onTelemetry?.call(
+          'BLE Linux: could not start bluetooth (${startRes.stderr.toString().trim()})',
+        );
+      }
+    } catch (e) {
+      onTelemetry?.call('BLE Linux service check skipped: $e');
+    }
   }
 
   Future<void> stop() async {
@@ -211,6 +251,9 @@ class BleMeshService {
 
   Future<void> startScan() async {
     try {
+      if (Platform.isLinux) {
+        await ensureLinuxBluetoothServiceActive();
+      }
       final state = await UniversalBle.getBluetoothAvailabilityState()
           .timeout(const Duration(seconds: 3));
       if (state != AvailabilityState.poweredOn) {

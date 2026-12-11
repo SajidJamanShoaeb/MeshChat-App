@@ -246,6 +246,7 @@ class WifiMeshEngine extends ChangeNotifier {
         username: self.username,
         displayName: self.displayName,
         publicKeyBase64: self.publicKeyBase64,
+        forceLinuxBtEnable: true,
       ),
     );
     await _sendUdpPresenceBeacon();
@@ -276,6 +277,8 @@ class WifiMeshEngine extends ChangeNotifier {
         'wlan0',
         'ssid',
         'MeshChat-Node',
+        'band',
+        'bg',
         'password',
         'meshchat1234',
       ];
