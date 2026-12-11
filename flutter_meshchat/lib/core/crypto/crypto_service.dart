@@ -107,6 +107,52 @@ Future<String> _isolateDecryptFromPeer(
   return utf8.decode(clearBytes);
 }
 
+Future<EncryptedPayload> _isolateEncryptBytesForPeer(
+  (Uint8List rawBytes, String senderPrivateKeyJson, String receiverPublicKeyBase64) args,
+) async {
+  final (rawBytes, senderPrivJson, receiverPubBase64) = args;
+  final sharedKey = await _deriveSharedAesKeyInWorker(
+    localPrivateKeyJson: senderPrivJson,
+    remotePublicKeyBase64: receiverPubBase64,
+  );
+  final random = Random.secure();
+  final nonce = List<int>.generate(12, (_) => random.nextInt(256));
+  final aesGcm = AesGcm.with256bits();
+  final box = await aesGcm.encrypt(
+    rawBytes,
+    secretKey: sharedKey,
+    nonce: nonce,
+  );
+  final combined = Uint8List.fromList([...box.cipherText, ...box.mac.bytes]);
+  return EncryptedPayload(
+    cipherTextBase64: base64Encode(combined),
+    ivBase64: base64Encode(box.nonce),
+  );
+}
+
+Future<Uint8List> _isolateDecryptBytesFromPeer(
+  (String cipherTextBase64, String ivBase64, String receiverPrivJson, String senderPubBase64) args,
+) async {
+  final (cipherTextBase64, ivBase64, receiverPrivJson, senderPubBase64) = args;
+  final sharedKey = await _deriveSharedAesKeyInWorker(
+    localPrivateKeyJson: receiverPrivJson,
+    remotePublicKeyBase64: senderPubBase64,
+  );
+  final combined = base64Decode(cipherTextBase64);
+  if (combined.length < 16) {
+    throw const FormatException('Invalid AEAD payload');
+  }
+  final cipherText = combined.sublist(0, combined.length - 16);
+  final macBytes = combined.sublist(combined.length - 16);
+  final nonce = base64Decode(ivBase64);
+  final aesGcm = AesGcm.with256bits();
+  final clearBytes = await aesGcm.decrypt(
+    SecretBox(cipherText, nonce: nonce, mac: Mac(macBytes)),
+    secretKey: sharedKey,
+  );
+  return Uint8List.fromList(clearBytes);
+}
+
 Future<SecretKey> _deriveSharedAesKeyInWorker({
   required String localPrivateKeyJson,
   required String remotePublicKeyBase64,
@@ -206,5 +252,30 @@ class CryptoService {
         (cipherTextBase64, ivBase64, receiverPrivateKeyJson, senderPublicKeyBase64),
       ),
     ).timeout(const Duration(seconds: 3));
+  }
+
+  static Future<EncryptedPayload> encryptBytesForPeer({
+    required Uint8List rawBytes,
+    required String senderPrivateKeyJson,
+    required String receiverPublicKeyBase64,
+  }) async {
+    return Isolate.run(
+      () => _isolateEncryptBytesForPeer(
+        (rawBytes, senderPrivateKeyJson, receiverPublicKeyBase64),
+      ),
+    ).timeout(const Duration(seconds: 5));
+  }
+
+  static Future<Uint8List> decryptBytesFromPeer({
+    required String cipherTextBase64,
+    required String ivBase64,
+    required String receiverPrivateKeyJson,
+    required String senderPublicKeyBase64,
+  }) async {
+    return Isolate.run(
+      () => _isolateDecryptBytesFromPeer(
+        (cipherTextBase64, ivBase64, receiverPrivateKeyJson, senderPublicKeyBase64),
+      ),
+    ).timeout(const Duration(seconds: 5));
   }
 }

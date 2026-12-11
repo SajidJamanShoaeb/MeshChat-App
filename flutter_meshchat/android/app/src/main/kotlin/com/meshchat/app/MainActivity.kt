@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -17,10 +18,12 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
+import java.io.ByteArrayOutputStream
 import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
@@ -234,6 +237,13 @@ class MainActivity : FlutterActivity() {
                     }
                     "getBatteryTelemetry" -> {
                         result.success(readBatteryTelemetry())
+                    }
+                    "getVideoThumbnail" -> {
+                        val path = call.argument<String>("path").orEmpty()
+                        Thread {
+                            val bytes = extractVideoThumbnailBytes(path)
+                            mainHandler.post { result.success(bytes) }
+                        }.start()
                     }
                     else -> result.notImplemented()
                 }
@@ -786,6 +796,38 @@ class MainActivity : FlutterActivity() {
             }
             raw?.takeIf { it.isNotBlank() }
         }.distinct()
+    }
+
+    private fun extractVideoThumbnailBytes(path: String): ByteArray? {
+        if (path.isBlank()) return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val bmp = retriever.getFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+                ?: return null
+            val maxDim = 320
+            val scale = minOf(maxDim.toFloat() / bmp.width, maxDim.toFloat() / bmp.height, 1f)
+            val scaled = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                bmp
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+            if (scaled !== bmp) scaled.recycle()
+            bmp.recycle()
+            out.toByteArray()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     @Suppress("DEPRECATION")

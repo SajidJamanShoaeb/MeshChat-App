@@ -83,4 +83,47 @@ class ImageCompressionService {
     await File(filePath).writeAsBytes(bytes, flush: true);
     return filePath;
   }
+
+  static Future<Directory> ensureChatMediaDir() async {
+    final baseDir = await getApplicationDocumentsDirectory();
+    final mediaDir = Directory(p.join(baseDir.path, 'chat_media'));
+    if (!await mediaDir.exists()) {
+      await mediaDir.create(recursive: true);
+    }
+    return mediaDir;
+  }
+
+  static Future<String> copyVideoToChatMedia({
+    required String sourcePath,
+    required String messageId,
+  }) async {
+    final mediaDir = await ensureChatMediaDir();
+    final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    final ext = p.extension(sourcePath).toLowerCase();
+    final safeExt = ext.isNotEmpty && ext.length <= 6 ? ext : '.mp4';
+    final destPath = p.join(mediaDir.path, 'vid_$sanitizedId$safeExt');
+    await File(sourcePath).copy(destPath);
+    return destPath;
+  }
+
+  static Future<String> videoDestinationPath({
+    required String messageId,
+    String fileName = 'video.mp4',
+  }) async {
+    final mediaDir = await ensureChatMediaDir();
+    final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    final ext = p.extension(fileName).toLowerCase();
+    final safeExt = ext.isNotEmpty && ext.length <= 6 ? ext : '.mp4';
+    return p.join(mediaDir.path, 'vid_$sanitizedId$safeExt');
+  }
+
+  static Future<void> saveVideoThumbnailBytes({
+    required String videoPath,
+    required Uint8List jpegBytes,
+  }) async {
+    if (videoPath.isEmpty || jpegBytes.isEmpty) return;
+    await File('$videoPath.thumb.jpg').writeAsBytes(jpegBytes, flush: true);
+  }
+
+  static String thumbnailPathForVideo(String videoPath) => '$videoPath.thumb.jpg';
 }

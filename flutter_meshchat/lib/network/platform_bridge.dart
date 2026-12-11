@@ -245,4 +245,40 @@ class PlatformBridge {
     if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'stop');
   }
+
+  static Future<Uint8List?> getVideoThumbnail(String videoPath) async {
+    if (videoPath.isEmpty) return null;
+    if (Platform.isAndroid) {
+      try {
+        return await _serviceChannel
+            .invokeMethod<Uint8List>('getVideoThumbnail', {'path': videoPath})
+            .timeout(const Duration(seconds: 4));
+      } catch (_) {
+        return null;
+      }
+    }
+    if (Platform.isLinux) {
+      try {
+        final tmp = '${Directory.systemTemp.path}/mc_thumb_${DateTime.now().microsecondsSinceEpoch}.jpg';
+        final res = await Process.run('ffmpeg', [
+          '-y',
+          '-ss',
+          '00:00:00.5',
+          '-i',
+          videoPath,
+          '-vframes',
+          '1',
+          '-vf',
+          'scale=320:-1',
+          tmp,
+        ]).timeout(const Duration(seconds: 4));
+        if (res.exitCode == 0 && await File(tmp).exists()) {
+          final bytes = await File(tmp).readAsBytes();
+          unawaited(File(tmp).delete().catchError((_) => File(tmp)));
+          return bytes;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
 }

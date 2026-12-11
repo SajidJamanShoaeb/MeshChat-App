@@ -219,10 +219,12 @@ class _ChatsAndFriendsPane extends StatelessWidget {
           ...discovered.map(
             (d) => Card(
               child: ListTile(
+                onTap: () => _connectAndOpenDiscovered(d),
                 leading: UserAvatar(
                   displayName: d.displayName,
                   avatarBase64: d.avatarBase64,
                   isOnline: true,
+                  showStatusDot: true,
                 ),
                 title: Text('${d.displayName} (@${d.username})'),
                 subtitle: Padding(
@@ -247,29 +249,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
                   ),
                 ),
                 trailing: FilledButton.tonal(
-                  onPressed: () async {
-                    await controller.meshEngine.connectToDiscoveredPeer(
-                      d.preferredAddress,
-                      port: d.tcpPort,
-                    );
-                    await controller.addFriendAndOpen(
-                      PeerContact(
-                        ownerUsername: controller.account!.username,
-                        username: d.username,
-                        displayName: d.displayName,
-                        publicKeyBase64: d.publicKeyBase64,
-                        avatarBase64: d.avatarBase64,
-                        isFriend: true,
-                        reachability: PeerReachability.directWifi,
-                        hopCount: 1,
-                        lastIpAddress: d.wifiAddress,
-                        deviceAddress: d.bleDeviceId != null
-                            ? 'ble:${d.bleDeviceId}'
-                            : d.preferredAddress,
-                        lastSeenMs: DateTime.now().millisecondsSinceEpoch,
-                      ),
-                    );
-                  },
+                  onPressed: () => _connectAndOpenDiscovered(d),
                   child: const Text('Chat'),
                 ),
               ),
@@ -307,6 +287,31 @@ class _ChatsAndFriendsPane extends StatelessWidget {
         else
           ...friends.map((peer) => _FriendTile(peer: peer, controller: controller)),
       ],
+    );
+  }
+
+  Future<void> _connectAndOpenDiscovered(DiscoveredServicePeer d) async {
+    await controller.meshEngine.connectToDiscoveredPeer(
+      d.preferredAddress,
+      port: d.tcpPort,
+      username: d.username,
+      force: true,
+    );
+    await controller.addFriendAndOpen(
+      PeerContact(
+        ownerUsername: controller.account!.username,
+        username: d.username,
+        displayName: d.displayName,
+        publicKeyBase64: d.publicKeyBase64,
+        avatarBase64: d.avatarBase64,
+        isFriend: true,
+        reachability: PeerReachability.directWifi,
+        hopCount: 1,
+        lastIpAddress: d.wifiAddress,
+        deviceAddress:
+            d.bleDeviceId != null ? 'ble:${d.bleDeviceId}' : d.preferredAddress,
+        lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+      ),
     );
   }
 }
@@ -371,11 +376,51 @@ class _FriendTile extends StatelessWidget {
           displayName: peer.displayName,
           avatarBase64: peer.avatarBase64,
           isOnline: peer.isActiveOnline,
+          showStatusDot: true,
           onlineDotColor: AppTheme.meshAccentMint,
         ),
-        title: Text(
-          peer.displayName,
-          style: const TextStyle(fontWeight: FontWeight.w600),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                peer.displayName,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: peer.isActiveOnline
+                    ? AppTheme.meshAccentMint.withValues(alpha: 0.16)
+                    : theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.circle,
+                    size: 7,
+                    color: peer.isActiveOnline
+                        ? AppTheme.meshAccentMint
+                        : Colors.grey,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    peer.isActiveOnline ? 'Online' : 'Offline',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 10,
+                      color: peer.isActiveOnline
+                          ? AppTheme.meshAccentMint
+                          : theme.colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
         subtitle: Text(
           peer.lastMessagePreview.isNotEmpty
@@ -384,7 +429,7 @@ class _FriendTile extends StatelessWidget {
                   ? '@${peer.username} • Mesh Relay (${peer.hopCount} hops)'
                   : peer.isActiveOnline
                       ? '@${peer.username} • Online (Wi-Fi)'
-                      : '@${peer.username} • Offline'),
+                      : '@${peer.username} • Offline (Queued on send)'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),

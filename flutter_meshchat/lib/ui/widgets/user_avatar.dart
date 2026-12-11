@@ -7,6 +7,7 @@ class UserAvatar extends StatelessWidget {
   final String avatarBase64;
   final double radius;
   final bool isOnline;
+  final bool showStatusDot;
   final Color? backgroundColor;
   final Color? onlineDotColor;
 
@@ -16,6 +17,7 @@ class UserAvatar extends StatelessWidget {
     this.avatarBase64 = '',
     this.radius = 20,
     this.isOnline = false,
+    this.showStatusDot = false,
     this.backgroundColor,
     this.onlineDotColor,
   });
@@ -52,7 +54,7 @@ class UserAvatar extends StatelessWidget {
           : null,
     );
 
-    if (!isOnline) return avatar;
+    if (!isOnline && !showStatusDot) return avatar;
 
     final dotSize = (radius * 0.58).clamp(10.0, 18.0);
     return Stack(
@@ -65,7 +67,9 @@ class UserAvatar extends StatelessWidget {
             width: dotSize,
             height: dotSize,
             decoration: BoxDecoration(
-              color: onlineDotColor ?? const Color(0xFF00C896),
+              color: isOnline
+                  ? (onlineDotColor ?? const Color(0xFF00C896))
+                  : Colors.grey.shade500,
               shape: BoxShape.circle,
               border: Border.all(
                 color: theme.colorScheme.surface,

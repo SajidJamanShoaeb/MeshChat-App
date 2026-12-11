@@ -5,7 +5,7 @@ enum AppThemeOption { system, light, dark }
 
 enum PeerReachability { offline, directWifi, meshRelay }
 
-enum MessageKind { text, image }
+enum MessageKind { text, image, video }
 
 enum DeliveryStatus { pending, sent, delivered }
 
@@ -13,6 +13,9 @@ enum MeshPacketType {
   hello,
   text,
   image,
+  videoStart,
+  videoChunk,
+  deleteMsg,
   ack,
   callOffer,
   callAccept,
@@ -287,6 +290,11 @@ class MeshPacket {
   final String ackForPacketId;
   final String? senderIp;
   final int voiceUdpPort;
+  final String fileName;
+  final int fileSizeBytes;
+  final int totalChunks;
+  final int chunkIndex;
+  final String thumbnailBase64;
   final List<RouteAdvertisement> routes;
   final int timestamp;
 
@@ -306,6 +314,11 @@ class MeshPacket {
     this.ackForPacketId = '',
     this.senderIp,
     this.voiceUdpPort = 0,
+    this.fileName = '',
+    this.fileSizeBytes = 0,
+    this.totalChunks = 0,
+    this.chunkIndex = 0,
+    this.thumbnailBase64 = '',
     this.routes = const [],
     int? timestamp,
   })  : packetId = packetId ?? const Uuid().v4(),
@@ -333,6 +346,11 @@ class MeshPacket {
       ackForPacketId: ackForPacketId,
       senderIp: senderIp,
       voiceUdpPort: voiceUdpPort,
+      fileName: fileName,
+      fileSizeBytes: fileSizeBytes,
+      totalChunks: totalChunks,
+      chunkIndex: chunkIndex,
+      thumbnailBase64: thumbnailBase64,
       routes: routes,
       timestamp: timestamp,
     );
@@ -356,6 +374,11 @@ class MeshPacket {
         'ackForPacketId': ackForPacketId,
         'senderIp': senderIp,
         'voiceUdpPort': voiceUdpPort,
+        if (fileName.isNotEmpty) 'fileName': fileName,
+        if (fileSizeBytes > 0) 'fileSizeBytes': fileSizeBytes,
+        if (totalChunks > 0) 'totalChunks': totalChunks,
+        if (chunkIndex > 0) 'chunkIndex': chunkIndex,
+        if (thumbnailBase64.isNotEmpty) 'thumbnailBase64': thumbnailBase64,
         'routes': routes.map((r) => r.toJson()).toList(),
         'timestamp': timestamp,
       };
@@ -386,6 +409,11 @@ class MeshPacket {
         ackForPacketId: raw['ackForPacketId'] as String? ?? '',
         senderIp: raw['senderIp'] as String?,
         voiceUdpPort: raw['voiceUdpPort'] as int? ?? 0,
+        fileName: raw['fileName'] as String? ?? '',
+        fileSizeBytes: raw['fileSizeBytes'] as int? ?? 0,
+        totalChunks: raw['totalChunks'] as int? ?? 0,
+        chunkIndex: raw['chunkIndex'] as int? ?? 0,
+        thumbnailBase64: raw['thumbnailBase64'] as String? ?? '',
         routes: (raw['routes'] as List<dynamic>? ?? const [])
             .whereType<Map<String, dynamic>>()
             .map(RouteAdvertisement.fromJson)

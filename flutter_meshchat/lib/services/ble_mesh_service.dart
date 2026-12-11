@@ -54,6 +54,10 @@ class BleMeshService {
   final Map<String, StreamSubscription<Uint8List>> _notifySubs = {};
   final Map<String, StringBuffer> _rxBuffers = {};
   final Set<String> _connectedCentralIds = {};
+  final Set<String> _incomingPeripheralCentrals = {};
+  final Map<String, Future<bool>> _inFlightConnects = {};
+  final Map<String, int> _lastConnectAttemptMs = {};
+  final Map<String, int> _lastDiscoveredNotifyMs = {};
 
   bool _peripheralInitialized = false;
   bool _advertising = false;
@@ -63,6 +67,8 @@ class BleMeshService {
   String _selfDisplayName = '';
   String _selfPublicKey = '';
   String _selfAvatarBase64 = '';
+  String? _selfWifiIp;
+  List<String> _selfWifiIps = const [];
 
   bool get isScanning => _scanning;
   bool get isAdvertising => _advertising;
@@ -75,15 +81,34 @@ class BleMeshService {
     _deviceIdByUsername[username.toLowerCase()] = deviceId;
   }
 
+  Future<void> updateSelfWifiIp(String? wifiIp, List<String> wifiIps) async {
+    final changed = _selfWifiIp != wifiIp ||
+        _selfWifiIps.join(',') != wifiIps.join(',');
+    _selfWifiIp = wifiIp;
+    _selfWifiIps = List<String>.from(wifiIps);
+    if (changed && (wifiIp != null && wifiIp.isNotEmpty)) {
+      await broadcastWifiIpSync();
+    }
+  }
+
+  Future<void> broadcastWifiIpSync() async {
+    if (_selfUsername.isEmpty) return;
+    final targets = <String>{
+      ..._connectedCentralIds,
+      ..._incomingPeripheralCentrals,
+    };
+    for (final deviceId in targets) {
+      await _sendHelloFrame(deviceId);
+    }
+  }
+
   Future<void> updateSelfProfile({
     required String displayName,
     required String avatarBase64,
   }) async {
     _selfDisplayName = displayName;
     _selfAvatarBase64 = avatarBase64;
-    for (final deviceId in _connectedCentralIds.toList()) {
-      await _sendHelloFrame(deviceId);
-    }
+    await broadcastWifiIpSync();
   }
 
   Future<void> start({
@@ -91,18 +116,28 @@ class BleMeshService {
     required String displayName,
     required String publicKeyBase64,
     String avatarBase64 = '',
+    String? wifiIp,
+    List<String> wifiIps = const [],
     bool forceLinuxBtEnable = false,
   }) async {
     _selfUsername = username;
     _selfDisplayName = displayName;
     _selfPublicKey = publicKeyBase64;
     _selfAvatarBase64 = avatarBase64;
+    if (wifiIp != null && wifiIp.isNotEmpty) {
+      _selfWifiIp = wifiIp;
+    }
+    if (wifiIps.isNotEmpty) {
+      _selfWifiIps = List<String>.from(wifiIps);
+    }
 
     if (Platform.isLinux) {
       await ensureLinuxBluetoothServiceActive(force: forceLinuxBtEnable);
     }
     await startAdvertising();
-    await startScan();
+    if (!_scanning || forceLinuxBtEnable) {
+      await startScan();
+    }
   }
 
   Future<void> ensureLinuxBluetoothServiceActive({bool force = false}) async {
@@ -153,6 +188,10 @@ class BleMeshService {
       } catch (_) {}
     }
     _connectedCentralIds.clear();
+    _incomingPeripheralCentrals.clear();
+    _inFlightConnects.clear();
+    _lastConnectAttemptMs.clear();
+    _lastDiscoveredNotifyMs.clear();
     _rxBuffers.clear();
     _peersByDeviceId.clear();
     _deviceIdByUsername.clear();
@@ -188,6 +227,9 @@ class BleMeshService {
         );
         ble_p.BlePeripheral.setWriteRequestCallback(
           (deviceId, characteristicId, offset, value) {
+            if (deviceId.isNotEmpty) {
+              _incomingPeripheralCentrals.add(deviceId);
+            }
             if (value != null && value.isNotEmpty) {
               _ingestChunk(deviceId, value);
             }
@@ -340,6 +382,7 @@ class BleMeshService {
     }
     if (peerUser == _selfUsername.toLowerCase()) return;
 
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     final isFirstSpot = !_peersByDeviceId.containsKey(device.deviceId);
     final peer = BleDiscoveredPeer(
       deviceId: device.deviceId,
@@ -356,10 +399,62 @@ class BleMeshService {
         'BLE Peer found: @$peerUser (${device.deviceId}, RSSI ${peer.rssi})',
       );
     }
-    onPeerDiscovered?.call(peer);
+
+    final lastNotified = _lastDiscoveredNotifyMs[device.deviceId] ?? 0;
+    if (isFirstSpot || nowMs - lastNotified > 4000) {
+      _lastDiscoveredNotifyMs[device.deviceId] = nowMs;
+      onPeerDiscovered?.call(peer);
+    }
   }
 
-  Future<bool> connectAndHandshake(String deviceId) async {
+  Future<bool> connectAndHandshake(
+    String deviceId, {
+    bool force = false,
+  }) async {
+    if (deviceId.isEmpty) return false;
+
+    // If the peer already connected to our GATT Peripheral, send our hello/IP via notify
+    // instead of opening a duplicate reverse Central connection that spams OS popups.
+    if (!force &&
+        _incomingPeripheralCentrals.contains(deviceId) &&
+        !_connectedCentralIds.contains(deviceId) &&
+        !Platform.isLinux &&
+        _advertising) {
+      if (_selfUsername.isNotEmpty) {
+        await _sendHelloFrame(deviceId);
+      }
+      return true;
+    }
+
+    if (_connectedCentralIds.contains(deviceId)) {
+      if (_selfUsername.isNotEmpty) {
+        await _sendHelloFrame(deviceId);
+      }
+      return true;
+    }
+
+    final existingInFlight = _inFlightConnects[deviceId];
+    if (existingInFlight != null) {
+      return existingInFlight;
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final lastAttempt = _lastConnectAttemptMs[deviceId] ?? 0;
+    if (!force && nowMs - lastAttempt < 15000) {
+      return false;
+    }
+    _lastConnectAttemptMs[deviceId] = nowMs;
+
+    final future = _connectAndHandshakeInternal(deviceId);
+    _inFlightConnects[deviceId] = future;
+    try {
+      return await future;
+    } finally {
+      _inFlightConnects.remove(deviceId);
+    }
+  }
+
+  Future<bool> _connectAndHandshakeInternal(String deviceId) async {
     try {
       if (!_connectedCentralIds.contains(deviceId)) {
         await UniversalBle.connect(deviceId).timeout(const Duration(seconds: 8));
@@ -407,6 +502,9 @@ class BleMeshService {
       'u': _selfUsername,
       'n': _selfDisplayName,
       'k': _selfPublicKey,
+      if (_selfWifiIp != null && _selfWifiIp!.isNotEmpty) 'ip': _selfWifiIp,
+      if (_selfWifiIps.isNotEmpty) 'ips': _selfWifiIps,
+      'p': 45454,
       if (_selfAvatarBase64.isNotEmpty) 'a': _selfAvatarBase64,
     });
   }
@@ -415,7 +513,17 @@ class BleMeshService {
     final encoded = utf8.encode('${jsonEncode(payload)}\n');
     const chunkSize = 160;
 
-    // Try Central write first if connected or connectable
+    // Prefer Peripheral GATT Notify when this device already wrote to our server as a Central,
+    // avoiding a second reverse Central connection that triggers OS connect/disconnect popups.
+    if (_incomingPeripheralCentrals.contains(deviceId) &&
+        !_connectedCentralIds.contains(deviceId) &&
+        !Platform.isLinux &&
+        _advertising) {
+      final pushed = await _writePeripheralNotify(deviceId, encoded, chunkSize);
+      if (pushed) return true;
+    }
+
+    // Try Central write using existing or single-flight connection
     try {
       if (!_connectedCentralIds.contains(deviceId)) {
         await connectAndHandshake(deviceId);
@@ -435,25 +543,36 @@ class BleMeshService {
         return true;
       }
     } catch (e) {
+      _connectedCentralIds.remove(deviceId);
       debugPrint('BLE Central write fallback to peripheral notify: $e');
     }
 
     // Fallback: Peripheral GATT Notify push (Android/Windows GATT Server)
     if (!Platform.isLinux && _advertising) {
-      try {
-        for (var i = 0; i < encoded.length; i += chunkSize) {
-          final end =
-              (i + chunkSize < encoded.length) ? i + chunkSize : encoded.length;
-          await ble_p.BlePeripheral.updateCharacteristic(
-            characteristicId: bleCharUuid,
-            value: Uint8List.fromList(encoded.sublist(i, end)),
-            deviceId: deviceId,
-          );
-        }
-        return true;
-      } catch (_) {}
+      return _writePeripheralNotify(deviceId, encoded, chunkSize);
     }
     return false;
+  }
+
+  Future<bool> _writePeripheralNotify(
+    String deviceId,
+    List<int> encoded,
+    int chunkSize,
+  ) async {
+    try {
+      for (var i = 0; i < encoded.length; i += chunkSize) {
+        final end =
+            (i + chunkSize < encoded.length) ? i + chunkSize : encoded.length;
+        await ble_p.BlePeripheral.updateCharacteristic(
+          characteristicId: bleCharUuid,
+          value: Uint8List.fromList(encoded.sublist(i, end)),
+          deviceId: deviceId,
+        );
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   void _ingestChunk(String deviceId, Uint8List bytes) {

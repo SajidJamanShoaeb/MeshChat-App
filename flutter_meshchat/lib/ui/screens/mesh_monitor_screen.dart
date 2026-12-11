@@ -69,10 +69,17 @@ class MeshMonitorScreen extends StatelessWidget {
           ...discovered.map(
             (d) => Card(
               child: ListTile(
+                onTap: () => engine.connectToDiscoveredPeer(
+                  d.preferredAddress,
+                  port: d.tcpPort,
+                  username: d.username,
+                  force: true,
+                ),
                 leading: UserAvatar(
                   displayName: d.displayName,
                   avatarBase64: d.avatarBase64,
                   isOnline: true,
+                  showStatusDot: true,
                 ),
                 title: Text('${d.displayName} (@${d.username})'),
                 subtitle: Text('${d.transportBadge} • ${d.detailSubtitle}'),
@@ -80,6 +87,8 @@ class MeshMonitorScreen extends StatelessWidget {
                   onPressed: () => engine.connectToDiscoveredPeer(
                     d.preferredAddress,
                     port: d.tcpPort,
+                    username: d.username,
+                    force: true,
                   ),
                   child: const Text('Connect'),
                 ),

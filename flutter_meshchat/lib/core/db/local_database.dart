@@ -343,6 +343,27 @@ class LocalDatabase {
   }
 
   Future<void> markAllPeersOffline(String ownerUsername) async {
+    for (final entry in _memPeers.entries.toList()) {
+      if (entry.value.ownerUsername == ownerUsername) {
+        final p = entry.value;
+        _memPeers[entry.key] = PeerContact(
+          ownerUsername: p.ownerUsername,
+          username: p.username,
+          displayName: p.displayName,
+          publicKeyBase64: p.publicKeyBase64,
+          avatarBase64: p.avatarBase64,
+          isFriend: p.isFriend,
+          reachability: PeerReachability.offline,
+          hopCount: 0,
+          lastIpAddress: p.lastIpAddress,
+          deviceAddress: p.deviceAddress,
+          lastMessagePreview: p.lastMessagePreview,
+          lastSeenMs: p.lastSeenMs,
+          unreadCount: p.unreadCount,
+        );
+      }
+    }
+
     final db = await _getSqliteDb();
     if (db != null) {
       try {
@@ -363,9 +384,62 @@ class LocalDatabase {
         _sqliteUnavailable = true;
       }
     }
+
+    final prefs = await _getPrefs();
+    if (prefs != null) {
+      try {
+        final existing = await getPeers(ownerUsername);
+        final updated = existing
+            .map(
+              (p) => PeerContact(
+                ownerUsername: p.ownerUsername,
+                username: p.username,
+                displayName: p.displayName,
+                publicKeyBase64: p.publicKeyBase64,
+                avatarBase64: p.avatarBase64,
+                isFriend: p.isFriend,
+                reachability: PeerReachability.offline,
+                hopCount: 0,
+                lastIpAddress: p.lastIpAddress,
+                deviceAddress: p.deviceAddress,
+                lastMessagePreview: p.lastMessagePreview,
+                lastSeenMs: p.lastSeenMs,
+                unreadCount: p.unreadCount,
+              ),
+            )
+            .toList();
+        await prefs
+            .setString(
+              'peers_$ownerUsername',
+              jsonEncode(updated.map((e) => e.toDb()).toList()),
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {}
+    }
   }
 
   Future<void> clearUnread(String ownerUsername, String peerUsername) async {
+    final memKey = '$ownerUsername:$peerUsername';
+    final mp = _memPeers[memKey];
+    if (mp != null) {
+      _memPeers[memKey] = PeerContact(
+        ownerUsername: mp.ownerUsername,
+        username: mp.username,
+        displayName: mp.displayName,
+        publicKeyBase64: mp.publicKeyBase64,
+        avatarBase64: mp.avatarBase64,
+        isFriend: mp.isFriend,
+        reachability: mp.reachability,
+        hopCount: mp.hopCount,
+        viaPeerName: mp.viaPeerName,
+        lastIpAddress: mp.lastIpAddress,
+        deviceAddress: mp.deviceAddress,
+        lastMessagePreview: mp.lastMessagePreview,
+        lastSeenMs: mp.lastSeenMs,
+        unreadCount: 0,
+      );
+    }
+
     final db = await _getSqliteDb();
     if (db != null) {
       try {
@@ -449,7 +523,9 @@ class LocalDatabase {
   }
 
   Future<void> insertMessage(ChatMessage msg) async {
-    _memMessages.add(msg);
+    if (!_memMessages.any((m) => m.id == msg.id)) {
+      _memMessages.add(msg);
+    }
     final db = await _getSqliteDb();
     if (db != null) {
       try {
@@ -473,6 +549,26 @@ class LocalDatabase {
     required int hopCount,
     required String viaPath,
   }) async {
+    final idx = _memMessages.indexWhere((m) => m.id == messageId);
+    if (idx != -1) {
+      final prev = _memMessages[idx];
+      _memMessages[idx] = ChatMessage(
+        id: prev.id,
+        ownerUsername: prev.ownerUsername,
+        peerUsername: prev.peerUsername,
+        senderId: prev.senderId,
+        receiverId: prev.receiverId,
+        content: prev.content,
+        kind: prev.kind,
+        mediaLocalPath: prev.mediaLocalPath,
+        timestamp: prev.timestamp,
+        isOutgoing: prev.isOutgoing,
+        status: status,
+        hopCount: hopCount,
+        viaPath: viaPath,
+      );
+    }
+
     final db = await _getSqliteDb();
     if (db != null) {
       try {
@@ -493,5 +589,213 @@ class LocalDatabase {
         _sqliteUnavailable = true;
       }
     }
+  }
+
+  Future<void> updateMessageMedia({
+    required String messageId,
+    required String mediaLocalPath,
+    required DeliveryStatus status,
+  }) async {
+    final idx = _memMessages.indexWhere((m) => m.id == messageId);
+    if (idx != -1) {
+      final prev = _memMessages[idx];
+      _memMessages[idx] = ChatMessage(
+        id: prev.id,
+        ownerUsername: prev.ownerUsername,
+        peerUsername: prev.peerUsername,
+        senderId: prev.senderId,
+        receiverId: prev.receiverId,
+        content: prev.content,
+        kind: prev.kind,
+        mediaLocalPath: mediaLocalPath,
+        timestamp: prev.timestamp,
+        isOutgoing: prev.isOutgoing,
+        status: status,
+        hopCount: prev.hopCount,
+        viaPath: prev.viaPath,
+      );
+    }
+
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .update(
+              'messages',
+              {
+                'media_local_path': mediaLocalPath,
+                'status': status.name,
+              },
+              where: 'id = ?',
+              whereArgs: [messageId],
+            )
+            .timeout(_ioTimeout);
+        return;
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> deleteMessage({
+    required String ownerUsername,
+    required String peerUsername,
+    required String messageId,
+  }) async {
+    final existing = await getMessages(ownerUsername, peerUsername);
+    for (final m in existing) {
+      if (m.id == messageId && m.mediaLocalPath != null) {
+        await _deleteMediaFiles(m.mediaLocalPath!);
+      }
+    }
+    _memMessages.removeWhere((m) => m.id == messageId);
+
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'messages',
+              where: 'id = ? AND owner_username = ?',
+              whereArgs: [messageId, ownerUsername],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+
+    final remaining = await getMessages(ownerUsername, peerUsername);
+    final preview = remaining.isEmpty ? '' : remaining.last.content;
+    await _updatePeerPreview(ownerUsername, peerUsername, preview);
+  }
+
+  Future<void> clearChatMessages({
+    required String ownerUsername,
+    required String peerUsername,
+  }) async {
+    final existing = await getMessages(ownerUsername, peerUsername);
+    for (final m in existing) {
+      if (m.mediaLocalPath != null) {
+        await _deleteMediaFiles(m.mediaLocalPath!);
+      }
+    }
+    _memMessages.removeWhere(
+      (m) => m.ownerUsername == ownerUsername && m.peerUsername == peerUsername,
+    );
+
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'messages',
+              where: 'owner_username = ? AND peer_username = ?',
+              whereArgs: [ownerUsername, peerUsername],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    await _updatePeerPreview(ownerUsername, peerUsername, '', clearUnread: true);
+  }
+
+  Future<void> deletePeerAndChat({
+    required String ownerUsername,
+    required String peerUsername,
+  }) async {
+    await clearChatMessages(
+      ownerUsername: ownerUsername,
+      peerUsername: peerUsername,
+    );
+    _memPeers.remove('$ownerUsername:$peerUsername');
+
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'peers',
+              where: 'owner_username = ? AND username = ?',
+              whereArgs: [ownerUsername, peerUsername],
+            )
+            .timeout(_ioTimeout);
+        return;
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+
+    final prefs = await _getPrefs();
+    if (prefs != null) {
+      try {
+        final existing = await getPeers(ownerUsername);
+        final updated =
+            existing.where((p) => p.username != peerUsername).toList();
+        await prefs
+            .setString(
+              'peers_$ownerUsername',
+              jsonEncode(updated.map((e) => e.toDb()).toList()),
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _updatePeerPreview(
+    String ownerUsername,
+    String peerUsername,
+    String preview, {
+    bool clearUnread = false,
+  }) async {
+    final memKey = '$ownerUsername:$peerUsername';
+    final mp = _memPeers[memKey];
+    if (mp != null) {
+      _memPeers[memKey] = PeerContact(
+        ownerUsername: mp.ownerUsername,
+        username: mp.username,
+        displayName: mp.displayName,
+        publicKeyBase64: mp.publicKeyBase64,
+        avatarBase64: mp.avatarBase64,
+        isFriend: mp.isFriend,
+        reachability: mp.reachability,
+        hopCount: mp.hopCount,
+        viaPeerName: mp.viaPeerName,
+        lastIpAddress: mp.lastIpAddress,
+        deviceAddress: mp.deviceAddress,
+        lastMessagePreview: preview,
+        lastSeenMs: mp.lastSeenMs,
+        unreadCount: clearUnread ? 0 : mp.unreadCount,
+      );
+    }
+
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .update(
+              'peers',
+              {
+                'last_message_preview': preview,
+                if (clearUnread) 'unread_count': 0,
+              },
+              where: 'owner_username = ? AND username = ?',
+              whereArgs: [ownerUsername, peerUsername],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> _deleteMediaFiles(String path) async {
+    try {
+      final f = File(path);
+      if (await f.exists()) await f.delete();
+      final thumb = File('$path.thumb.jpg');
+      if (await thumb.exists()) await thumb.delete();
+    } catch (_) {}
   }
 }

@@ -88,6 +88,7 @@ class AppController extends ChangeNotifier {
       }
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
       if (_account != null) {
+        await db.markAllPeersOffline(_account!.username);
         await _reloadPeers();
       }
     } catch (_) {
@@ -243,7 +244,10 @@ class AppController extends ChangeNotifier {
       _isBusy = false;
       notifyListeners();
 
-      unawaited(_reloadPeers());
+      unawaited(() async {
+        await db.markAllPeersOffline(existing.username);
+        await _reloadPeers();
+      }());
     } catch (e) {
       _authError = 'Offline login failed ($e).';
     } finally {
@@ -351,6 +355,22 @@ class AppController extends ChangeNotifier {
     );
     await _reloadPeers();
     await openChat(peer.username);
+  }
+
+  Future<void> clearChat(String peerUsername) async {
+    await meshEngine.clearChat(peerUsername);
+    if (_selectedPeerUsername == peerUsername) {
+      await _reloadMessages(peerUsername);
+    }
+    await _reloadPeers();
+  }
+
+  Future<void> deleteFriendAndChat(String peerUsername) async {
+    await meshEngine.deleteFriendAndChat(peerUsername);
+    if (_selectedPeerUsername == peerUsername) {
+      closeChat();
+    }
+    await _reloadPeers();
   }
 
   Future<void> updateSettings(UserMeshSettings updated) async {
