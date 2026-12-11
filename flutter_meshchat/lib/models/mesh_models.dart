@@ -551,7 +551,7 @@ class VoiceCallState {
     this.peerDisplayName = '',
     this.peerAvatarBase64 = '',
     this.peerIp,
-    this.peerUdpPort = 48212,
+    this.peerUdpPort = 45455,
     this.isMuted = false,
     this.isSpeakerOn = true,
     this.durationSeconds = 0,

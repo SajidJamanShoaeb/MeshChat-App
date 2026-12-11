@@ -20,8 +20,8 @@ Name: "{group}\MeshChat"; Filename: "{app}\meshchat.exe"
 Name: "{autodesktop}\MeshChat"; Filename: "{app}\meshchat.exe"
 
 [Run]
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat Wi-Fi Mesh TCP"" dir=in action=allow protocol=TCP localport=48210"; Flags: runhidden
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat Wi-Fi Mesh UDP"" dir=in action=allow protocol=UDP localport=48211"; Flags: runhidden
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat Voice UDP"" dir=in action=allow protocol=UDP localport=48212"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat Wi-Fi Mesh TCP"" dir=in action=allow protocol=TCP localport=45454"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat Wi-Fi Mesh UDP"" dir=in action=allow protocol=UDP localport=45454"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat Voice UDP"" dir=in action=allow protocol=UDP localport=45455"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""MeshChat mDNS"" dir=in action=allow protocol=UDP localport=5353"; Flags: runhidden
 Filename: "{app}\meshchat.exe"; Description: "Launch MeshChat"; Flags: nowait postinstall skipifsilent

@@ -159,7 +159,7 @@ class MainActivity : FlutterActivity() {
                         val username = call.argument<String>("username").orEmpty()
                         val displayName = call.argument<String>("displayName").orEmpty()
                         val fingerprint = call.argument<String>("fingerprint").orEmpty()
-                        val port = call.argument<Int>("port") ?: 48210
+                        val port = call.argument<Int>("port") ?: 45454
                         advertiseDnsSd(username, displayName, fingerprint, port)
                         result.success(true)
                     }
@@ -449,7 +449,7 @@ class MainActivity : FlutterActivity() {
                 if (username.isBlank()) return@setDnsSdResponseListeners
                 val displayName = record["n"]?.trim().orEmpty().ifBlank { username }
                 val fingerprint = record["k"].orEmpty()
-                val port = record["p"]?.toIntOrNull() ?: 48210
+                val port = record["p"]?.toIntOrNull() ?: 45454
                 mainHandler.post {
                     eventSink?.success(
                         mapOf(

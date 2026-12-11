@@ -102,6 +102,9 @@ jobs:
         run: |
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue windows
           flutter create --platforms=windows .
+          $cm = Get-Content windows/CMakeLists.txt -Raw
+          $cm = $cm -replace '(project\([^\)]+\))', "`$1`r`nadd_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)"
+          Set-Content windows/CMakeLists.txt $cm -Encoding UTF8
       - run: flutter pub get
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v4

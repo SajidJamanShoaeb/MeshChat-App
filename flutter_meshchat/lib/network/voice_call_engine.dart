@@ -7,7 +7,7 @@ import '../models/mesh_models.dart';
 import 'platform_bridge.dart';
 
 class VoiceCallEngine extends ChangeNotifier {
-  static const int defaultVoiceUdpPort = 48212;
+  static const int defaultVoiceUdpPort = 45455;
   static const int sampleRate = 16000;
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _headerBytes = 8;
@@ -23,6 +23,7 @@ class VoiceCallEngine extends ChangeNotifier {
   DateTime? _callStartedAt;
   int _seq = 0;
   bool _dirtyCounters = false;
+  final Set<String> _handledCallIds = {};
 
   /// Optional Mesh TCP fallback sender when UDP is unreachable or multi-hop.
   Future<void> Function(String peerUsername, Uint8List pcmBytes)?
@@ -65,6 +66,7 @@ class VoiceCallEngine extends ChangeNotifier {
       peerDisplayName: peerDisplayName,
       peerAvatarBase64: peerAvatarBase64,
       peerIp: peerIp,
+      peerUdpPort: defaultVoiceUdpPort,
       statusNote: 'Calling @$peerUsername over Wi-Fi...',
     );
     notifyListeners();
@@ -79,6 +81,13 @@ class VoiceCallEngine extends ChangeNotifier {
     required int peerUdpPort,
   }) {
     if (_state.phase != VoiceCallPhase.idle) return;
+    if (callId.isNotEmpty && _handledCallIds.contains(callId)) return;
+    if (callId.isNotEmpty) {
+      _handledCallIds.add(callId);
+      if (_handledCallIds.length > 64) {
+        _handledCallIds.remove(_handledCallIds.first);
+      }
+    }
     _state = VoiceCallState(
       phase: VoiceCallPhase.incomingRinging,
       callId: callId,
@@ -96,7 +105,10 @@ class VoiceCallEngine extends ChangeNotifier {
     required String? remoteIp,
     required int remotePort,
   }) async {
-    final resolvedIp = remoteIp ?? _state.peerIp;
+    if (_state.phase == VoiceCallPhase.active) return;
+    final resolvedIp = (remoteIp != null && remoteIp.isNotEmpty)
+        ? remoteIp
+        : _state.peerIp;
     final resolvedPort = remotePort > 0 ? remotePort : _state.peerUdpPort;
 
     _callStartedAt = DateTime.now();
