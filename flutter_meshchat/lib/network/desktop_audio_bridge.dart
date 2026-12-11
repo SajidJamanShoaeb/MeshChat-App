@@ -399,6 +399,7 @@ class DesktopAudioBridge {
       try {
         final proc = await Process.start(cmd.$1, cmd.$2);
         _linuxRecProc = proc;
+        unawaited(proc.stderr.drain<void>().catchError((_) {}));
         _linuxFrameAccum.clear();
         _linuxRecSub = proc.stdout.listen(
           (chunk) {
@@ -466,7 +467,10 @@ class DesktopAudioBridge {
         return;
       }
       try {
-        _linuxPlayProc = await Process.start(cmd.$1, cmd.$2);
+        final proc = await Process.start(cmd.$1, cmd.$2);
+        unawaited(proc.stdout.drain<void>().catchError((_) {}));
+        unawaited(proc.stderr.drain<void>().catchError((_) {}));
+        _linuxPlayProc = proc;
       } catch (e) {
         debugPrint('Linux player start failed (${cmd.$1}): $e');
       }

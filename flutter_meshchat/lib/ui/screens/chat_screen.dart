@@ -225,8 +225,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   tooltip: 'Wi-Fi Voice Call',
                   icon: const Icon(Icons.call),
                   onPressed: (peer.isActiveOnline ||
-                          (peer.lastIpAddress != null &&
-                              peer.lastIpAddress!.isNotEmpty))
+                          peer.effectiveWifiIp != null)
                       ? () => widget.controller.meshEngine.startVoiceCall(peer)
                       : null,
                 ),

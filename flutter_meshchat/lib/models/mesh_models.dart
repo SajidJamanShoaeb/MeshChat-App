@@ -96,6 +96,8 @@ class PeerContact {
   final PeerReachability reachability;
   final int hopCount;
   final String? viaPeerName;
+  final String? wifiIp;
+  final String? bleDeviceId;
   final String? lastIpAddress;
   final String? deviceAddress;
   final String lastMessagePreview;
@@ -112,6 +114,8 @@ class PeerContact {
     required this.reachability,
     required this.hopCount,
     this.viaPeerName,
+    this.wifiIp,
+    this.bleDeviceId,
     this.lastIpAddress,
     this.deviceAddress,
     this.lastMessagePreview = '',
@@ -119,44 +123,114 @@ class PeerContact {
     this.unreadCount = 0,
   });
 
+  String? get effectiveWifiIp {
+    if (wifiIp != null && wifiIp!.isNotEmpty) return wifiIp;
+    if (lastIpAddress != null && lastIpAddress!.isNotEmpty) return lastIpAddress;
+    return null;
+  }
+
+  String? get effectiveBleDeviceId {
+    if (bleDeviceId != null && bleDeviceId!.isNotEmpty) return bleDeviceId;
+    if (deviceAddress != null && deviceAddress!.startsWith('ble:')) {
+      final raw = deviceAddress!.substring(4);
+      if (raw.isNotEmpty) return raw;
+    }
+    return null;
+  }
+
   bool get isActiveOnline => reachability != PeerReachability.offline;
 
-  Map<String, Object?> toDb() => {
-        'owner_username': ownerUsername,
-        'username': username,
-        'display_name': displayName,
-        'public_key': publicKeyBase64,
-        'avatar_base64': avatarBase64,
-        'is_friend': isFriend ? 1 : 0,
-        'reachability': reachability.name,
-        'hop_count': hopCount,
-        'via_peer_name': viaPeerName,
-        'last_ip': lastIpAddress,
-        'device_address': deviceAddress,
-        'last_message_preview': lastMessagePreview,
-        'last_seen_ms': lastSeenMs,
-        'unread_count': unreadCount,
-      };
+  PeerContact copyWith({
+    String? displayName,
+    String? publicKeyBase64,
+    String? avatarBase64,
+    bool? isFriend,
+    PeerReachability? reachability,
+    int? hopCount,
+    String? viaPeerName,
+    bool clearViaPeerName = false,
+    String? wifiIp,
+    String? bleDeviceId,
+    String? lastIpAddress,
+    String? deviceAddress,
+    String? lastMessagePreview,
+    int? lastSeenMs,
+    int? unreadCount,
+  }) {
+    final nextWifi = wifiIp ?? this.wifiIp;
+    final nextLastIp = lastIpAddress ?? nextWifi ?? this.lastIpAddress;
+    return PeerContact(
+      ownerUsername: ownerUsername,
+      username: username,
+      displayName: displayName ?? this.displayName,
+      publicKeyBase64: publicKeyBase64 ?? this.publicKeyBase64,
+      avatarBase64: avatarBase64 ?? this.avatarBase64,
+      isFriend: isFriend ?? this.isFriend,
+      reachability: reachability ?? this.reachability,
+      hopCount: hopCount ?? this.hopCount,
+      viaPeerName: clearViaPeerName ? null : (viaPeerName ?? this.viaPeerName),
+      wifiIp: nextWifi,
+      bleDeviceId: bleDeviceId ?? this.bleDeviceId,
+      lastIpAddress: nextLastIp,
+      deviceAddress: deviceAddress ?? this.deviceAddress,
+      lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
+      lastSeenMs: lastSeenMs ?? this.lastSeenMs,
+      unreadCount: unreadCount ?? this.unreadCount,
+    );
+  }
 
-  factory PeerContact.fromDb(Map<String, Object?> map) => PeerContact(
-        ownerUsername: map['owner_username'] as String,
-        username: map['username'] as String,
-        displayName: map['display_name'] as String,
-        publicKeyBase64: (map['public_key'] as String?) ?? '',
-        avatarBase64: (map['avatar_base64'] as String?) ?? '',
-        isFriend: (map['is_friend'] as int? ?? 0) == 1,
-        reachability: PeerReachability.values.firstWhere(
-          (e) => e.name == map['reachability'],
-          orElse: () => PeerReachability.offline,
-        ),
-        hopCount: (map['hop_count'] as int?) ?? 0,
-        viaPeerName: map['via_peer_name'] as String?,
-        lastIpAddress: map['last_ip'] as String?,
-        deviceAddress: map['device_address'] as String?,
-        lastMessagePreview: (map['last_message_preview'] as String?) ?? '',
-        lastSeenMs: (map['last_seen_ms'] as int?) ?? 0,
-        unreadCount: (map['unread_count'] as int?) ?? 0,
-      );
+  Map<String, Object?> toDb() {
+    final resolvedWifi = effectiveWifiIp;
+    final resolvedBle = effectiveBleDeviceId;
+    return {
+      'owner_username': ownerUsername,
+      'username': username,
+      'display_name': displayName,
+      'public_key': publicKeyBase64,
+      'avatar_base64': avatarBase64,
+      'is_friend': isFriend ? 1 : 0,
+      'reachability': reachability.name,
+      'hop_count': hopCount,
+      'via_peer_name': viaPeerName,
+      'wifi_ip': resolvedWifi,
+      'ble_device_id': resolvedBle,
+      'last_ip': resolvedWifi,
+      'device_address': deviceAddress,
+      'last_message_preview': lastMessagePreview,
+      'last_seen_ms': lastSeenMs,
+      'unread_count': unreadCount,
+    };
+  }
+
+  factory PeerContact.fromDb(Map<String, Object?> map) {
+    final rawWifi = (map['wifi_ip'] as String?) ?? (map['last_ip'] as String?);
+    final rawDev = map['device_address'] as String?;
+    final rawBle = (map['ble_device_id'] as String?) ??
+        ((rawDev != null && rawDev.startsWith('ble:'))
+            ? rawDev.substring(4)
+            : null);
+    return PeerContact(
+      ownerUsername: map['owner_username'] as String,
+      username: map['username'] as String,
+      displayName: map['display_name'] as String,
+      publicKeyBase64: (map['public_key'] as String?) ?? '',
+      avatarBase64: (map['avatar_base64'] as String?) ?? '',
+      isFriend: (map['is_friend'] as int? ?? 0) == 1,
+      reachability: PeerReachability.values.firstWhere(
+        (e) => e.name == map['reachability'],
+        orElse: () => PeerReachability.offline,
+      ),
+      hopCount: (map['hop_count'] as int?) ?? 0,
+      viaPeerName: map['via_peer_name'] as String?,
+      wifiIp: rawWifi,
+      bleDeviceId: rawBle,
+      lastIpAddress: rawWifi,
+      deviceAddress: rawDev,
+      lastMessagePreview: (map['last_message_preview'] as String?) ?? '',
+      lastSeenMs: (map['last_seen_ms'] as int?) ?? 0,
+      unreadCount: (map['unread_count'] as int?) ?? 0,
+    );
+  }
 }
 
 class ChatMessage {

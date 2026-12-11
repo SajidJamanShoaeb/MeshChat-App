@@ -320,6 +320,10 @@ class AppController extends ChangeNotifier {
       await db.clearUnread(_account!.username, peerUsername);
       await _reloadPeers();
       await _reloadMessages(peerUsername);
+      final peer = selectedPeer;
+      if (peer != null) {
+        unawaited(meshEngine.ensureFriendConnected(peer));
+      }
     }
   }
 
@@ -332,6 +336,8 @@ class AppController extends ChangeNotifier {
   Future<void> addFriendAndOpen(PeerContact peer) async {
     if (_account == null) return;
     final prev = await db.getPeer(_account!.username, peer.username);
+    final mergedWifi = peer.effectiveWifiIp ?? prev?.effectiveWifiIp;
+    final mergedBle = peer.effectiveBleDeviceId ?? prev?.effectiveBleDeviceId;
     await db.upsertPeer(
       PeerContact(
         ownerUsername: _account!.username,
@@ -347,7 +353,9 @@ class AppController extends ChangeNotifier {
         reachability: peer.reachability,
         hopCount: peer.hopCount,
         viaPeerName: peer.viaPeerName,
-        lastIpAddress: peer.lastIpAddress ?? prev?.lastIpAddress,
+        wifiIp: mergedWifi,
+        bleDeviceId: mergedBle,
+        lastIpAddress: mergedWifi,
         deviceAddress: peer.deviceAddress ?? prev?.deviceAddress,
         lastMessagePreview: prev?.lastMessagePreview ?? peer.lastMessagePreview,
         lastSeenMs: peer.lastSeenMs,

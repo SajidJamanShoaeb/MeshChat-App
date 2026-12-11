@@ -340,7 +340,7 @@ class MainActivity : FlutterActivity() {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(frameBytes * 4)
 
-        val rec = runCatching {
+        var rec = runCatching {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 sampleRate,
@@ -348,10 +348,23 @@ class MainActivity : FlutterActivity() {
                 AudioFormat.ENCODING_PCM_16BIT,
                 minBuf
             )
-        }.getOrNull() ?: return false
+        }.getOrNull()
 
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
+        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { rec?.release() }
+            rec = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+            }.getOrNull()
+        }
+
+        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { rec?.release() }
             return false
         }
 
@@ -373,6 +386,11 @@ class MainActivity : FlutterActivity() {
         rec.startRecording()
 
         micThread = Thread {
+            runCatching {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_URGENT_AUDIO
+                )
+            }
             val buf = ByteArray(frameBytes)
             while (micRunning.get()) {
                 val read = rec.read(buf, 0, buf.size)
@@ -552,26 +570,34 @@ class MainActivity : FlutterActivity() {
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(2560)
+        )
+        val bufSize = (minBuf.coerceAtLeast(1920) * 2).coerceAtLeast(3840)
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+        }.getOrNull() ?: return
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return
+        }
 
         track.play()
         audioTrack = track
@@ -579,6 +605,11 @@ class MainActivity : FlutterActivity() {
         playerRunning.set(true)
 
         playerThread = Thread {
+            runCatching {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_URGENT_AUDIO
+                )
+            }
             while (playerRunning.get()) {
                 val pcm = runCatching {
                     playQueue.poll(40, TimeUnit.MILLISECONDS)
@@ -638,12 +669,15 @@ class MainActivity : FlutterActivity() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         runCatching {
             am.mode = AudioManager.MODE_IN_COMMUNICATION
+            var routed = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val type = if (speakerOn) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                am.availableCommunicationDevices.firstOrNull { it.type == type }?.let {
-                    am.setCommunicationDevice(it)
+                val target = am.availableCommunicationDevices.firstOrNull { it.type == type }
+                if (target != null) {
+                    routed = am.setCommunicationDevice(target)
                 }
-            } else {
+            }
+            if (!routed) {
                 @Suppress("DEPRECATION")
                 am.isSpeakerphoneOn = speakerOn
             }

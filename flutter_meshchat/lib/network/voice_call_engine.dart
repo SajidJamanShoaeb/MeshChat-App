@@ -219,28 +219,34 @@ class VoiceCallEngine extends ChangeNotifier {
     _udpSub?.cancel();
     _udpSub = socket.listen((event) {
       if (event != RawSocketEvent.read) return;
-      final dg = socket.receive();
-      if (dg == null || dg.data.length < _headerBytes) return;
-      final bd = ByteData.sublistView(dg.data, 0, _headerBytes);
-      if (bd.getInt32(0, Endian.big) != _voiceMagic) return;
+      while (true) {
+        final dg = socket.receive();
+        if (dg == null) break;
+        if (dg.data.length < _headerBytes) continue;
+        final bd = ByteData.sublistView(dg.data, 0, _headerBytes);
+        if (bd.getInt32(0, Endian.big) != _voiceMagic) continue;
 
-      if (_state.phase != VoiceCallPhase.active) return;
+        if (_state.phase != VoiceCallPhase.active) continue;
 
-      // Update peer UDP endpoint if learned from incoming packet
-      if (_state.peerIp == null ||
-          _state.peerIp!.isEmpty ||
-          dg.port != _state.peerUdpPort) {
-        _state = _state.copyWith(
-          peerIp: dg.address.address,
-          peerUdpPort: dg.port,
-        );
-      }
+        // Learn peer UDP endpoint from incoming voice packet when missing or port differs
+        final remoteAddr = dg.address.address;
+        if (_state.peerIp == null ||
+            _state.peerIp!.isEmpty ||
+            (dg.port > 0 && dg.port != _state.peerUdpPort)) {
+          _state = _state.copyWith(
+            peerIp: (_state.peerIp == null || _state.peerIp!.isEmpty)
+                ? remoteAddr
+                : _state.peerIp,
+            peerUdpPort: dg.port > 0 ? dg.port : _state.peerUdpPort,
+          );
+        }
 
-      if (dg.data.length > _headerBytes) {
-        final pcm = Uint8List.sublistView(dg.data, _headerBytes);
-        PlatformBridge.writeAudioPcm(pcm);
-        _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
-        _dirtyCounters = true;
+        if (dg.data.length > _headerBytes) {
+          final pcm = Uint8List.sublistView(dg.data, _headerBytes);
+          PlatformBridge.writeAudioPcm(pcm);
+          _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
+          _dirtyCounters = true;
+        }
       }
     });
   }

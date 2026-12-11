@@ -124,6 +124,7 @@ class WifiMeshEngine extends ChangeNotifier {
       },
       onPeerDiscovered: _onBlePeerDiscovered,
       onFrameReceived: _onBleFrameReceived,
+      hasWifiRouteForPeer: _hasWifiRouteForPeer,
     );
   }
 
@@ -581,7 +582,10 @@ class WifiMeshEngine extends ChangeNotifier {
 
     final bleId = merged?.bleDeviceId ??
         (address.startsWith('ble:') ? address.substring(4) : null);
-    if (bleId != null && bleId.isNotEmpty) {
+    final peerHasWifiRoute = wifiTarget != null ||
+        tcpOk ||
+        (targetUser != null && _hasWifiRouteForPeer(targetUser));
+    if (!peerHasWifiRoute && bleId != null && bleId.isNotEmpty) {
       await _bleService.connectAndHandshake(bleId, force: force);
     }
 
@@ -594,6 +598,7 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     if (merged != null) {
+      final resolvedWifi = _resolveLockedWifiIp(merged.username) ?? wifiTarget;
       await _upsertPeerReachability(
         username: merged.username,
         displayName: merged.displayName,
@@ -601,12 +606,34 @@ class WifiMeshEngine extends ChangeNotifier {
         avatarBase64: merged.avatarBase64,
         reachability: PeerReachability.directWifi,
         hopCount: 1,
-        lastIpAddress: _resolveLockedWifiIp(merged.username) ?? wifiTarget,
-        deviceAddress: bleId != null ? 'ble:$bleId' : merged.preferredAddress,
+        wifiIp: resolvedWifi,
+        bleDeviceId: bleId ?? merged.bleDeviceId,
+        deviceAddress:
+            merged.p2pAddress ?? (bleId != null ? 'ble:$bleId' : null),
         markAsFriend: true,
       );
     }
     notifyListeners();
+  }
+
+  Future<void> ensureFriendConnected(PeerContact peer) async {
+    final targetIp =
+        _resolveLockedWifiIp(peer.username) ?? peer.effectiveWifiIp;
+    if (targetIp != null && _isValidIpv4(targetIp)) {
+      _lockWifiPeer(peer.username, targetIp, port: meshTcpPort);
+      await _sendUdpBeaconToHost(targetIp);
+      await _connectTcp(targetIp, meshTcpPort);
+      return;
+    }
+    final disc = _discoveredPeers[peer.username.toLowerCase()];
+    if (disc != null) {
+      await connectToDiscoveredPeer(
+        disc.preferredAddress,
+        port: disc.tcpPort,
+        username: disc.username,
+        force: false,
+      );
+    }
   }
 
   bool _isValidIpv4(String? ip) {
@@ -614,6 +641,16 @@ class WifiMeshEngine extends ChangeNotifier {
     final parts = ip.split('.');
     if (parts.length != 4) return false;
     return !ip.startsWith('127.') && !_localIps.contains(ip);
+  }
+
+  bool _hasWifiRouteForPeer(String username) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    if (_resolveLockedWifiIp(norm) != null) return true;
+    final route = _router.getRoute(norm);
+    return route != null &&
+        route.ipAddress != null &&
+        _isValidIpv4(route.ipAddress);
   }
 
   void _lockWifiPeer(String username, String ip, {int port = meshTcpPort}) {
@@ -784,17 +821,24 @@ class WifiMeshEngine extends ChangeNotifier {
       transportTag: 'BLE',
       tcpPort: 0,
     );
-    // Do NOT overwrite locked Wi-Fi IP or route with BLE scan updates.
+    // Keep BLE strictly isolated from Wi-Fi routes: update ONLY bleDeviceId while
+    // preserving locked/existing wifiIp and active Wi-Fi reachability.
     final lockedIp = _resolveLockedWifiIp(peer.username);
-    await _upsertPeerReachability(
-      username: peer.username,
-      displayName: peer.displayName,
-      publicKey: '',
-      reachability: PeerReachability.directWifi,
-      hopCount: 1,
-      lastIpAddress: lockedIp,
-      deviceAddress: 'ble:${peer.deviceId}',
-    );
+    final existing = await db.getPeer(self.username, peer.username);
+    if (existing != null) {
+      await _upsertPeerReachability(
+        username: peer.username,
+        displayName: peer.displayName,
+        publicKey: '',
+        reachability: existing.reachability == PeerReachability.meshRelay
+            ? PeerReachability.meshRelay
+            : PeerReachability.directWifi,
+        hopCount: existing.hopCount > 0 ? existing.hopCount : 1,
+        wifiIp: lockedIp ?? existing.effectiveWifiIp,
+        bleDeviceId: peer.deviceId,
+        deviceAddress: existing.deviceAddress ?? 'ble:${peer.deviceId}',
+      );
+    }
     notifyListeners();
   }
 
@@ -854,7 +898,8 @@ class WifiMeshEngine extends ChangeNotifier {
         avatarBase64: avatar,
         reachability: PeerReachability.directWifi,
         hopCount: 1,
-        lastIpAddress: lockedIp,
+        wifiIp: lockedIp,
+        bleDeviceId: frame.deviceId,
         deviceAddress: bleAddr,
         markAsFriend: !_removedFriendIds.contains(senderId),
       );
@@ -869,7 +914,12 @@ class WifiMeshEngine extends ChangeNotifier {
           } catch (_) {}
         }
         unawaited(_sendUdpBeaconToHost(syncedWifiIp));
-        unawaited(_connectTcp(syncedWifiIp, peerPort));
+        unawaited(() async {
+          final tcpUp = await _connectTcp(syncedWifiIp!, peerPort);
+          if (tcpUp) {
+            await _bleService.disconnectPeerBleGatt(senderId);
+          }
+        }());
       } else {
         _appendEvent('BLE Handshake synced @$senderId ($senderName)');
       }
@@ -950,6 +1000,8 @@ class WifiMeshEngine extends ChangeNotifier {
           ? 0
           : (existingPeer?.unreadCount ?? 0) + 1;
 
+      final preservedWifi =
+          _resolveLockedWifiIp(senderId) ?? existingPeer?.effectiveWifiIp;
       await db.upsertPeer(
         PeerContact(
           ownerUsername: self.username,
@@ -962,8 +1014,10 @@ class WifiMeshEngine extends ChangeNotifier {
           isFriend: true,
           reachability: PeerReachability.directWifi,
           hopCount: 1,
-          lastIpAddress: _resolveLockedWifiIp(senderId) ?? existingPeer?.lastIpAddress,
-          deviceAddress: bleAddr,
+          wifiIp: preservedWifi,
+          bleDeviceId: frame.deviceId,
+          lastIpAddress: preservedWifi,
+          deviceAddress: existingPeer?.deviceAddress ?? bleAddr,
           lastMessagePreview: body,
           lastSeenMs: ts,
           unreadCount: unread,
@@ -973,11 +1027,15 @@ class WifiMeshEngine extends ChangeNotifier {
       onPeersUpdated?.call();
       _appendEvent('BLE Message received from @$senderId');
 
-      await _bleService.sendJsonFrame(frame.deviceId, {
-        't': 'ack',
-        'id': msgId,
-        'u': self.username,
-      });
+      await _bleService.sendJsonFrame(
+        frame.deviceId,
+        {
+          't': 'ack',
+          'id': msgId,
+          'u': self.username,
+        },
+        allowConnect: false,
+      );
       notifyListeners();
     }
   }
@@ -1003,14 +1061,27 @@ class WifiMeshEngine extends ChangeNotifier {
         transportTag: 'Wi-Fi',
         tcpPort: port,
       );
-      await _upsertPeerReachability(
-        username: username,
-        displayName: displayName,
-        publicKey: '',
-        reachability: PeerReachability.directWifi,
-        hopCount: 1,
-        lastIpAddress: _resolveLockedWifiIp(username),
-        deviceAddress: addr,
+      final existingPeer = await db.getPeer(self.username, username);
+      final resolvedWifi =
+          _resolveLockedWifiIp(username) ?? existingPeer?.effectiveWifiIp;
+      await db.upsertPeer(
+        PeerContact(
+          ownerUsername: self.username,
+          username: username,
+          displayName: displayName,
+          publicKeyBase64: existingPeer?.publicKeyBase64 ?? '',
+          avatarBase64: existingPeer?.avatarBase64 ?? '',
+          isFriend: existingPeer?.isFriend ?? false,
+          reachability: PeerReachability.directWifi,
+          hopCount: 1,
+          wifiIp: resolvedWifi,
+          bleDeviceId: existingPeer?.effectiveBleDeviceId,
+          lastIpAddress: resolvedWifi,
+          deviceAddress: addr,
+          lastMessagePreview: existingPeer?.lastMessagePreview ?? '',
+          lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+          unreadCount: existingPeer?.unreadCount ?? 0,
+        ),
       );
       _appendEvent('DNS-SD discovered $displayName (@$username)');
       notifyListeners();
@@ -1096,63 +1167,65 @@ class WifiMeshEngine extends ChangeNotifier {
       sock.listen(
         (event) {
           if (event != RawSocketEvent.read) return;
-          final dg = sock.receive();
-          if (dg == null) return;
-          final msg = utf8.decode(dg.data, allowMalformed: true);
-          final senderIp = dg.address.address;
-          if (_localIps.contains(senderIp)) return;
-          final self = _account;
-          if (self == null) return;
+          while (true) {
+            final dg = sock.receive();
+            if (dg == null) break;
+            final msg = utf8.decode(dg.data, allowMalformed: true);
+            final senderIp = dg.address.address;
+            if (_localIps.contains(senderIp)) continue;
+            final self = _account;
+            if (self == null) continue;
 
-          if (msg.startsWith('MESHCHAT_SIGNAL|')) {
-            _handleIncomingUdpSignal(
-              msg.substring('MESHCHAT_SIGNAL|'.length),
-              senderIp,
-              self,
-            );
-            return;
-          }
+            if (msg.startsWith('MESHCHAT_SIGNAL|')) {
+              _handleIncomingUdpSignal(
+                msg.substring('MESHCHAT_SIGNAL|'.length),
+                senderIp,
+                self,
+              );
+              continue;
+            }
 
-          if (msg.startsWith('MESHCHAT_BEACON|')) {
-            final parts = msg.split('|');
-            if (parts.length >= 3) {
-              final username = parts[1].trim().toLowerCase();
-              final displayName = parts[2].trim();
-              final announcedIp = parts.length >= 4 ? parts[3].trim() : '';
-              final effectiveIp = _isValidIpv4(senderIp)
-                  ? senderIp
-                  : (_isValidIpv4(announcedIp) ? announcedIp : '');
-              if (username.isNotEmpty &&
-                  username != self.username &&
-                  effectiveIp.isNotEmpty) {
-                final prevWifi = _lockedWifiPeers[username]?.ip;
-                final firstWifi = prevWifi == null || prevWifi != effectiveIp;
-                _mergeDiscoveredPeer(
-                  username: username,
-                  displayName: displayName,
-                  wifiAddress: effectiveIp,
-                  transportTag: 'Wi-Fi',
-                  tcpPort: meshTcpPort,
-                );
-                if (firstWifi) {
-                  _appendEvent(
-                    'Wi-Fi Peer spotted & locked: $displayName (@$username) @ $effectiveIp:$meshTcpPort',
-                  );
-                  unawaited(_sendUdpBeaconToHost(effectiveIp));
-                }
-                unawaited(
-                  _upsertPeerReachability(
+            if (msg.startsWith('MESHCHAT_BEACON|')) {
+              final parts = msg.split('|');
+              if (parts.length >= 3) {
+                final username = parts[1].trim().toLowerCase();
+                final displayName = parts[2].trim();
+                final announcedIp = parts.length >= 4 ? parts[3].trim() : '';
+                final effectiveIp = _isValidIpv4(senderIp)
+                    ? senderIp
+                    : (_isValidIpv4(announcedIp) ? announcedIp : '');
+                if (username.isNotEmpty &&
+                    username != self.username &&
+                    effectiveIp.isNotEmpty) {
+                  final prevWifi = _lockedWifiPeers[username]?.ip;
+                  final firstWifi = prevWifi == null || prevWifi != effectiveIp;
+                  _mergeDiscoveredPeer(
                     username: username,
                     displayName: displayName,
-                    publicKey: '',
-                    reachability: PeerReachability.directWifi,
-                    hopCount: 1,
-                    lastIpAddress: effectiveIp,
-                    markAsFriend: !_removedFriendIds.contains(username),
-                  ),
-                );
-                notifyListeners();
-                unawaited(_connectTcp(effectiveIp, meshTcpPort));
+                    wifiAddress: effectiveIp,
+                    transportTag: 'Wi-Fi',
+                    tcpPort: meshTcpPort,
+                  );
+                  if (firstWifi) {
+                    _appendEvent(
+                      'Wi-Fi Peer spotted & locked: $displayName (@$username) @ $effectiveIp:$meshTcpPort',
+                    );
+                    unawaited(_sendUdpBeaconToHost(effectiveIp));
+                  }
+                  unawaited(
+                    _upsertPeerReachability(
+                      username: username,
+                      displayName: displayName,
+                      publicKey: '',
+                      reachability: PeerReachability.directWifi,
+                      hopCount: 1,
+                      wifiIp: effectiveIp,
+                      markAsFriend: !_removedFriendIds.contains(username),
+                    ),
+                  );
+                  notifyListeners();
+                  unawaited(_connectTcp(effectiveIp, meshTcpPort));
+                }
               }
             }
           }
@@ -1520,6 +1593,8 @@ class WifiMeshEngine extends ChangeNotifier {
       if (remoteIp != null &&
           _isValidIpv4(remoteIp) &&
           packet.senderId != self.username) {
+        _lockWifiPeer(packet.senderId, remoteIp, port: meshTcpPort);
+        unawaited(_bleService.disconnectPeerBleGatt(packet.senderId));
         _mergeDiscoveredPeer(
           username: packet.senderId,
           displayName: packet.senderName,
@@ -1675,6 +1750,10 @@ class WifiMeshEngine extends ChangeNotifier {
           ? 0
           : (existingPeer?.unreadCount ?? 0) + 1;
 
+      final resolvedWifi = directSocketIp ??
+          packet.senderIp ??
+          _resolveLockedWifiIp(packet.senderId) ??
+          existingPeer?.effectiveWifiIp;
       await db.upsertPeer(
         PeerContact(
           ownerUsername: self.username,
@@ -1692,9 +1771,9 @@ class WifiMeshEngine extends ChangeNotifier {
           viaPeerName: packet.visitedNodes.length > 1
               ? packet.visitedNodes[packet.visitedNodes.length - 1]
               : null,
-          lastIpAddress: directSocketIp ??
-              packet.senderIp ??
-              existingPeer?.lastIpAddress,
+          wifiIp: resolvedWifi,
+          bleDeviceId: existingPeer?.effectiveBleDeviceId,
+          lastIpAddress: resolvedWifi,
           deviceAddress: existingPeer?.deviceAddress,
           lastMessagePreview: body,
           lastSeenMs: packet.timestamp,
@@ -1809,6 +1888,10 @@ class WifiMeshEngine extends ChangeNotifier {
     final unread = _activeChatPeerId == packet.senderId
         ? 0
         : (existingPeer?.unreadCount ?? 0) + 1;
+    final resolvedVideoWifi = directSocketIp ??
+        packet.senderIp ??
+        _resolveLockedWifiIp(packet.senderId) ??
+        existingPeer?.effectiveWifiIp;
     await db.upsertPeer(
       PeerContact(
         ownerUsername: self.username,
@@ -1821,9 +1904,9 @@ class WifiMeshEngine extends ChangeNotifier {
         isFriend: true,
         reachability: PeerReachability.directWifi,
         hopCount: packet.hopsTraversed,
-        lastIpAddress: directSocketIp ??
-            packet.senderIp ??
-            existingPeer?.lastIpAddress,
+        wifiIp: resolvedVideoWifi,
+        bleDeviceId: existingPeer?.effectiveBleDeviceId,
+        lastIpAddress: resolvedVideoWifi,
         deviceAddress: existingPeer?.deviceAddress,
         lastMessagePreview: 'Video',
         lastSeenMs: packet.timestamp,
@@ -2002,7 +2085,8 @@ class WifiMeshEngine extends ChangeNotifier {
 
     final peer = await db.getPeer(self.username, targetPeerId);
     var route = _router.getRoute(targetPeerId);
-    final lockedIp = _resolveLockedWifiIp(targetPeerId) ?? peer?.lastIpAddress;
+    final lockedIp =
+        _resolveLockedWifiIp(targetPeerId) ?? peer?.effectiveWifiIp;
 
     await db.insertMessage(
       ChatMessage(
@@ -2035,6 +2119,8 @@ class WifiMeshEngine extends ChangeNotifier {
         reachability: peer?.reachability ?? PeerReachability.offline,
         hopCount: route?.hopCount ?? 0,
         viaPeerName: route?.viaNodeName,
+        wifiIp: lockedIp,
+        bleDeviceId: peer?.effectiveBleDeviceId,
         lastIpAddress: lockedIp,
         deviceAddress: peer?.deviceAddress,
         lastMessagePreview: 'Video: $fileName',
@@ -2075,7 +2161,8 @@ class WifiMeshEngine extends ChangeNotifier {
     var targetPubKey = (route?.publicKeyBase64.isNotEmpty == true)
         ? route!.publicKeyBase64
         : (peer?.publicKeyBase64 ?? '');
-    final lockedIp = _resolveLockedWifiIp(targetPeerId) ?? peer?.lastIpAddress;
+    final lockedIp =
+        _resolveLockedWifiIp(targetPeerId) ?? peer?.effectiveWifiIp;
 
     var links = _router
         .resolveOutboundLinks(targetPeerId: targetPeerId)
@@ -2248,7 +2335,7 @@ class WifiMeshEngine extends ChangeNotifier {
       for (final link in links) {
         if (_sendFrame(link, bytes)) sentTcp = true;
       }
-      if (!sentTcp) {
+      if (!sentTcp && lockedIp == null) {
         final bleId = _bleService.deviceIdForUsername(peerUsername);
         if (bleId != null) {
           await _bleService.sendJsonFrame(bleId, {
@@ -2306,7 +2393,10 @@ class WifiMeshEngine extends ChangeNotifier {
     var targetPubKey = (route?.publicKeyBase64.isNotEmpty == true)
         ? route!.publicKeyBase64
         : (peer?.publicKeyBase64 ?? '');
-    final lockedIp = _resolveLockedWifiIp(targetPeerId) ?? peer?.lastIpAddress;
+    final wifiIp =
+        _resolveLockedWifiIp(targetPeerId) ?? peer?.effectiveWifiIp;
+    final bleId =
+        peer?.effectiveBleDeviceId ?? _bleService.deviceIdForUsername(targetPeerId);
 
     final msg = ChatMessage(
       id: id,
@@ -2335,7 +2425,9 @@ class WifiMeshEngine extends ChangeNotifier {
         reachability: peer?.reachability ?? PeerReachability.offline,
         hopCount: route?.hopCount ?? 0,
         viaPeerName: route?.viaNodeName,
-        lastIpAddress: lockedIp,
+        wifiIp: wifiIp,
+        bleDeviceId: bleId,
+        lastIpAddress: wifiIp,
         deviceAddress: peer?.deviceAddress,
         lastMessagePreview: displayContent,
         lastSeenMs: now,
@@ -2351,9 +2443,9 @@ class WifiMeshEngine extends ChangeNotifier {
         .toList();
 
     if ((links.isEmpty || targetPubKey.isEmpty) &&
-        lockedIp != null &&
-        _isValidIpv4(lockedIp)) {
-      await _connectTcpAndWaitRoute(lockedIp, targetPeerId);
+        wifiIp != null &&
+        _isValidIpv4(wifiIp)) {
+      await _connectTcpAndWaitRoute(wifiIp, targetPeerId);
       route = _router.getRoute(targetPeerId);
       if (targetPubKey.isEmpty) {
         targetPubKey = route?.publicKeyBase64 ?? '';
@@ -2380,12 +2472,10 @@ class WifiMeshEngine extends ChangeNotifier {
       if (ok) return;
     }
 
-    // Fallback: Direct BLE GATT Chat when no Wi-Fi TCP link is active
-    final bleDeviceId = _bleService.deviceIdForUsername(targetPeerId) ??
-        (peer?.deviceAddress?.startsWith('ble:') == true
-            ? peer!.deviceAddress!.substring(4)
-            : null);
-    if (bleDeviceId != null && kind == MessageKind.text) {
+    // Only use BLE GATT fallback when NO Wi-Fi LAN (10.42.0.x / wifiIp) route exists.
+    final hasWifiRoute =
+        (wifiIp != null && _isValidIpv4(wifiIp)) || _hasWifiRouteForPeer(targetPeerId);
+    if (!hasWifiRoute && bleId != null && kind == MessageKind.text) {
       var payloadBody = rawPayload;
       var iv = '';
       var isEnc = false;
@@ -2402,7 +2492,7 @@ class WifiMeshEngine extends ChangeNotifier {
         } catch (_) {}
       }
 
-      final sent = await _bleService.sendJsonFrame(bleDeviceId, {
+      final sent = await _bleService.sendJsonFrame(bleId, {
         't': 'msg',
         'id': id,
         'u': self.username,
@@ -2537,13 +2627,21 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> startVoiceCall(PeerContact peer) async {
     final self = _account;
     if (self == null) return;
-    await voiceCallEngine.ensureMicrophonePermission();
+    final micOk = await voiceCallEngine.ensureMicrophonePermission();
+    if (!micOk) {
+      _appendEvent('Voice call blocked: Microphone permission needed');
+      notifyListeners();
+      return;
+    }
     await _refreshLocalIps();
     await _ensurePersistentListenersAlive();
 
     final port = await voiceCallEngine.ensureSocketBound();
     final callId = const Uuid().v4();
-    final peerIp = _resolveLockedWifiIp(peer.username) ?? peer.lastIpAddress;
+    final lockedIp = _resolveLockedWifiIp(peer.username);
+    final peerIp = (lockedIp != null && _isValidIpv4(lockedIp))
+        ? lockedIp
+        : peer.effectiveWifiIp;
 
     voiceCallEngine.setOutgoingRinging(
       callId: callId,
@@ -2612,11 +2710,19 @@ class WifiMeshEngine extends ChangeNotifier {
     final call = voiceCallEngine.state;
     if (self == null || call.phase != VoiceCallPhase.incomingRinging) return;
 
-    await voiceCallEngine.ensureMicrophonePermission();
+    final micOk = await voiceCallEngine.ensureMicrophonePermission();
+    if (!micOk) {
+      _appendEvent('Incoming call mic permission denied');
+      await declineOrEndCall();
+      return;
+    }
     await _refreshLocalIps();
     await _ensurePersistentListenersAlive();
 
-    final peerIp = call.peerIp ?? _resolveLockedWifiIp(call.peerUsername);
+    final lockedIp = _resolveLockedWifiIp(call.peerUsername);
+    final peerIp = (lockedIp != null && _isValidIpv4(lockedIp))
+        ? lockedIp
+        : call.peerIp;
     final port = await voiceCallEngine.ensureSocketBound();
     await voiceCallEngine.startActiveCall(
       remoteIp: peerIp,
@@ -2711,20 +2817,10 @@ class WifiMeshEngine extends ChangeNotifier {
       final route = byId[peer.username];
       if (route == null && peer.reachability != PeerReachability.offline) {
         await db.upsertPeer(
-          PeerContact(
-            ownerUsername: self.username,
-            username: peer.username,
-            displayName: peer.displayName,
-            publicKeyBase64: peer.publicKeyBase64,
-            avatarBase64: peer.avatarBase64,
-            isFriend: peer.isFriend,
+          peer.copyWith(
             reachability: PeerReachability.offline,
             hopCount: 0,
-            lastIpAddress: peer.lastIpAddress,
-            deviceAddress: peer.deviceAddress,
-            lastMessagePreview: peer.lastMessagePreview,
-            lastSeenMs: peer.lastSeenMs,
-            unreadCount: peer.unreadCount,
+            clearViaPeerName: true,
           ),
         );
       }
@@ -2734,6 +2830,10 @@ class WifiMeshEngine extends ChangeNotifier {
       if (route.peerId == self.username) continue;
       final prev = existingMap[route.peerId];
       final lockedIp = _resolveLockedWifiIp(route.peerId);
+      final resolvedWifi = lockedIp ??
+          (route.ipAddress != null && _isValidIpv4(route.ipAddress)
+              ? route.ipAddress
+              : prev?.effectiveWifiIp);
       final shouldFriend = (prev?.isFriend ?? false) ||
           (markDirectAsFriends &&
               route.isDirect &&
@@ -2753,7 +2853,9 @@ class WifiMeshEngine extends ChangeNotifier {
               : PeerReachability.meshRelay,
           hopCount: route.hopCount,
           viaPeerName: route.viaNodeName,
-          lastIpAddress: lockedIp ?? route.ipAddress ?? prev?.lastIpAddress,
+          wifiIp: resolvedWifi,
+          bleDeviceId: prev?.effectiveBleDeviceId,
+          lastIpAddress: resolvedWifi,
           deviceAddress: prev?.deviceAddress,
           lastMessagePreview: prev?.lastMessagePreview ?? '',
           lastSeenMs: DateTime.now().millisecondsSinceEpoch,
@@ -2771,6 +2873,8 @@ class WifiMeshEngine extends ChangeNotifier {
     String avatarBase64 = '',
     required PeerReachability reachability,
     required int hopCount,
+    String? wifiIp,
+    String? bleDeviceId,
     String? lastIpAddress,
     String? deviceAddress,
     bool markAsFriend = false,
@@ -2783,6 +2887,9 @@ class WifiMeshEngine extends ChangeNotifier {
         ? displayName.trim()
         : (prev?.displayName ?? displayName);
     final lockedIp = _resolveLockedWifiIp(username);
+    final resolvedWifi =
+        lockedIp ?? wifiIp ?? lastIpAddress ?? prev?.effectiveWifiIp;
+    final resolvedBle = bleDeviceId ?? prev?.effectiveBleDeviceId;
     final shouldFriend = (prev?.isFriend ?? false) ||
         (markAsFriend && !_removedFriendIds.contains(username.toLowerCase()));
     await db.upsertPeer(
@@ -2798,7 +2905,9 @@ class WifiMeshEngine extends ChangeNotifier {
         reachability: reachability,
         hopCount: hopCount,
         viaPeerName: prev?.viaPeerName,
-        lastIpAddress: lockedIp ?? lastIpAddress ?? prev?.lastIpAddress,
+        wifiIp: resolvedWifi,
+        bleDeviceId: resolvedBle,
+        lastIpAddress: resolvedWifi,
         deviceAddress: deviceAddress ?? prev?.deviceAddress,
         lastMessagePreview: prev?.lastMessagePreview ?? '',
         lastSeenMs: DateTime.now().millisecondsSinceEpoch,

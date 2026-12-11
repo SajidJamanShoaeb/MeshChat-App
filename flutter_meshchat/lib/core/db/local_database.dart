@@ -48,7 +48,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 2,
+        version: 3,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -74,6 +74,8 @@ class LocalDatabase {
               reachability TEXT NOT NULL DEFAULT 'offline',
               hop_count INTEGER NOT NULL DEFAULT 0,
               via_peer_name TEXT,
+              wifi_ip TEXT,
+              ble_device_id TEXT,
               last_ip TEXT,
               device_address TEXT,
               last_message_preview TEXT NOT NULL DEFAULT '',
@@ -119,6 +121,14 @@ class LocalDatabase {
               await db.execute(
                 "ALTER TABLE peers ADD COLUMN avatar_base64 TEXT NOT NULL DEFAULT ''",
               );
+            } catch (_) {}
+          }
+          if (oldVersion < 3) {
+            try {
+              await db.execute("ALTER TABLE peers ADD COLUMN wifi_ip TEXT");
+            } catch (_) {}
+            try {
+              await db.execute("ALTER TABLE peers ADD COLUMN ble_device_id TEXT");
             } catch (_) {}
           }
         },
@@ -345,21 +355,10 @@ class LocalDatabase {
   Future<void> markAllPeersOffline(String ownerUsername) async {
     for (final entry in _memPeers.entries.toList()) {
       if (entry.value.ownerUsername == ownerUsername) {
-        final p = entry.value;
-        _memPeers[entry.key] = PeerContact(
-          ownerUsername: p.ownerUsername,
-          username: p.username,
-          displayName: p.displayName,
-          publicKeyBase64: p.publicKeyBase64,
-          avatarBase64: p.avatarBase64,
-          isFriend: p.isFriend,
+        _memPeers[entry.key] = entry.value.copyWith(
           reachability: PeerReachability.offline,
           hopCount: 0,
-          lastIpAddress: p.lastIpAddress,
-          deviceAddress: p.deviceAddress,
-          lastMessagePreview: p.lastMessagePreview,
-          lastSeenMs: p.lastSeenMs,
-          unreadCount: p.unreadCount,
+          clearViaPeerName: true,
         );
       }
     }
@@ -391,20 +390,10 @@ class LocalDatabase {
         final existing = await getPeers(ownerUsername);
         final updated = existing
             .map(
-              (p) => PeerContact(
-                ownerUsername: p.ownerUsername,
-                username: p.username,
-                displayName: p.displayName,
-                publicKeyBase64: p.publicKeyBase64,
-                avatarBase64: p.avatarBase64,
-                isFriend: p.isFriend,
+              (p) => p.copyWith(
                 reachability: PeerReachability.offline,
                 hopCount: 0,
-                lastIpAddress: p.lastIpAddress,
-                deviceAddress: p.deviceAddress,
-                lastMessagePreview: p.lastMessagePreview,
-                lastSeenMs: p.lastSeenMs,
-                unreadCount: p.unreadCount,
+                clearViaPeerName: true,
               ),
             )
             .toList();
@@ -422,22 +411,7 @@ class LocalDatabase {
     final memKey = '$ownerUsername:$peerUsername';
     final mp = _memPeers[memKey];
     if (mp != null) {
-      _memPeers[memKey] = PeerContact(
-        ownerUsername: mp.ownerUsername,
-        username: mp.username,
-        displayName: mp.displayName,
-        publicKeyBase64: mp.publicKeyBase64,
-        avatarBase64: mp.avatarBase64,
-        isFriend: mp.isFriend,
-        reachability: mp.reachability,
-        hopCount: mp.hopCount,
-        viaPeerName: mp.viaPeerName,
-        lastIpAddress: mp.lastIpAddress,
-        deviceAddress: mp.deviceAddress,
-        lastMessagePreview: mp.lastMessagePreview,
-        lastSeenMs: mp.lastSeenMs,
-        unreadCount: 0,
-      );
+      _memPeers[memKey] = mp.copyWith(unreadCount: 0);
     }
 
     final db = await _getSqliteDb();
@@ -752,20 +726,8 @@ class LocalDatabase {
     final memKey = '$ownerUsername:$peerUsername';
     final mp = _memPeers[memKey];
     if (mp != null) {
-      _memPeers[memKey] = PeerContact(
-        ownerUsername: mp.ownerUsername,
-        username: mp.username,
-        displayName: mp.displayName,
-        publicKeyBase64: mp.publicKeyBase64,
-        avatarBase64: mp.avatarBase64,
-        isFriend: mp.isFriend,
-        reachability: mp.reachability,
-        hopCount: mp.hopCount,
-        viaPeerName: mp.viaPeerName,
-        lastIpAddress: mp.lastIpAddress,
-        deviceAddress: mp.deviceAddress,
+      _memPeers[memKey] = mp.copyWith(
         lastMessagePreview: preview,
-        lastSeenMs: mp.lastSeenMs,
         unreadCount: clearUnread ? 0 : mp.unreadCount,
       );
     }

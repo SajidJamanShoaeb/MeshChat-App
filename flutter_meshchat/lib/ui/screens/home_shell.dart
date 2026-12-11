@@ -307,9 +307,11 @@ class _ChatsAndFriendsPane extends StatelessWidget {
         isFriend: true,
         reachability: PeerReachability.directWifi,
         hopCount: 1,
+        wifiIp: d.wifiAddress,
+        bleDeviceId: d.bleDeviceId,
         lastIpAddress: d.wifiAddress,
-        deviceAddress:
-            d.bleDeviceId != null ? 'ble:${d.bleDeviceId}' : d.preferredAddress,
+        deviceAddress: d.p2pAddress ??
+            (d.bleDeviceId != null ? 'ble:${d.bleDeviceId}' : null),
         lastSeenMs: DateTime.now().millisecondsSinceEpoch,
       ),
     );

@@ -41,16 +41,19 @@ class BleMeshService {
   final void Function(String message)? onTelemetry;
   final void Function(BleDiscoveredPeer peer)? onPeerDiscovered;
   final void Function(BleIncomingFrame frame)? onFrameReceived;
+  final bool Function(String username)? hasWifiRouteForPeer;
 
   BleMeshService({
     this.onTelemetry,
     this.onPeerDiscovered,
     this.onFrameReceived,
+    this.hasWifiRouteForPeer,
   });
 
   StreamSubscription<BleDevice>? _scanSub;
   final Map<String, BleDiscoveredPeer> _peersByDeviceId = {};
   final Map<String, String> _deviceIdByUsername = {};
+  final Map<String, String> _usernameByDeviceId = {};
   final Map<String, StreamSubscription<Uint8List>> _notifySubs = {};
   final Map<String, StringBuffer> _rxBuffers = {};
   final Set<String> _connectedCentralIds = {};
@@ -77,8 +80,28 @@ class BleMeshService {
       _deviceIdByUsername[username.toLowerCase()];
 
   void bindUsernameToDevice(String username, String deviceId) {
-    if (username.isEmpty || deviceId.isEmpty) return;
-    _deviceIdByUsername[username.toLowerCase()] = deviceId;
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty || deviceId.isEmpty) return;
+    _deviceIdByUsername[norm] = deviceId;
+    _usernameByDeviceId[deviceId] = norm;
+  }
+
+  bool _hasWifiRouteForDevice(String deviceId) {
+    final user = _usernameByDeviceId[deviceId];
+    if (user == null || user.isEmpty) return false;
+    return hasWifiRouteForPeer?.call(user) ?? false;
+  }
+
+  Future<void> disconnectPeerBleGatt(String username) async {
+    final deviceId = _deviceIdByUsername[username.trim().toLowerCase()];
+    if (deviceId == null || deviceId.isEmpty) return;
+    _incomingPeripheralCentrals.remove(deviceId);
+    if (_connectedCentralIds.remove(deviceId)) {
+      await _notifySubs.remove(deviceId)?.cancel();
+      try {
+        await UniversalBle.disconnect(deviceId);
+      } catch (_) {}
+    }
   }
 
   Future<void> updateSelfWifiIp(String? wifiIp, List<String> wifiIps) async {
@@ -98,7 +121,8 @@ class BleMeshService {
       ..._incomingPeripheralCentrals,
     };
     for (final deviceId in targets) {
-      await _sendHelloFrame(deviceId);
+      if (_hasWifiRouteForDevice(deviceId)) continue;
+      await _sendHelloFrame(deviceId, allowConnect: false);
     }
   }
 
@@ -135,7 +159,7 @@ class BleMeshService {
       await ensureLinuxBluetoothServiceActive(force: forceLinuxBtEnable);
     }
     await startAdvertising();
-    if (!_scanning || forceLinuxBtEnable) {
+    if (!_scanning) {
       await startScan();
     }
   }
@@ -195,6 +219,7 @@ class BleMeshService {
     _rxBuffers.clear();
     _peersByDeviceId.clear();
     _deviceIdByUsername.clear();
+    _usernameByDeviceId.clear();
   }
 
   Future<void> startAdvertising() async {
@@ -392,7 +417,7 @@ class BleMeshService {
       lastSeen: DateTime.now(),
     );
     _peersByDeviceId[device.deviceId] = peer;
-    _deviceIdByUsername[peerUser] = device.deviceId;
+    bindUsernameToDevice(peerUser, device.deviceId);
 
     if (isFirstSpot) {
       onTelemetry?.call(
@@ -412,6 +437,9 @@ class BleMeshService {
     bool force = false,
   }) async {
     if (deviceId.isEmpty) return false;
+    if (_hasWifiRouteForDevice(deviceId)) {
+      return false;
+    }
 
     // If the peer already connected to our GATT Peripheral, send our hello/IP via notify
     // instead of opening a duplicate reverse Central connection that spams OS popups.
@@ -421,7 +449,7 @@ class BleMeshService {
         !Platform.isLinux &&
         _advertising) {
       if (_selfUsername.isNotEmpty) {
-        await _sendHelloFrame(deviceId);
+        await _sendHelloFrame(deviceId, allowConnect: false);
       }
       return true;
     }
@@ -495,21 +523,33 @@ class BleMeshService {
     }
   }
 
-  Future<void> _sendHelloFrame(String deviceId) async {
+  Future<void> _sendHelloFrame(
+    String deviceId, {
+    bool allowConnect = true,
+  }) async {
     if (_selfUsername.isEmpty) return;
-    await sendJsonFrame(deviceId, {
-      't': 'hello',
-      'u': _selfUsername,
-      'n': _selfDisplayName,
-      'k': _selfPublicKey,
-      if (_selfWifiIp != null && _selfWifiIp!.isNotEmpty) 'ip': _selfWifiIp,
-      if (_selfWifiIps.isNotEmpty) 'ips': _selfWifiIps,
-      'p': 45454,
-      if (_selfAvatarBase64.isNotEmpty) 'a': _selfAvatarBase64,
-    });
+    await sendJsonFrame(
+      deviceId,
+      {
+        't': 'hello',
+        'u': _selfUsername,
+        'n': _selfDisplayName,
+        'k': _selfPublicKey,
+        if (_selfWifiIp != null && _selfWifiIp!.isNotEmpty) 'ip': _selfWifiIp,
+        if (_selfWifiIps.isNotEmpty) 'ips': _selfWifiIps,
+        'p': 45454,
+        if (_selfAvatarBase64.isNotEmpty) 'a': _selfAvatarBase64,
+      },
+      allowConnect: allowConnect,
+    );
   }
 
-  Future<bool> sendJsonFrame(String deviceId, Map<String, dynamic> payload) async {
+  Future<bool> sendJsonFrame(
+    String deviceId,
+    Map<String, dynamic> payload, {
+    bool allowConnect = true,
+  }) async {
+    if (_hasWifiRouteForDevice(deviceId)) return false;
     final encoded = utf8.encode('${jsonEncode(payload)}\n');
     const chunkSize = 160;
 
@@ -526,6 +566,7 @@ class BleMeshService {
     // Try Central write using existing or single-flight connection
     try {
       if (!_connectedCentralIds.contains(deviceId)) {
+        if (!allowConnect) return false;
         await connectAndHandshake(deviceId);
       }
       if (_connectedCentralIds.contains(deviceId)) {
@@ -571,6 +612,7 @@ class BleMeshService {
       }
       return true;
     } catch (_) {
+      _incomingPeripheralCentrals.remove(deviceId);
       return false;
     }
   }
