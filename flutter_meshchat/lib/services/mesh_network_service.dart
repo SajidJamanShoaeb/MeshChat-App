@@ -84,6 +84,7 @@ class MeshNetworkService extends ChangeNotifier {
   final _incomingController = StreamController<MeshTextFrame>.broadcast();
 
   String? _localIp;
+  Set<String> _localIps = {};
   String _username = '';
   String _displayName = '';
   bool _running = false;
@@ -102,7 +103,7 @@ class MeshNetworkService extends ChangeNotifier {
     _displayName = displayName;
     if (_running) return;
 
-    _localIp = await _resolveLocalIpv4();
+    await _refreshLocalIps();
     await _startTcpServer();
     await _startUdpDiscoverySocket();
     await _startMdnsSafe();
@@ -110,10 +111,40 @@ class MeshNetworkService extends ChangeNotifier {
     _running = true;
     _beaconTimer?.cancel();
     _beaconTimer = Timer.periodic(
-      const Duration(seconds: 5),
+      const Duration(seconds: 3),
       (_) => _broadcastUdpPresence(),
     );
     await _broadcastUdpPresence();
+    _probeSubnetGatewaysTcp();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  /// Re-binds the UDP discovery socket onto 0.0.0.0 for newly connected interfaces
+  /// (e.g. Android connecting to MeshChat-Node 10.42.0.1), restarts mDNS, and sends
+  /// an immediate unicast gateway + subnet broadcast discovery burst.
+  Future<void> rebindAndDiscover() async {
+    await _refreshLocalIps();
+    if (_tcpServer == null) {
+      await _startTcpServer();
+    }
+    try {
+      _udpSocket?.close();
+    } catch (_) {}
+    _udpSocket = null;
+    await _startUdpDiscoverySocket();
+
+    try {
+      await _mdnsBroadcast?.stop();
+      await _mdnsDiscovery?.stop();
+    } catch (_) {}
+    _mdnsBroadcast = null;
+    _mdnsDiscovery = null;
+    await _startMdnsSafe();
+
+    await _broadcastUdpPresence();
+    _probeSubnetGatewaysTcp();
     if (!_disposed) {
       notifyListeners();
     }
@@ -306,7 +337,7 @@ class MeshNetworkService extends ChangeNotifier {
         final datagram = sock.receive();
         if (datagram == null) return;
         final senderIp = datagram.address.address;
-        if (senderIp == _localIp) return;
+        if (_localIps.contains(senderIp)) return;
 
         final text = utf8.decode(datagram.data, allowMalformed: true);
         if (!text.startsWith('MESHCHAT_BEACON|')) return;
@@ -316,15 +347,25 @@ class MeshNetworkService extends ChangeNotifier {
         final peerName = parts[2].trim();
         if (peerUser.isEmpty || peerUser == _username) return;
 
+        final firstSeen = !_peersByIp.containsKey(senderIp);
         _peersByIp[senderIp] = DiscoveredPeerInfo(
           username: peerUser,
           displayName: peerName,
           ipAddress: senderIp,
           tcpPort: tcpPort,
-          transport: 'UDP Broadcast / Multicast',
+          transport: 'UDP Unicast / Hotspot LAN',
           lastSeen: DateTime.now(),
         );
-        notifyListeners();
+        if (firstSeen && _username.isNotEmpty) {
+          // Immediately reply via direct unicast so hotspot host/client see each other fast
+          try {
+            final reply = utf8.encode('MESHCHAT_BEACON|$_username|$_displayName');
+            sock.send(reply, InternetAddress(senderIp), udpDiscoveryPort);
+          } catch (_) {}
+        }
+        if (!_disposed) {
+          notifyListeners();
+        }
         _ensureTcpConnected(senderIp, tcpPort);
       }, onError: (_) {});
     } catch (e) {
@@ -336,23 +377,43 @@ class MeshNetworkService extends ChangeNotifier {
     final sock = _udpSocket;
     if (sock == null || _username.isEmpty) return;
 
+    await _refreshLocalIps();
     final bytes = utf8.encode('MESHCHAT_BEACON|$_username|$_displayName');
     final targets = <String>{
       multicastAddress,
       '255.255.255.255',
+      '10.42.0.1', // Linux NetworkManager / MeshChat-Node hotspot gateway
+      '10.42.0.255',
+      '192.168.43.1',
       '192.168.43.255', // Android Hotspot
+      '192.168.49.1',
       '192.168.49.255', // Android Wi-Fi Direct
+      '192.168.137.1',
       '192.168.137.255', // Windows Mobile Hotspot
     };
-    if (_localIp != null && _localIp!.contains('.')) {
-      final subnet = _localIp!.substring(0, _localIp!.lastIndexOf('.'));
+    for (final ip in _localIps) {
+      if (!ip.contains('.')) continue;
+      final subnet = ip.substring(0, ip.lastIndexOf('.'));
+      targets.add('$subnet.1');
       targets.add('$subnet.255');
     }
 
     for (final host in targets) {
+      if (_localIps.contains(host)) continue;
       try {
         sock.send(bytes, InternetAddress(host), udpDiscoveryPort);
       } catch (_) {}
+    }
+  }
+
+  void _probeSubnetGatewaysTcp() {
+    for (final ip in _localIps) {
+      if (!ip.contains('.')) continue;
+      final subnet = ip.substring(0, ip.lastIndexOf('.'));
+      final gw = '$subnet.1';
+      if (gw != ip && (subnet == '10.42.0' || subnet.startsWith('192.168.'))) {
+        _ensureTcpConnected(gw, tcpPort);
+      }
     }
   }
 
@@ -406,19 +467,38 @@ class MeshNetworkService extends ChangeNotifier {
     }
   }
 
-  Future<String?> _resolveLocalIpv4() async {
+  Future<void> _refreshLocalIps() async {
+    final collected = <String>{};
+    String? preferred;
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
       );
       for (final iface in interfaces) {
-        if (iface.name.toLowerCase().contains('lo')) continue;
+        final name = iface.name.toLowerCase();
+        if (name.contains('lo') ||
+            name.contains('docker') ||
+            name.contains('veth') ||
+            name.contains('tun')) {
+          continue;
+        }
         for (final addr in iface.addresses) {
-          if (!addr.isLoopback) return addr.address;
+          if (addr.isLoopback) continue;
+          final ip = addr.address;
+          collected.add(ip);
+          if (ip.startsWith('10.42.0.')) {
+            preferred = ip;
+          } else if (preferred == null &&
+              (name.contains('wl') ||
+                  name.contains('wifi') ||
+                  ip.startsWith('192.168.'))) {
+            preferred = ip;
+          }
         }
       }
     } catch (_) {}
-    return null;
+    _localIps = collected;
+    _localIp = preferred ?? (collected.isNotEmpty ? collected.first : null);
   }
 
   @override

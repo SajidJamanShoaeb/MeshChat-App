@@ -58,6 +58,7 @@ class WifiMeshEngine extends ChangeNotifier {
   bool _hotspotTaskRunning = false;
   int _packetsRelayed = 0;
   String? _localIp;
+  Set<String> _localIps = {};
   String _statusBanner = 'Wi-Fi + BLE Mesh Idle';
 
   Function(String peerUsername)? onMessagesUpdated;
@@ -136,7 +137,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _startMesh(LocalAccount account) async {
     _isRunning = true;
-    _localIp = await _findLocalWifiIp();
+    await _refreshLocalIps();
     _statusBanner = Platform.isAndroid
         ? 'Android Wi-Fi Direct + BLE GATT Mesh Active'
         : 'Desktop BLE GATT + Wi-Fi mDNS Mesh Active';
@@ -168,13 +169,15 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     _beaconTimer?.cancel();
-    _beaconTimer = Timer.periodic(const Duration(seconds: 6), (_) async {
+    _beaconTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
       await _sendUdpPresenceBeacon();
+      unawaited(_probeSubnetGatewaysTcp());
       if (Platform.isAndroid) {
         await PlatformBridge.discoverDnsSd();
       }
     });
     await _sendUdpPresenceBeacon();
+    unawaited(_probeSubnetGatewaysTcp());
 
     _appendEvent('Mesh Node started (@${account.username}) • $_localIp');
     notifyListeners();
@@ -293,11 +296,10 @@ class WifiMeshEngine extends ChangeNotifier {
       }
 
       if (result.exitCode == 0) {
-        _localIp = await _findLocalWifiIp();
+        await _rebindDiscoveryAfterNetworkChange(reason: 'Linux MeshChat-Node');
         _appendEvent(
-          'Hotspot status: Active (MeshChat-Node) ${out.isEmpty ? "" : "• $out"}',
+          'Hotspot status: Active (MeshChat-Node • $_localIp) ${out.isEmpty ? "" : "• $out"}',
         );
-        await _sendUdpPresenceBeacon();
       } else {
         _appendEvent(
           'Hotspot status: Failed (exit ${result.exitCode}) ${out.isEmpty ? "No wlan0 adapter" : "• $out"}',
@@ -333,7 +335,11 @@ class WifiMeshEngine extends ChangeNotifier {
       } catch (_) {}
 
       if (currentSsid == targetSsid) {
-        _appendEvent('Hotspot status: Already connected to $targetSsid');
+        try {
+          await WiFiForIoTPlugin.forceWifiUsage(true);
+        } catch (_) {}
+        await _rebindDiscoveryAfterNetworkChange(reason: targetSsid);
+        _appendEvent('Hotspot status: Connected to $targetSsid ($_localIp)');
         notifyListeners();
         return;
       }
@@ -354,9 +360,18 @@ class WifiMeshEngine extends ChangeNotifier {
         try {
           await WiFiForIoTPlugin.forceWifiUsage(true);
         } catch (_) {}
-        _localIp = await _findLocalWifiIp();
+        // Wait briefly for DHCP lease (e.g. 10.42.0.187) before rebinding sockets
+        for (var i = 0; i < 4; i++) {
+          await _refreshLocalIps();
+          if (_localIp != null &&
+              (_localIp!.startsWith('10.42.0.') ||
+                  _localIp!.startsWith('192.168.'))) {
+            break;
+          }
+          await Future.delayed(const Duration(milliseconds: 500));
+        }
         _appendEvent('Hotspot status: Connected to $targetSsid ($_localIp)');
-        await _sendUdpPresenceBeacon();
+        await _rebindDiscoveryAfterNetworkChange(reason: targetSsid);
       } else {
         _appendEvent('Hotspot status: Could not auto-connect to $targetSsid');
       }
@@ -366,6 +381,37 @@ class WifiMeshEngine extends ChangeNotifier {
       _hotspotTaskRunning = false;
       notifyListeners();
     }
+  }
+
+  Future<void> _rebindDiscoveryAfterNetworkChange({required String reason}) async {
+    final account = _account;
+    if (account == null) return;
+
+    await _refreshLocalIps();
+    if (_serverSocket == null) {
+      await _startTcpServer();
+    }
+
+    try {
+      _udpSocket?.close();
+    } catch (_) {}
+    _udpSocket = null;
+    await _startUdpBeaconListener();
+
+    try {
+      await _bonsoirBroadcast?.stop();
+    } catch (_) {}
+    try {
+      await _bonsoirDiscovery?.stop();
+    } catch (_) {}
+    _bonsoirBroadcast = null;
+    _bonsoirDiscovery = null;
+    await _startMdns(account);
+
+    await _sendUdpPresenceBeacon();
+    unawaited(_probeSubnetGatewaysTcp());
+    _appendEvent('Rebound UDP/mDNS discovery for $reason ($_localIp)');
+    notifyListeners();
   }
 
   Future<void> connectToDiscoveredPeer(String address, {int port = meshTcpPort}) async {
@@ -643,16 +689,17 @@ class WifiMeshEngine extends ChangeNotifier {
           if (dg == null) return;
           final msg = utf8.decode(dg.data, allowMalformed: true);
           final senderIp = dg.address.address;
-          if (senderIp == _localIp) return;
+          if (_localIps.contains(senderIp)) return;
           final self = _account;
           if (self == null) return;
 
           if (msg.startsWith('MESHCHAT_BEACON|')) {
             final parts = msg.split('|');
             if (parts.length >= 3) {
-              final username = parts[1];
-              final displayName = parts[2];
+              final username = parts[1].trim();
+              final displayName = parts[2].trim();
               if (username.isNotEmpty && username != self.username) {
+                final firstSeen = !_discoveredPeers.containsKey(senderIp);
                 _discoveredPeers[senderIp] = DiscoveredServicePeer(
                   address: senderIp,
                   username: username,
@@ -661,6 +708,28 @@ class WifiMeshEngine extends ChangeNotifier {
                   transportLabel: 'Hotspot UDP LAN',
                   tcpPort: meshTcpPort,
                   lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+                );
+                if (firstSeen) {
+                  _appendEvent(
+                    'Hotspot Peer spotted: $displayName (@$username) @ $senderIp',
+                  );
+                  // Immediate unicast reply back to sender so both sides discover instantly
+                  try {
+                    final reply = utf8.encode(
+                      'MESHCHAT_BEACON|${self.username}|${self.displayName}',
+                    );
+                    sock.send(reply, InternetAddress(senderIp), meshUdpPort);
+                  } catch (_) {}
+                }
+                unawaited(
+                  _upsertPeerReachability(
+                    username: username,
+                    displayName: displayName,
+                    publicKey: '',
+                    reachability: PeerReachability.directWifi,
+                    hopCount: 1,
+                    deviceAddress: senderIp,
+                  ),
                 );
                 notifyListeners();
                 _connectTcp(senderIp, meshTcpPort);
@@ -677,26 +746,74 @@ class WifiMeshEngine extends ChangeNotifier {
     final account = _account;
     final sock = _udpSocket;
     if (account == null || sock == null) return;
+    await _refreshLocalIps();
     final payload =
         utf8.encode('MESHCHAT_BEACON|${account.username}|${account.displayName}');
 
     final targets = <String>{
       multicastGroup,
+      '10.42.0.1', // Linux NetworkManager / MeshChat-Node gateway unicast
+      '10.42.0.255',
+      '192.168.43.1',
       '192.168.43.255', // Android Hotspot
+      '192.168.49.1',
       '192.168.49.255', // Wi-Fi Direct
+      '192.168.137.1',
       '192.168.137.255', // Windows Mobile Hotspot
       '255.255.255.255',
     };
-    if (_localIp != null && _localIp!.contains('.')) {
-      final prefix = _localIp!.substring(0, _localIp!.lastIndexOf('.'));
-      targets.add('$prefix.255');
+    for (final ip in _localIps) {
+      if (!ip.contains('.')) continue;
+      final prefix = ip.substring(0, ip.lastIndexOf('.'));
+      targets.add('$prefix.1'); // Direct subnet gateway unicast
+      targets.add('$prefix.255'); // Subnet broadcast
+    }
+    if (Platform.isLinux) {
+      targets.addAll(await _readLinuxHotspotArpPeers());
     }
 
     for (final host in targets) {
+      if (_localIps.contains(host)) continue;
       try {
         sock.send(payload, InternetAddress(host), meshUdpPort);
       } catch (_) {}
     }
+  }
+
+  Future<void> _probeSubnetGatewaysTcp() async {
+    for (final ip in _localIps) {
+      if (!ip.contains('.')) continue;
+      final prefix = ip.substring(0, ip.lastIndexOf('.'));
+      final gw = '$prefix.1';
+      if (gw != ip && (prefix == '10.42.0' || prefix.startsWith('192.168.'))) {
+        unawaited(_connectTcp(gw, meshTcpPort));
+      }
+    }
+    if (Platform.isLinux) {
+      for (final clientIp in await _readLinuxHotspotArpPeers()) {
+        if (!_localIps.contains(clientIp)) {
+          unawaited(_connectTcp(clientIp, meshTcpPort));
+        }
+      }
+    }
+  }
+
+  Future<List<String>> _readLinuxHotspotArpPeers() async {
+    final ips = <String>[];
+    try {
+      final file = File('/proc/net/arp');
+      if (!await file.exists()) return ips;
+      final lines = await file.readAsLines();
+      for (final line in lines.skip(1)) {
+        final cols = line.trim().split(RegExp(r'\s+'));
+        if (cols.length >= 3 &&
+            cols[0].startsWith('10.42.0.') &&
+            cols[2] != '0x0') {
+          ips.add(cols[0]);
+        }
+      }
+    } catch (_) {}
+    return ips;
   }
 
   Future<void> _startTcpServer() async {
@@ -837,6 +954,20 @@ class WifiMeshEngine extends ChangeNotifier {
     );
 
     if (decision is HelloProcessedDecision) {
+      final remoteIp = _activeSockets[fromLinkId]?.remoteIp ?? packet.senderIp;
+      if (remoteIp != null &&
+          remoteIp.isNotEmpty &&
+          packet.senderId != self.username) {
+        _discoveredPeers[remoteIp] = DiscoveredServicePeer(
+          address: remoteIp,
+          username: packet.senderId,
+          displayName: packet.senderName,
+          keyFingerprint: '',
+          transportLabel: 'Wi-Fi Hotspot TCP Socket',
+          tcpPort: meshTcpPort,
+          lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
       await _syncRoutesToDb(decision.activeRoutes);
       if (decision.topologyChanged) {
         _appendEvent('Routes updated (${decision.activeRoutes.length} reachable)');
@@ -1395,17 +1526,41 @@ class WifiMeshEngine extends ChangeNotifier {
     onPeersUpdated?.call();
   }
 
-  Future<String?> _findLocalWifiIp() async {
+  Future<void> _refreshLocalIps() async {
+    final collected = <String>{};
+    String? preferred;
     try {
       final ifaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
       for (final iface in ifaces) {
-        if (iface.name.toLowerCase().contains('lo')) continue;
+        final name = iface.name.toLowerCase();
+        if (name.contains('lo') ||
+            name.contains('docker') ||
+            name.contains('veth') ||
+            name.contains('tun')) {
+          continue;
+        }
         for (final addr in iface.addresses) {
-          if (!addr.isLoopback) return addr.address;
+          if (addr.isLoopback) continue;
+          final ip = addr.address;
+          collected.add(ip);
+          if (ip.startsWith('10.42.0.')) {
+            preferred = ip;
+          } else if (preferred == null &&
+              (name.contains('wl') ||
+                  name.contains('wifi') ||
+                  ip.startsWith('192.168.'))) {
+            preferred = ip;
+          }
         }
       }
     } catch (_) {}
-    return null;
+    _localIps = collected;
+    _localIp = preferred ?? (collected.isNotEmpty ? collected.first : null);
+  }
+
+  Future<String?> _findLocalWifiIp() async {
+    await _refreshLocalIps();
+    return _localIp;
   }
 
   void _appendEvent(String msg) {
