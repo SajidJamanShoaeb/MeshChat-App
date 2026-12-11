@@ -34,7 +34,7 @@ Future<void> main() async {
         await windowManager.show();
         await windowManager.focus();
       });
-      if (Platform.isWindows) {
+      if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
         await windowManager.setPreventClose(true);
       }
     } catch (_) {}
@@ -58,8 +58,10 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onChanged);
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       windowManager.addListener(this);
+    }
+    if (Platform.isWindows) {
       trayManager.addListener(this);
       _initSystemTray();
     }
@@ -69,8 +71,10 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_onChanged);
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       windowManager.removeListener(this);
+    }
+    if (Platform.isWindows) {
       trayManager.removeListener(this);
     }
     super.dispose();
@@ -98,18 +102,24 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       widget.controller.setAppForeground(true);
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached) {
+    } else if (state == AppLifecycleState.paused) {
       widget.controller.setAppForeground(false);
+    } else if (state == AppLifecycleState.detached) {
+      widget.controller.onAppDetached();
     }
   }
 
   @override
   Future<void> onWindowClose() async {
-    if (widget.controller.settings.windowsMinimizeToTray) {
+    if (Platform.isWindows &&
+        widget.controller.settings.windowsMinimizeToTray) {
       await windowManager.hide();
     } else {
-      await widget.controller.meshEngine.stopMesh();
+      try {
+        await widget.controller.meshEngine
+            .stopMesh()
+            .timeout(const Duration(milliseconds: 800));
+      } catch (_) {}
       await windowManager.destroy();
     }
   }
@@ -126,7 +136,11 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
       await windowManager.show();
       await windowManager.focus();
     } else if (menuItem.key == 'exit_app') {
-      await widget.controller.meshEngine.stopMesh();
+      try {
+        await widget.controller.meshEngine
+            .stopMesh()
+            .timeout(const Duration(milliseconds: 800));
+      } catch (_) {}
       await windowManager.destroy();
     }
   }

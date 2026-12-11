@@ -103,6 +103,9 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> scanMeshNow() async {
+    if (!_settings.meshEnabled) {
+      await updateSettings(_settings.copyWith(meshEnabled: true));
+    }
     await ensureZeroFrictionStart(forceHardwarePrompt: true);
   }
 
@@ -150,6 +153,13 @@ class AppController extends ChangeNotifier {
       }
     }
     unawaited(_syncMeshSafely());
+  }
+
+  Future<void> onAppDetached() async {
+    _isForeground = false;
+    try {
+      await meshEngine.stopMesh().timeout(const Duration(milliseconds: 800));
+    } catch (_) {}
   }
 
   Future<void> register({
@@ -302,6 +312,9 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    try {
+      await meshEngine.stopMesh().timeout(const Duration(milliseconds: 900));
+    } catch (_) {}
     await db.setSetting('active_username', '');
     _account = null;
     _peers = [];
@@ -309,7 +322,6 @@ class AppController extends ChangeNotifier {
     _selectedPeerUsername = null;
     _didAutoPromptThisSession = false;
     notifyListeners();
-    unawaited(meshEngine.stopMesh());
   }
 
   Future<void> openChat(String peerUsername) async {
@@ -385,6 +397,7 @@ class AppController extends ChangeNotifier {
     _settings = updated;
     notifyListeners();
     await db.setSetting('theme_option', updated.themeOption.name);
+    await db.setSetting('mesh_enabled', updated.meshEnabled.toString());
     await db.setSetting(
       'mesh_extender_enabled',
       updated.meshExtenderEnabled.toString(),
@@ -404,6 +417,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _loadSettings() async {
     final themeStr = await db.getSetting('theme_option');
+    final meshStr = await db.getSetting('mesh_enabled');
     final extStr = await db.getSetting('mesh_extender_enabled');
     final hopStr = await db.getSetting('hop_limit');
     final bgStr = await db.getSetting('background_running_enabled');
@@ -414,6 +428,7 @@ class AppController extends ChangeNotifier {
         (e) => e.name == themeStr,
         orElse: () => AppThemeOption.system,
       ),
+      meshEnabled: meshStr == null ? true : meshStr == 'true',
       meshExtenderEnabled: extStr == null ? true : extStr == 'true',
       hopLimit: int.tryParse(hopStr ?? '5') ?? 5,
       backgroundRunningEnabled: bgStr == null ? true : bgStr == 'true',

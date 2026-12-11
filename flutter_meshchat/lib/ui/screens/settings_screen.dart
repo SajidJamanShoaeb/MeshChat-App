@@ -130,6 +130,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 6),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
+                  title: const Text('Wi-Fi + BLE Mesh Radio'),
+                  subtitle: Text(
+                    settings.meshEnabled
+                        ? 'ON: Discovering nearby peers and sending 3s heartbeats.'
+                        : 'OFF: Disconnected from mesh and broadcast PEER_OFFLINE.',
+                  ),
+                  value: settings.meshEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(meshEnabled: v),
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
                   title: const Text('Mesh Extender / Repeater Mode'),
                   subtitle: Text(
                     settings.meshExtenderEnabled

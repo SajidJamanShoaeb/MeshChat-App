@@ -9,18 +9,30 @@ class DiscoveredPeerInfo {
   final String username;
   final String displayName;
   final String ipAddress;
+  String? wifiIp;
+  String? bleDeviceId;
   final int tcpPort;
   final String transport;
-  final DateTime lastSeen;
+  DateTime lastSeen;
+  bool isOnline;
 
-  const DiscoveredPeerInfo({
+  DiscoveredPeerInfo({
     required this.username,
     required this.displayName,
     required this.ipAddress,
+    this.wifiIp,
+    this.bleDeviceId,
     required this.tcpPort,
     required this.transport,
     required this.lastSeen,
+    this.isOnline = true,
   });
+
+  void markOffline() {
+    isOnline = false;
+    wifiIp = null;
+    bleDeviceId = null;
+  }
 }
 
 class MeshTextFrame {
@@ -77,6 +89,7 @@ class MeshNetworkService extends ChangeNotifier {
   BonsoirBroadcast? _mdnsBroadcast;
   BonsoirDiscovery? _mdnsDiscovery;
   Timer? _beaconTimer;
+  Timer? _heartbeatTimer;
 
   final Map<String, DiscoveredPeerInfo> _peersByIp = {};
   final Map<String, Socket> _tcpClients = {};
@@ -92,7 +105,9 @@ class MeshNetworkService extends ChangeNotifier {
 
   bool get isRunning => _running;
   String? get localIp => _localIp;
-  List<DiscoveredPeerInfo> get discoveredPeers => _peersByIp.values.toList();
+  List<DiscoveredPeerInfo> get discoveredPeers =>
+      _peersByIp.values.where((p) => p.isOnline).toList();
+  List<DiscoveredPeerInfo> get allKnownPeers => _peersByIp.values.toList();
   Stream<MeshTextFrame> get incomingMessages => _incomingController.stream;
 
   Future<void> start({
@@ -113,6 +128,11 @@ class MeshNetworkService extends ChangeNotifier {
     _beaconTimer = Timer.periodic(
       const Duration(seconds: 3),
       (_) => _broadcastUdpPresence(),
+    );
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => _pruneStalePeers(),
     );
     await _broadcastUdpPresence();
     _probeSubnetGatewaysTcp();
@@ -215,6 +235,10 @@ class MeshNetworkService extends ChangeNotifier {
     _running = false;
     _beaconTimer?.cancel();
     _beaconTimer = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+
+    _broadcastUdpPeerOffline();
 
     for (final socket in _tcpClients.values) {
       try {
@@ -222,7 +246,9 @@ class MeshNetworkService extends ChangeNotifier {
       } catch (_) {}
     }
     _tcpClients.clear();
-    _peersByIp.clear();
+    for (final peer in _peersByIp.values) {
+      peer.markOffline();
+    }
 
     try {
       await _tcpServer?.close();
@@ -243,6 +269,124 @@ class MeshNetworkService extends ChangeNotifier {
 
     if (!_disposed) {
       notifyListeners();
+    }
+  }
+
+  void _pruneStalePeers() {
+    final now = DateTime.now();
+    var changed = false;
+    for (final entry in _peersByIp.entries.toList()) {
+      final peer = entry.value;
+      if (now.difference(peer.lastSeen).inSeconds > 12) {
+        if (peer.isOnline || peer.wifiIp != null || peer.bleDeviceId != null) {
+          peer.markOffline();
+          changed = true;
+        }
+        final sock = _tcpClients.remove(entry.key);
+        try {
+          sock?.destroy();
+        } catch (_) {}
+      }
+    }
+    if (changed && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void _markUsernameOffline(String username) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    var changed = false;
+    for (final entry in _peersByIp.entries.toList()) {
+      final peer = entry.value;
+      if (peer.username.trim().toLowerCase() == norm) {
+        if (peer.isOnline || peer.wifiIp != null || peer.bleDeviceId != null) {
+          peer.markOffline();
+          changed = true;
+        }
+        final sock = _tcpClients.remove(entry.key);
+        try {
+          sock?.destroy();
+        } catch (_) {}
+      }
+    }
+    if (changed && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void touchPeerHeartbeat({
+    required String username,
+    String? displayName,
+    String? wifiIp,
+    String? bleDeviceId,
+    String transport = 'BLE / UDP',
+  }) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty || norm == _username.toLowerCase()) return;
+    final key = (wifiIp != null && wifiIp.isNotEmpty)
+        ? wifiIp
+        : (bleDeviceId != null && bleDeviceId.isNotEmpty)
+            ? 'ble:$bleDeviceId'
+            : norm;
+    final existing = _peersByIp[key];
+    if (existing != null) {
+      existing.lastSeen = DateTime.now();
+      existing.isOnline = true;
+      if (wifiIp != null && wifiIp.isNotEmpty) existing.wifiIp = wifiIp;
+      if (bleDeviceId != null && bleDeviceId.isNotEmpty) {
+        existing.bleDeviceId = bleDeviceId;
+      }
+    } else {
+      _peersByIp[key] = DiscoveredPeerInfo(
+        username: norm,
+        displayName: (displayName != null && displayName.isNotEmpty)
+            ? displayName
+            : norm,
+        ipAddress: key,
+        wifiIp: wifiIp,
+        bleDeviceId: bleDeviceId,
+        tcpPort: tcpPort,
+        transport: transport,
+        lastSeen: DateTime.now(),
+        isOnline: true,
+      );
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void _broadcastUdpPeerOffline() {
+    final sock = _udpSocket;
+    if (sock == null || _username.isEmpty) return;
+    final bytes = utf8.encode('PEER_OFFLINE|$_username|$_displayName');
+    final targets = <String>{
+      multicastAddress,
+      '255.255.255.255',
+      '10.42.0.1',
+      '10.42.0.255',
+      '192.168.43.1',
+      '192.168.43.255',
+      '192.168.49.1',
+      '192.168.49.255',
+      '192.168.137.1',
+      '192.168.137.255',
+      for (final p in _peersByIp.values)
+        if (p.wifiIp != null && p.wifiIp!.isNotEmpty) p.wifiIp!,
+      for (final ip in _tcpClients.keys) ip,
+    };
+    for (final ip in _localIps) {
+      if (!ip.contains('.')) continue;
+      final subnet = ip.substring(0, ip.lastIndexOf('.'));
+      targets.add('$subnet.1');
+      targets.add('$subnet.255');
+    }
+    for (final host in targets) {
+      if (_localIps.contains(host)) continue;
+      try {
+        sock.send(bytes, InternetAddress(host), udpDiscoveryPort);
+      } catch (_) {}
     }
   }
 
@@ -347,6 +491,18 @@ class MeshNetworkService extends ChangeNotifier {
   void _handleIncomingJsonFrame(List<int> bytes, {required String fromIp}) {
     try {
       final map = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      final existingPeer = _peersByIp[fromIp];
+      if (existingPeer != null) {
+        existingPeer.lastSeen = DateTime.now();
+        existingPeer.isOnline = true;
+      }
+      if ((map['type'] as String?) == 'peer_offline') {
+        final offlineUser = (map['senderId'] as String? ?? '').trim();
+        if (offlineUser.isNotEmpty) {
+          _markUsernameOffline(offlineUser);
+        }
+        return;
+      }
       final frame = MeshTextFrame.fromJson(map);
       if (frame.packetId.isEmpty || _seenPacketIds.contains(frame.packetId)) {
         return;
@@ -401,6 +557,13 @@ class MeshNetworkService extends ChangeNotifier {
         if (_localIps.contains(senderIp)) return;
 
         final text = utf8.decode(datagram.data, allowMalformed: true);
+        if (text.startsWith('PEER_OFFLINE|')) {
+          final parts = text.split('|');
+          if (parts.length >= 2) {
+            _markUsernameOffline(parts[1]);
+          }
+          return;
+        }
         if (!text.startsWith('MESHCHAT_BEACON|')) return;
         final parts = text.split('|');
         if (parts.length < 3) return;
@@ -408,14 +571,18 @@ class MeshNetworkService extends ChangeNotifier {
         final peerName = parts[2].trim();
         if (peerUser.isEmpty || peerUser == _username) return;
 
-        final firstSeen = !_peersByIp.containsKey(senderIp);
+        final prev = _peersByIp[senderIp];
+        final firstSeen = prev == null || !prev.isOnline;
         _peersByIp[senderIp] = DiscoveredPeerInfo(
           username: peerUser,
           displayName: peerName,
           ipAddress: senderIp,
+          wifiIp: senderIp,
+          bleDeviceId: prev?.bleDeviceId,
           tcpPort: tcpPort,
           transport: 'UDP Unicast / Hotspot LAN',
           lastSeen: DateTime.now(),
+          isOnline: true,
         );
         if (firstSeen && _username.isNotEmpty) {
           // Immediately reply via direct unicast so hotspot host/client see each other fast
@@ -504,13 +671,17 @@ class MeshNetworkService extends ChangeNotifier {
               final user = resolved?.attributes['u'] ?? '';
               final name = resolved?.attributes['n'] ?? user;
               if (host != null && user.isNotEmpty && user != _username) {
+                final prev = _peersByIp[host];
                 _peersByIp[host] = DiscoveredPeerInfo(
                   username: user,
                   displayName: name,
                   ipAddress: host,
+                  wifiIp: host,
+                  bleDeviceId: prev?.bleDeviceId,
                   tcpPort: resolved?.port ?? tcpPort,
                   transport: 'mDNS (_meshchat._tcp)',
                   lastSeen: DateTime.now(),
+                  isOnline: true,
                 );
                 if (!_disposed) {
                   notifyListeners();

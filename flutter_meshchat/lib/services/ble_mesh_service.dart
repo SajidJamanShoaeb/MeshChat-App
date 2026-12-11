@@ -104,6 +104,52 @@ class BleMeshService {
     }
   }
 
+  Future<void> clearPeerRoute(String username) async {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    await disconnectPeerBleGatt(norm);
+    final removedIds = <String>{};
+    final mapped = _deviceIdByUsername.remove(norm);
+    if (mapped != null && mapped.isNotEmpty) {
+      removedIds.add(mapped);
+    }
+    _usernameByDeviceId.removeWhere((deviceId, user) {
+      if (user == norm) {
+        removedIds.add(deviceId);
+        return true;
+      }
+      return false;
+    });
+    for (final id in removedIds) {
+      _peersByDeviceId.remove(id);
+      _lastDiscoveredNotifyMs.remove(id);
+      _incomingPeripheralCentrals.remove(id);
+      _lastConnectAttemptMs.remove(id);
+    }
+  }
+
+  Future<void> broadcastPeerOffline([String? username]) async {
+    final user = (username ?? _selfUsername).trim().toLowerCase();
+    if (user.isEmpty) return;
+    final targets = <String>{
+      ..._connectedCentralIds,
+      ..._incomingPeripheralCentrals,
+    };
+    for (final deviceId in targets) {
+      try {
+        await sendJsonFrame(
+          deviceId,
+          {
+            't': 'peer_offline',
+            'u': user,
+          },
+          allowConnect: false,
+          bypassWifiCheck: true,
+        ).timeout(const Duration(milliseconds: 250));
+      } catch (_) {}
+    }
+  }
+
   Future<void> updateSelfWifiIp(String? wifiIp, List<String> wifiIps) async {
     final changed = _selfWifiIp != wifiIp ||
         _selfWifiIps.join(',') != wifiIps.join(',');
@@ -200,6 +246,7 @@ class BleMeshService {
   }
 
   Future<void> stop() async {
+    await broadcastPeerOffline();
     await stopScan();
     await stopAdvertising();
     for (final sub in _notifySubs.values) {
@@ -548,8 +595,9 @@ class BleMeshService {
     String deviceId,
     Map<String, dynamic> payload, {
     bool allowConnect = true,
+    bool bypassWifiCheck = false,
   }) async {
-    if (_hasWifiRouteForDevice(deviceId)) return false;
+    if (!bypassWifiCheck && _hasWifiRouteForDevice(deviceId)) return false;
     final encoded = utf8.encode('${jsonEncode(payload)}\n');
     const chunkSize = 160;
 

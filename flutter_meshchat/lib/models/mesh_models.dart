@@ -11,6 +11,8 @@ enum DeliveryStatus { pending, sent, delivered }
 
 enum MeshPacketType {
   hello,
+  heartbeat,
+  peerOffline,
   text,
   image,
   videoStart,
@@ -138,6 +140,10 @@ class PeerContact {
     return null;
   }
 
+  DateTime get lastSeen => DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
+
+  bool get isOnline => reachability != PeerReachability.offline;
+
   bool get isActiveOnline => reachability != PeerReachability.offline;
 
   PeerContact copyWith({
@@ -150,15 +156,22 @@ class PeerContact {
     String? viaPeerName,
     bool clearViaPeerName = false,
     String? wifiIp,
+    bool clearWifiIp = false,
     String? bleDeviceId,
+    bool clearBleDeviceId = false,
     String? lastIpAddress,
     String? deviceAddress,
+    bool clearDeviceAddress = false,
     String? lastMessagePreview,
     int? lastSeenMs,
     int? unreadCount,
   }) {
-    final nextWifi = wifiIp ?? this.wifiIp;
-    final nextLastIp = lastIpAddress ?? nextWifi ?? this.lastIpAddress;
+    final nextWifi = clearWifiIp ? null : (wifiIp ?? this.wifiIp);
+    final nextLastIp =
+        clearWifiIp ? null : (lastIpAddress ?? nextWifi ?? this.lastIpAddress);
+    final nextBle = clearBleDeviceId ? null : (bleDeviceId ?? this.bleDeviceId);
+    final nextDevAddr =
+        clearDeviceAddress ? null : (deviceAddress ?? this.deviceAddress);
     return PeerContact(
       ownerUsername: ownerUsername,
       username: username,
@@ -170,9 +183,9 @@ class PeerContact {
       hopCount: hopCount ?? this.hopCount,
       viaPeerName: clearViaPeerName ? null : (viaPeerName ?? this.viaPeerName),
       wifiIp: nextWifi,
-      bleDeviceId: bleDeviceId ?? this.bleDeviceId,
+      bleDeviceId: nextBle,
       lastIpAddress: nextLastIp,
-      deviceAddress: deviceAddress ?? this.deviceAddress,
+      deviceAddress: nextDevAddr,
       lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
       lastSeenMs: lastSeenMs ?? this.lastSeenMs,
       unreadCount: unreadCount ?? this.unreadCount,
@@ -514,6 +527,7 @@ class DiscoveredServicePeer {
   final Set<String> transports;
   final int tcpPort;
   final int lastSeenMs;
+  final bool isOnline;
 
   const DiscoveredServicePeer({
     required this.address,
@@ -529,7 +543,32 @@ class DiscoveredServicePeer {
     this.transports = const {},
     required this.tcpPort,
     required this.lastSeenMs,
+    this.isOnline = true,
   });
+
+  DateTime get lastSeen => DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
+
+  DiscoveredServicePeer copyWith({
+    int? lastSeenMs,
+    bool? isOnline,
+  }) {
+    return DiscoveredServicePeer(
+      address: address,
+      wifiAddress: wifiAddress,
+      p2pAddress: p2pAddress,
+      bleDeviceId: bleDeviceId,
+      username: username,
+      displayName: displayName,
+      keyFingerprint: keyFingerprint,
+      publicKeyBase64: publicKeyBase64,
+      avatarBase64: avatarBase64,
+      transportLabel: transportLabel,
+      transports: transports,
+      tcpPort: tcpPort,
+      lastSeenMs: lastSeenMs ?? this.lastSeenMs,
+      isOnline: isOnline ?? this.isOnline,
+    );
+  }
 
   bool get hasWifi =>
       transports.contains('Wi-Fi') ||
@@ -594,6 +633,7 @@ class MeshRouteEntry {
 
 class UserMeshSettings {
   final AppThemeOption themeOption;
+  final bool meshEnabled;
   final bool meshExtenderEnabled;
   final int hopLimit;
   final bool backgroundRunningEnabled;
@@ -602,6 +642,7 @@ class UserMeshSettings {
 
   const UserMeshSettings({
     this.themeOption = AppThemeOption.system,
+    this.meshEnabled = true,
     this.meshExtenderEnabled = true,
     this.hopLimit = 5,
     this.backgroundRunningEnabled = true,
@@ -611,6 +652,7 @@ class UserMeshSettings {
 
   UserMeshSettings copyWith({
     AppThemeOption? themeOption,
+    bool? meshEnabled,
     bool? meshExtenderEnabled,
     int? hopLimit,
     bool? backgroundRunningEnabled,
@@ -619,6 +661,7 @@ class UserMeshSettings {
   }) {
     return UserMeshSettings(
       themeOption: themeOption ?? this.themeOption,
+      meshEnabled: meshEnabled ?? this.meshEnabled,
       meshExtenderEnabled: meshExtenderEnabled ?? this.meshExtenderEnabled,
       hopLimit: hopLimit ?? this.hopLimit,
       backgroundRunningEnabled:

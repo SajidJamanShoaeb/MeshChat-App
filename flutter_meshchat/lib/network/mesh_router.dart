@@ -107,6 +107,32 @@ class MeshRouter {
     return _routes.values.toList();
   }
 
+  List<String> unregisterPeer(String username) {
+    final norm = username.trim().toLowerCase();
+    final removedLinkIds = _directLinks.values
+        .where((d) => d.username.toLowerCase() == norm)
+        .map((d) => d.linkId)
+        .toList();
+    for (final linkId in removedLinkIds) {
+      _directLinks.remove(linkId);
+      _routes.removeWhere((_, entry) => entry.nextHopLinkId == linkId);
+    }
+    _routes.remove(norm);
+    for (final direct in _directLinks.values) {
+      _routes[direct.username] = MeshRouteEntry(
+        peerId: direct.username,
+        displayName: direct.displayName,
+        publicKeyBase64: direct.publicKeyBase64,
+        avatarBase64: direct.avatarBase64,
+        nextHopLinkId: direct.linkId,
+        hopCount: 1,
+        isDirect: true,
+        ipAddress: direct.ipAddress,
+      );
+    }
+    return removedLinkIds;
+  }
+
   MeshPacket buildHelloPacket({
     required String localUsername,
     required String localDisplayName,

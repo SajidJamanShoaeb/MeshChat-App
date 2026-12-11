@@ -37,6 +37,13 @@ class MeshMonitorScreen extends StatelessWidget {
                         ),
                       ),
                     ),
+                    Switch(
+                      value: controller.settings.meshEnabled,
+                      onChanged: (v) => controller.updateSettings(
+                        controller.settings.copyWith(meshEnabled: v),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     FilledButton.tonalIcon(
                       onPressed: controller.scanMeshNow,
                       icon: const Icon(Icons.radar),

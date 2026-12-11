@@ -359,6 +359,9 @@ class LocalDatabase {
           reachability: PeerReachability.offline,
           hopCount: 0,
           clearViaPeerName: true,
+          clearWifiIp: true,
+          clearBleDeviceId: true,
+          clearDeviceAddress: true,
         );
       }
     }
@@ -373,6 +376,10 @@ class LocalDatabase {
                 'reachability': PeerReachability.offline.name,
                 'hop_count': 0,
                 'via_peer_name': null,
+                'wifi_ip': null,
+                'ble_device_id': null,
+                'last_ip': null,
+                'device_address': null,
               },
               where: 'owner_username = ?',
               whereArgs: [ownerUsername],
@@ -394,6 +401,9 @@ class LocalDatabase {
                 reachability: PeerReachability.offline,
                 hopCount: 0,
                 clearViaPeerName: true,
+                clearWifiIp: true,
+                clearBleDeviceId: true,
+                clearDeviceAddress: true,
               ),
             )
             .toList();

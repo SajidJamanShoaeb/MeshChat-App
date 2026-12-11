@@ -86,6 +86,8 @@ class WifiMeshEngine extends ChangeNotifier {
   BonsoirDiscovery? _bonsoirDiscovery;
   StreamSubscription<Map<dynamic, dynamic>>? _p2pEventSub;
   Timer? _beaconTimer;
+  Timer? _heartbeatTimer;
+  int _beaconTickCount = 0;
   String? _lastMdnsIp;
 
   final Map<String, _SocketSession> _activeSockets = {};
@@ -93,6 +95,11 @@ class WifiMeshEngine extends ChangeNotifier {
   /// Locks each peer's fast Wi-Fi IP/port once seen on LAN so background BLE
   /// scans never overwrite an active Wi-Fi route.
   final Map<String, _LockedWifiTarget> _lockedWifiPeers = {};
+
+  /// Tracks last heartbeat timestamp (`DateTime`) from any UDP beacon, BLE frame/adv,
+  /// TCP message, ACK, or call signal.
+  final Map<String, DateTime> _peerLastSeen = {};
+  final Set<String> _markingOffline = {};
 
   /// Deduplicated by normalized username so each device/person renders as a single card.
   final Map<String, DiscoveredServicePeer> _discoveredPeers = {};
@@ -132,9 +139,13 @@ class WifiMeshEngine extends ChangeNotifier {
   int get packetsRelayed => _packetsRelayed;
   String? get localIp => _localIp;
   String get statusBanner => _statusBanner;
-  List<DiscoveredServicePeer> get discoveredPeers =>
-      _discoveredPeers.values.toList()
-        ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
+  List<DiscoveredServicePeer> get discoveredPeers {
+    final now = DateTime.now();
+    return _discoveredPeers.values
+        .where((p) => p.isOnline && now.difference(p.lastSeen).inSeconds <= 12)
+        .toList()
+      ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
+  }
   List<MeshRouteEntry> get activeRoutes => _router.allRoutes;
   List<String> get recentEvents => List.unmodifiable(_events);
   double? transferProgressFor(String messageId) => _transferProgress[messageId];
@@ -153,7 +164,7 @@ class WifiMeshEngine extends ChangeNotifier {
     _settings = settings;
     _isAppForeground = isForeground;
 
-    if (account == null) {
+    if (account == null || !settings.meshEnabled) {
       await stopMesh();
       return;
     }
@@ -233,14 +244,24 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     _beaconTimer?.cancel();
+    _beaconTickCount = 0;
     _beaconTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+      _beaconTickCount++;
       await _ensurePersistentListenersAlive();
       await _sendUdpPresenceBeacon();
+      if (_beaconTickCount % 2 == 0) {
+        _sendTcpHeartbeatToAll();
+      }
       unawaited(_probeSubnetGatewaysTcp());
       if (Platform.isAndroid) {
         await PlatformBridge.discoverDnsSd();
       }
     });
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => unawaited(_checkPeerHeartbeats()),
+    );
     await _sendUdpPresenceBeacon();
     unawaited(_probeSubnetGatewaysTcp());
 
@@ -258,10 +279,18 @@ class WifiMeshEngine extends ChangeNotifier {
   }
 
   Future<void> stopMesh() async {
+    final self = _account;
     _beaconTimer?.cancel();
     _beaconTimer = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     await _p2pEventSub?.cancel();
     _p2pEventSub = null;
+
+    if (self != null) {
+      await _broadcastPeerOfflineGoodbye(self);
+    }
+
     await _bleService.stop();
 
     try {
@@ -282,6 +311,7 @@ class WifiMeshEngine extends ChangeNotifier {
     }
     _activeSockets.clear();
     _lockedWifiPeers.clear();
+    _peerLastSeen.clear();
     _discoveredPeers.clear();
     _transferProgress.clear();
     _incomingVideoTransfers.clear();
@@ -303,8 +333,8 @@ class WifiMeshEngine extends ChangeNotifier {
       await PlatformBridge.stopForegroundMesh();
     }
 
-    if (_account != null) {
-      await db.markAllPeersOffline(_account!.username);
+    if (self != null) {
+      await db.markAllPeersOffline(self.username);
       onPeersUpdated?.call();
     }
 
@@ -796,7 +826,199 @@ class WifiMeshEngine extends ChangeNotifier {
       transports: nextTransports,
       tcpPort: mergedPort,
       lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+      isOnline: true,
     );
+    _recordPeerHeartbeat(targetKey, wifiIp: mergedWifi, bleDeviceId: mergedBle);
+  }
+
+  void _recordPeerHeartbeat(
+    String username, {
+    String? wifiIp,
+    String? bleDeviceId,
+  }) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty || norm == _account?.username.toLowerCase()) return;
+    final now = DateTime.now();
+    _peerLastSeen[norm] = now;
+    if (wifiIp != null && _isValidIpv4(wifiIp)) {
+      _lockWifiPeer(norm, wifiIp, port: meshTcpPort);
+    }
+    final disc = _discoveredPeers[norm];
+    if (disc != null) {
+      _discoveredPeers[norm] = disc.copyWith(
+        lastSeenMs: now.millisecondsSinceEpoch,
+        isOnline: true,
+      );
+    }
+  }
+
+  Future<void> _checkPeerHeartbeats() async {
+    final self = _account;
+    if (self == null) return;
+    final now = DateTime.now();
+    final expired = <String>{};
+
+    for (final entry in _peerLastSeen.entries.toList()) {
+      if (now.difference(entry.value).inSeconds > 12) {
+        expired.add(entry.key);
+      }
+    }
+    for (final entry in _discoveredPeers.entries) {
+      if (now.difference(entry.value.lastSeen).inSeconds > 12) {
+        expired.add(entry.key);
+      }
+    }
+
+    if (expired.isEmpty) return;
+    for (final username in expired) {
+      await _markPeerOffline(
+        username,
+        reason: 'No heartbeat for >12s',
+      );
+    }
+  }
+
+  Future<void> _markPeerOffline(
+    String username, {
+    required String reason,
+  }) async {
+    final self = _account;
+    final norm = username.trim().toLowerCase();
+    if (self == null || norm.isEmpty || norm == self.username.toLowerCase()) {
+      return;
+    }
+    if (!_markingOffline.add(norm)) return;
+
+    try {
+      final prevDisc = _discoveredPeers.remove(norm);
+      _peerLastSeen.remove(norm);
+      _lockedWifiPeers.remove(norm);
+
+      final staleBleId =
+          prevDisc?.bleDeviceId ?? _bleService.deviceIdForUsername(norm);
+      if (staleBleId != null && staleBleId.isNotEmpty) {
+        _discoveredPeers.removeWhere(
+          (k, v) => v.bleDeviceId == staleBleId && k.startsWith('ble_'),
+        );
+      }
+      await _bleService.clearPeerRoute(norm);
+
+      final removedLinks = _router.unregisterPeer(norm);
+      for (final linkId in removedLinks) {
+        final session = _activeSockets.remove(linkId);
+        if (session != null) {
+          session.closed = true;
+          try {
+            session.socket.destroy();
+          } catch (_) {}
+        }
+      }
+
+      final existing = await db.getPeer(self.username, norm);
+      if (existing != null) {
+        await db.upsertPeer(
+          existing.copyWith(
+            reachability: PeerReachability.offline,
+            hopCount: 0,
+            clearViaPeerName: true,
+            clearWifiIp: true,
+            clearBleDeviceId: true,
+            clearDeviceAddress: true,
+          ),
+        );
+      }
+
+      _appendEvent('Peer @$norm went Offline ($reason)');
+      onPeersUpdated?.call();
+      notifyListeners();
+    } finally {
+      _markingOffline.remove(norm);
+    }
+  }
+
+  void _sendTcpHeartbeatToAll() {
+    final self = _account;
+    if (self == null || _activeSockets.isEmpty) return;
+    final pkt = MeshPacket(
+      type: MeshPacketType.heartbeat,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      receiverId: MeshPacket.broadcastTarget,
+      hopCount: 1,
+      maxHops: 1,
+      visitedNodes: [self.username],
+      senderIp: _localIp,
+    );
+    final bytes = pkt.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, bytes);
+    }
+  }
+
+  Future<void> _broadcastPeerOfflineGoodbye(LocalAccount self) async {
+    final sock = _udpSocket;
+    if (sock != null) {
+      final udpPayload = utf8.encode(
+        'PEER_OFFLINE|${self.username}|${self.displayName}',
+      );
+      final targets = <String>{
+        multicastGroup,
+        '255.255.255.255',
+        '10.42.0.1',
+        '10.42.0.255',
+        '192.168.43.1',
+        '192.168.43.255',
+        '192.168.49.1',
+        '192.168.49.255',
+        '192.168.137.1',
+        '192.168.137.255',
+        for (final locked in _lockedWifiPeers.values) locked.ip,
+        for (final session in _activeSockets.values) session.remoteIp,
+      };
+      for (final ip in _localIps) {
+        if (!ip.contains('.')) continue;
+        final prefix = ip.substring(0, ip.lastIndexOf('.'));
+        targets.add('$prefix.1');
+        targets.add('$prefix.255');
+      }
+      for (final host in targets) {
+        if (_localIps.contains(host)) continue;
+        try {
+          sock.send(udpPayload, InternetAddress(host), meshUdpPort);
+        } catch (_) {}
+      }
+    }
+
+    if (_activeSockets.isNotEmpty) {
+      final pkt = MeshPacket(
+        type: MeshPacketType.peerOffline,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        receiverId: MeshPacket.broadcastTarget,
+        hopCount: 1,
+        maxHops: 1,
+        visitedNodes: [self.username],
+        senderIp: _localIp,
+      );
+      final tcpBytes = pkt.toJsonBytes();
+      for (final entry in _activeSockets.entries.toList()) {
+        if (_sendFrame(entry.key, tcpBytes)) {
+          try {
+            await entry.value.socket
+                .flush()
+                .timeout(const Duration(milliseconds: 120));
+          } catch (_) {}
+        }
+      }
+    }
+
+    try {
+      await _bleService
+          .broadcastPeerOffline(self.username)
+          .timeout(const Duration(milliseconds: 300));
+    } catch (_) {}
   }
 
   String? _pickBetterWifiIp(String? existing, String? incoming) {
@@ -850,6 +1072,15 @@ class WifiMeshEngine extends ChangeNotifier {
     final senderId = (json['u'] as String? ?? '').trim().toLowerCase();
     if (senderId.isEmpty || senderId == self.username) return;
 
+    if (type == 'peer_offline') {
+      await _markPeerOffline(
+        senderId,
+        reason: 'PEER_OFFLINE BLE frame',
+      );
+      return;
+    }
+
+    _recordPeerHeartbeat(senderId, bleDeviceId: frame.deviceId);
     _bleService.bindUsernameToDevice(senderId, frame.deviceId);
     final senderName = (json['n'] as String? ?? senderId).trim();
     final bleAddr = 'ble:${frame.deviceId}';
@@ -1176,6 +1407,22 @@ class WifiMeshEngine extends ChangeNotifier {
             final self = _account;
             if (self == null) continue;
 
+            if (msg.startsWith('PEER_OFFLINE|')) {
+              final parts = msg.split('|');
+              if (parts.length >= 2) {
+                final offlineUser = parts[1].trim().toLowerCase();
+                if (offlineUser.isNotEmpty && offlineUser != self.username) {
+                  unawaited(
+                    _markPeerOffline(
+                      offlineUser,
+                      reason: 'PEER_OFFLINE UDP packet',
+                    ),
+                  );
+                }
+              }
+              continue;
+            }
+
             if (msg.startsWith('MESHCHAT_SIGNAL|')) {
               _handleIncomingUdpSignal(
                 msg.substring('MESHCHAT_SIGNAL|'.length),
@@ -1254,6 +1501,7 @@ class WifiMeshEngine extends ChangeNotifier {
       final senderId = (map['senderId'] as String? ?? '').trim().toLowerCase();
       final receiverId = (map['receiverId'] as String? ?? '').trim().toLowerCase();
       if (senderId.isEmpty || senderId == self.username) return;
+      _recordPeerHeartbeat(senderId, wifiIp: senderIp);
       if (receiverId.isNotEmpty && receiverId != self.username) return;
 
       _lockWifiPeer(senderId, senderIp, port: meshTcpPort);
@@ -1323,6 +1571,11 @@ class WifiMeshEngine extends ChangeNotifier {
     };
     for (final locked in _lockedWifiPeers.values) {
       targets.add(locked.ip);
+    }
+    for (final session in _activeSockets.values) {
+      if (_isValidIpv4(session.remoteIp)) {
+        targets.add(session.remoteIp);
+      }
     }
     for (final ip in _localIps) {
       if (!ip.contains('.')) continue;
@@ -1567,6 +1820,32 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> _processIncomingPacket(String fromLinkId, MeshPacket packet) async {
     final self = _account;
     if (self == null) return;
+
+    final socketRemoteIp = _activeSockets[fromLinkId]?.remoteIp;
+    if (packet.type == MeshPacketType.peerOffline) {
+      if (packet.senderId.isNotEmpty && packet.senderId != self.username) {
+        await _markPeerOffline(
+          packet.senderId,
+          reason: 'PEER_OFFLINE TCP packet',
+        );
+      }
+      return;
+    }
+
+    if (packet.senderId.isNotEmpty && packet.senderId != self.username) {
+      _recordPeerHeartbeat(
+        packet.senderId,
+        wifiIp: (packet.hopsTraversed <= 1 &&
+                socketRemoteIp != null &&
+                _isValidIpv4(socketRemoteIp))
+            ? socketRemoteIp
+            : null,
+      );
+    }
+
+    if (packet.type == MeshPacketType.heartbeat) {
+      return;
+    }
 
     var canRelay = true;
     if (Platform.isAndroid && packet.type != MeshPacketType.voicePcm) {
@@ -2813,14 +3092,23 @@ class WifiMeshEngine extends ChangeNotifier {
     final existing = await db.getPeers(self.username);
     final existingMap = {for (final p in existing) p.username: p};
 
+    final now = DateTime.now();
     for (final peer in existing) {
       final route = byId[peer.username];
-      if (route == null && peer.reachability != PeerReachability.offline) {
+      final lastSeen = _peerLastSeen[peer.username.toLowerCase()];
+      final hasFreshHeartbeat =
+          lastSeen != null && now.difference(lastSeen).inSeconds <= 12;
+      if (route == null &&
+          !hasFreshHeartbeat &&
+          peer.reachability != PeerReachability.offline) {
         await db.upsertPeer(
           peer.copyWith(
             reachability: PeerReachability.offline,
             hopCount: 0,
             clearViaPeerName: true,
+            clearWifiIp: true,
+            clearBleDeviceId: true,
+            clearDeviceAddress: true,
           ),
         );
       }
