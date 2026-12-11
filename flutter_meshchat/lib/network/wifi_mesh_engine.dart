@@ -212,6 +212,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> manualScanBurst() async {
     if (_account == null) return;
+    _localIp = await _findLocalWifiIp();
     await _sendUdpPresenceBeacon();
     if (Platform.isAndroid) {
       await PlatformBridge.discoverDnsSd();

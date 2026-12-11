@@ -1,10 +1,15 @@
 package com.meshchat.app
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -24,6 +29,12 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
+import com.google.android.gms.common.api.ResolvableApiException
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.LocationSettingsRequest
+import com.google.android.gms.location.Priority
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -31,6 +42,12 @@ import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
+
+    companion object {
+        private const val REQ_LOCATION_ENABLE = 4801
+        private const val REQ_WIFI_ENABLE = 4802
+        private const val REQ_BLUETOOTH_ENABLE = 4803
+    }
 
     private var eventSink: EventChannel.EventSink? = null
     private var micEventSink: EventChannel.EventSink? = null
@@ -44,6 +61,9 @@ class MainActivity : FlutterActivity() {
     private var audioRecord: AudioRecord? = null
     private val micRunning = AtomicBoolean(false)
     private var micThread: Thread? = null
+    private var pendingLocationResult: MethodChannel.Result? = null
+    private var pendingWifiResult: MethodChannel.Result? = null
+    private var pendingBluetoothResult: MethodChannel.Result? = null
 
     private val p2pReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -152,6 +172,15 @@ class MainActivity : FlutterActivity() {
                     "stopWifiP2p" -> {
                         teardownWifiP2p()
                         result.success(true)
+                    }
+                    "ensureLocationEnabled" -> {
+                        ensureLocationEnabled(result)
+                    }
+                    "ensureWifiEnabled" -> {
+                        ensureWifiEnabled(result)
+                    }
+                    "ensureBluetoothEnabled" -> {
+                        ensureBluetoothEnabled(result)
                     }
                     else -> result.notImplemented()
                 }
@@ -481,7 +510,147 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun isLocationServiceEnabled(): Boolean {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        return LocationManagerCompat.isLocationEnabled(lm)
+    }
+
+    private fun isWifiServiceEnabled(): Boolean {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return false
+        return wm.isWifiEnabled
+    }
+
+    private fun isBluetoothServiceEnabled(): Boolean {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter ?: return true
+        return adapter.isEnabled
+    }
+
+    private fun ensureLocationEnabled(result: MethodChannel.Result) {
+        if (isLocationServiceEnabled()) {
+            result.success(true)
+            return
+        }
+        pendingLocationResult?.success(false)
+        pendingLocationResult = result
+
+        val locationRequest = LocationRequest.Builder(
+            Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+            10_000L
+        ).build()
+        val settingsRequest = LocationSettingsRequest.Builder()
+            .addLocationRequest(locationRequest)
+            .setAlwaysShow(true)
+            .build()
+
+        LocationServices.getSettingsClient(this)
+            .checkLocationSettings(settingsRequest)
+            .addOnSuccessListener {
+                val res = pendingLocationResult
+                pendingLocationResult = null
+                res?.success(isLocationServiceEnabled())
+            }
+            .addOnFailureListener { ex ->
+                if (ex is ResolvableApiException) {
+                    runCatching {
+                        ex.startResolutionForResult(this, REQ_LOCATION_ENABLE)
+                    }.onFailure {
+                        openLocationSettingsFallback()
+                    }
+                } else {
+                    openLocationSettingsFallback()
+                }
+            }
+    }
+
+    private fun openLocationSettingsFallback() {
+        runCatching {
+            startActivityForResult(
+                Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS),
+                REQ_LOCATION_ENABLE
+            )
+        }.onFailure {
+            val res = pendingLocationResult
+            pendingLocationResult = null
+            res?.success(isLocationServiceEnabled())
+        }
+    }
+
+    private fun ensureWifiEnabled(result: MethodChannel.Result) {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wm == null || wm.isWifiEnabled) {
+            result.success(true)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            pendingWifiResult?.success(false)
+            pendingWifiResult = result
+            runCatching {
+                startActivityForResult(Intent(Settings.Panel.ACTION_WIFI), REQ_WIFI_ENABLE)
+            }.onFailure {
+                val res = pendingWifiResult
+                pendingWifiResult = null
+                res?.success(isWifiServiceEnabled())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val enabled = runCatching { wm.setWifiEnabled(true) }.getOrDefault(false)
+            result.success(enabled || wm.isWifiEnabled)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun ensureBluetoothEnabled(result: MethodChannel.Result) {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter
+        if (adapter == null || adapter.isEnabled) {
+            result.success(true)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(false)
+            return
+        }
+        pendingBluetoothResult?.success(false)
+        pendingBluetoothResult = result
+        runCatching {
+            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_BLUETOOTH_ENABLE)
+        }.onFailure {
+            val res = pendingBluetoothResult
+            pendingBluetoothResult = null
+            res?.success(isBluetoothServiceEnabled())
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQ_LOCATION_ENABLE -> {
+                val res = pendingLocationResult
+                pendingLocationResult = null
+                res?.success(isLocationServiceEnabled())
+            }
+            REQ_WIFI_ENABLE -> {
+                val res = pendingWifiResult
+                pendingWifiResult = null
+                res?.success(isWifiServiceEnabled())
+            }
+            REQ_BLUETOOTH_ENABLE -> {
+                val res = pendingBluetoothResult
+                pendingBluetoothResult = null
+                res?.success(isBluetoothServiceEnabled())
+            }
+        }
+    }
+
     override fun onDestroy() {
+        pendingLocationResult = null
+        pendingWifiResult = null
+        pendingBluetoothResult = null
         stopAudioRecord()
         stopAudioTrack()
         if (multicastLock?.isHeld == true) {

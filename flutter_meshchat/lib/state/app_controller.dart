@@ -23,6 +23,8 @@ class AppController extends ChangeNotifier {
   bool _isBusy = false;
   bool _isForeground = true;
   bool _hasPermissions = true;
+  bool _hardwarePromptRunning = false;
+  bool _didAutoPromptThisSession = false;
 
   AppController() {
     voiceCallEngine = VoiceCallEngine()..addListener(notifyListeners);
@@ -79,7 +81,6 @@ class AppController extends ChangeNotifier {
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
       if (_account != null) {
         await _reloadPeers();
-        unawaited(_syncMeshSafely());
       }
     } catch (_) {
       // Proceed cleanly to Auth screen if local startup checks fail
@@ -89,9 +90,45 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> requestPermissions() async {
-    _hasPermissions = await PlatformBridge.requestWifiMeshPermissions();
-    notifyListeners();
-    unawaited(_syncMeshSafely());
+    await ensureZeroFrictionStart(forceHardwarePrompt: true);
+  }
+
+  Future<void> scanMeshNow() async {
+    await ensureZeroFrictionStart(forceHardwarePrompt: true);
+  }
+
+  /// Zero-Friction Start:
+  /// 1. Check & request runtime permissions (skipped on Windows/Linux)
+  /// 2. Auto-prompt GPS/Location -> Wi-Fi -> Bluetooth ON (skipped on Windows/Linux)
+  /// 3. Start Auto-Mesh & trigger discovery scan immediately
+  Future<void> ensureZeroFrictionStart({bool forceHardwarePrompt = false}) async {
+    if (_hardwarePromptRunning) return;
+    _hardwarePromptRunning = true;
+    try {
+      if (Platform.isAndroid) {
+        var permOk = await PlatformBridge.hasWifiMeshPermissions();
+        if (!permOk) {
+          permOk = await PlatformBridge.requestWifiMeshPermissions();
+        }
+        _hasPermissions = permOk;
+        notifyListeners();
+
+        if (forceHardwarePrompt || !_didAutoPromptThisSession) {
+          _didAutoPromptThisSession = true;
+          await PlatformBridge.ensureHardwareServicesEnabled();
+        }
+      } else {
+        _hasPermissions = true;
+      }
+
+      await _syncMeshSafely();
+      if (_account != null && _hasPermissions) {
+        await meshEngine.manualScanBurst();
+      }
+    } catch (_) {
+    } finally {
+      _hardwarePromptRunning = false;
+    }
   }
 
   Future<void> setAppForeground(bool foreground) async {
@@ -159,7 +196,6 @@ class AppController extends ChangeNotifier {
       notifyListeners();
 
       unawaited(_reloadPeers());
-      unawaited(_syncMeshSafely());
     } catch (e) {
       _authError = 'Could not create offline account ($e). Please try again.';
     } finally {
@@ -198,7 +234,6 @@ class AppController extends ChangeNotifier {
       notifyListeners();
 
       unawaited(_reloadPeers());
-      unawaited(_syncMeshSafely());
     } catch (e) {
       _authError = 'Offline login failed ($e).';
     } finally {
@@ -236,6 +271,7 @@ class AppController extends ChangeNotifier {
     _peers = [];
     _activeMessages = [];
     _selectedPeerUsername = null;
+    _didAutoPromptThisSession = false;
     notifyListeners();
     unawaited(meshEngine.stopMesh());
   }

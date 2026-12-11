@@ -31,6 +31,52 @@ class PlatformBridge {
     return PermissionService.requestMicrophonePermission();
   }
 
+  static Future<bool> ensureLocationEnabled() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('ensureLocationEnabled')
+          .timeout(const Duration(seconds: 25));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> ensureWifiEnabled() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('ensureWifiEnabled')
+          .timeout(const Duration(seconds: 25));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> ensureBluetoothEnabled() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('ensureBluetoothEnabled')
+          .timeout(const Duration(seconds: 25));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Chains GPS/Location -> Wi-Fi -> Bluetooth auto-enable prompts sequentially on Android.
+  /// Returns true immediately on Windows, Linux, and macOS.
+  static Future<bool> ensureHardwareServicesEnabled() async {
+    if (!Platform.isAndroid) return true;
+    final gpsOk = await ensureLocationEnabled();
+    final wifiOk = await ensureWifiEnabled();
+    await ensureBluetoothEnabled();
+    return gpsOk && wifiOk;
+  }
+
   static Future<void> _safeInvoke(MethodChannel ch, String method, [Map<String, dynamic>? args]) async {
     try {
       await ch.invokeMethod(method, args).timeout(const Duration(seconds: 2));

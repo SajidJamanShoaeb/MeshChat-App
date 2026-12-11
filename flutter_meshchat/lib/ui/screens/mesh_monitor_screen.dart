@@ -37,7 +37,7 @@ class MeshMonitorScreen extends StatelessWidget {
                       ),
                     ),
                     FilledButton.tonalIcon(
-                      onPressed: engine.manualScanBurst,
+                      onPressed: controller.scanMeshNow,
                       icon: const Icon(Icons.radar),
                       label: const Text('Scan'),
                     ),

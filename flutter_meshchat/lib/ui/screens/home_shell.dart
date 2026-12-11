@@ -19,6 +19,14 @@ class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      widget.controller.ensureZeroFrictionStart();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final selectedPeer = ctrl.selectedPeer;
@@ -104,7 +112,7 @@ class _HomeShellState extends State<HomeShell> {
                   IconButton(
                     tooltip: 'Scan Wi-Fi Direct & mDNS',
                     icon: const Icon(Icons.radar),
-                    onPressed: ctrl.meshEngine.manualScanBurst,
+                    onPressed: ctrl.scanMeshNow,
                   ),
                 ],
               ),
