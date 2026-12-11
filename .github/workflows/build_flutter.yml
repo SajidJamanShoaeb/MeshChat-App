@@ -86,6 +86,8 @@ jobs:
         working-directory: flutter_meshchat
     steps:
       - uses: actions/checkout@v4
+      - name: Install unzip
+        run: choco install unzip -y
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
