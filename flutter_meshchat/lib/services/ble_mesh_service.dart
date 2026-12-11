@@ -324,7 +324,6 @@ class BleMeshService {
           _notifySubs[deviceId] = UniversalBle.characteristicValueStream(
             deviceId,
             bleCharUuid,
-            serviceId: bleServiceUuid,
           ).listen(
             (bytes) => _ingestChunk(deviceId, bytes),
             onError: (_) {},
