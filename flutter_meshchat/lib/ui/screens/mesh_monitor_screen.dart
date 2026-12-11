@@ -55,7 +55,10 @@ class MeshMonitorScreen extends StatelessWidget {
                 Text(
                   'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
                   'Routes: ${routes.length}  •  '
-                  'Packets Relayed: ${engine.packetsRelayed}',
+                  'Packets Relayed: ${engine.packetsRelayed}\n'
+                  'BLE PHY: ${engine.blePhyLabel}'
+                  '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}'
+                  '${engine.isWifiGroupOwner ? "  •  Wi-Fi Direct Group Owner" : ""}',
                   style: theme.textTheme.bodySmall,
                 ),
               ],

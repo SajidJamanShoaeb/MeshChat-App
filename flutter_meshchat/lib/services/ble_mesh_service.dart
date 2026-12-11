@@ -70,6 +70,7 @@ class BleMeshService {
   String _selfDisplayName = '';
   String _selfPublicKey = '';
   String _selfAvatarBase64 = '';
+  String _selfDeviceId = '';
   String? _selfWifiIp;
   List<String> _selfWifiIps = const [];
 
@@ -78,6 +79,23 @@ class BleMeshService {
 
   String? deviceIdForUsername(String username) =>
       _deviceIdByUsername[username.toLowerCase()];
+
+  List<String> get activeBleOnlyDeviceIds {
+    final ids = <String>{
+      ..._connectedCentralIds,
+      ..._incomingPeripheralCentrals,
+      ..._peersByDeviceId.keys,
+    };
+    return ids.where((id) => !_hasWifiRouteForDevice(id)).toList();
+  }
+
+  bool get hasOpenBleOnlyLink {
+    final openIds = <String>{
+      ..._connectedCentralIds,
+      ..._incomingPeripheralCentrals,
+    };
+    return openIds.any((id) => !_hasWifiRouteForDevice(id));
+  }
 
   void bindUsernameToDevice(String username, String deviceId) {
     final norm = username.trim().toLowerCase();
@@ -186,6 +204,7 @@ class BleMeshService {
     required String displayName,
     required String publicKeyBase64,
     String avatarBase64 = '',
+    String localDeviceId = '',
     String? wifiIp,
     List<String> wifiIps = const [],
     bool forceLinuxBtEnable = false,
@@ -194,6 +213,9 @@ class BleMeshService {
     _selfDisplayName = displayName;
     _selfPublicKey = publicKeyBase64;
     _selfAvatarBase64 = avatarBase64;
+    if (localDeviceId.isNotEmpty) {
+      _selfDeviceId = localDeviceId;
+    }
     if (wifiIp != null && wifiIp.isNotEmpty) {
       _selfWifiIp = wifiIp;
     }
@@ -208,6 +230,94 @@ class BleMeshService {
     if (!_scanning) {
       await startScan();
     }
+  }
+
+  Future<void> ensureScanningAlive() async {
+    if (_selfUsername.isEmpty) return;
+    if (!_advertising) {
+      unawaited(startAdvertising());
+    }
+    if (!_scanning) {
+      unawaited(startScan());
+    }
+  }
+
+  void injectExternalBlePeer({
+    required String deviceId,
+    required String username,
+    int rssi = -65,
+    String phy = 'LE_CODED',
+  }) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty || norm == _selfUsername.toLowerCase()) return;
+    final effectiveId = deviceId.isNotEmpty ? deviceId : 'coded_$norm';
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final isFirst = !_peersByDeviceId.containsKey(effectiveId);
+    final peer = BleDiscoveredPeer(
+      deviceId: effectiveId,
+      username: norm,
+      displayName: norm,
+      rssi: rssi,
+      lastSeen: DateTime.now(),
+    );
+    _peersByDeviceId[effectiveId] = peer;
+    bindUsernameToDevice(norm, effectiveId);
+    if (isFirst) {
+      onTelemetry?.call(
+        'BLE $phy peer spotted: @$norm ($effectiveId, RSSI $rssi)',
+      );
+    }
+    final lastNotified = _lastDiscoveredNotifyMs[effectiveId] ?? 0;
+    if (isFirst || nowMs - lastNotified > 4000) {
+      _lastDiscoveredNotifyMs[effectiveId] = nowMs;
+      onPeerDiscovered?.call(peer);
+    }
+  }
+
+  Future<void> broadcastRawFrameToBleOnlyPeers(
+    Map<String, dynamic> frame, {
+    Set<String> excludeUsernames = const {},
+    bool includeWifiPeers = false,
+  }) async {
+    if (_selfUsername.isEmpty) return;
+    final targets = <String>{
+      ..._connectedCentralIds,
+      ..._incomingPeripheralCentrals,
+      ..._peersByDeviceId.keys,
+    };
+    for (final deviceId in targets) {
+      final mappedUser = _usernameByDeviceId[deviceId];
+      if (mappedUser != null && excludeUsernames.contains(mappedUser)) {
+        continue;
+      }
+      if (!includeWifiPeers && _hasWifiRouteForDevice(deviceId)) {
+        continue;
+      }
+      final alreadyLinked = _connectedCentralIds.contains(deviceId) ||
+          _incomingPeripheralCentrals.contains(deviceId);
+      await sendJsonFrame(
+        deviceId,
+        frame,
+        allowConnect: alreadyLinked,
+        bypassWifiCheck: includeWifiPeers,
+      );
+    }
+  }
+
+  Future<bool> sendJsonFrameToPeer(
+    String username,
+    Map<String, dynamic> frame, {
+    bool allowConnect = true,
+    bool bypassWifiCheck = false,
+  }) async {
+    final deviceId = _deviceIdByUsername[username.trim().toLowerCase()];
+    if (deviceId == null || deviceId.isEmpty) return false;
+    return sendJsonFrame(
+      deviceId,
+      frame,
+      allowConnect: allowConnect,
+      bypassWifiCheck: bypassWifiCheck,
+    );
   }
 
   Future<void> ensureLinuxBluetoothServiceActive({bool force = false}) async {
@@ -582,6 +692,7 @@ class BleMeshService {
         'u': _selfUsername,
         'n': _selfDisplayName,
         'k': _selfPublicKey,
+        if (_selfDeviceId.isNotEmpty) 'did': _selfDeviceId,
         if (_selfWifiIp != null && _selfWifiIp!.isNotEmpty) 'ip': _selfWifiIp,
         if (_selfWifiIps.isNotEmpty) 'ips': _selfWifiIps,
         'p': 45454,

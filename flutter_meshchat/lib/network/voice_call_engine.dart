@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
@@ -20,6 +21,9 @@ class VoiceCallEngine extends ChangeNotifier {
   StreamSubscription<Uint8List>? _micSub;
   Timer? _durationTimer;
   Timer? _punchTimer;
+  Timer? _toneTimer;
+  bool _tonePlayerActive = false;
+  int _toneSampleIdx = 0;
   DateTime? _callStartedAt;
   int _seq = 0;
   bool _dirtyCounters = false;
@@ -69,6 +73,7 @@ class VoiceCallEngine extends ChangeNotifier {
       peerUdpPort: defaultVoiceUdpPort,
       statusNote: 'Calling @$peerUsername over Wi-Fi...',
     );
+    unawaited(_startRingOrDialTone(isIncoming: false));
     notifyListeners();
   }
 
@@ -98,7 +103,79 @@ class VoiceCallEngine extends ChangeNotifier {
       peerUdpPort: peerUdpPort > 0 ? peerUdpPort : defaultVoiceUdpPort,
       statusNote: 'Incoming Wi-Fi Voice Call',
     );
+    unawaited(_startRingOrDialTone(isIncoming: true));
     notifyListeners();
+  }
+
+  Future<void> _startRingOrDialTone({required bool isIncoming}) async {
+    await _stopAllTones();
+    if (_state.phase == VoiceCallPhase.idle ||
+        _state.phase == VoiceCallPhase.active) {
+      return;
+    }
+    if (Platform.isAndroid) {
+      if (isIncoming) {
+        await PlatformBridge.startIncomingRingtone();
+      } else {
+        await PlatformBridge.startOutgoingDialTone();
+      }
+      return;
+    }
+    if (Platform.isLinux || Platform.isWindows) {
+      _toneSampleIdx = 0;
+      _tonePlayerActive = true;
+      await PlatformBridge.startAudioPlayer(sampleRate: sampleRate);
+      if (_state.phase == VoiceCallPhase.idle ||
+          _state.phase == VoiceCallPhase.active) {
+        await _stopAllTones();
+        return;
+      }
+      const chunkSamples = 320; // 20ms @ 16kHz
+      final cycleSamples = isIncoming ? sampleRate * 2 : (sampleRate * 3.5).round();
+      final activeSamples = isIncoming ? (sampleRate * 0.9).round() : sampleRate;
+      _toneTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
+        final phase = _state.phase;
+        if (phase != VoiceCallPhase.incomingRinging &&
+            phase != VoiceCallPhase.outgoingRinging) {
+          unawaited(_stopAllTones());
+          return;
+        }
+        final buf = ByteData(chunkSamples * 2);
+        for (var i = 0; i < chunkSamples; i++) {
+          final pos = _toneSampleIdx % cycleSamples;
+          var sample = 0;
+          if (pos < activeSamples) {
+            final t = _toneSampleIdx / sampleRate;
+            final env = pos < 400
+                ? pos / 400.0
+                : (activeSamples - pos < 400
+                    ? (activeSamples - pos) / 400.0
+                    : 1.0);
+            final wave = isIncoming
+                ? (math.sin(2.0 * math.pi * 659.25 * t) * 0.45 +
+                    math.sin(2.0 * math.pi * 880.0 * t) * 0.35)
+                : (math.sin(2.0 * math.pi * 440.0 * t) * 0.25 +
+                    math.sin(2.0 * math.pi * 480.0 * t) * 0.25);
+            sample = (wave * env * 12000).round().clamp(-32767, 32767);
+          }
+          buf.setInt16(i * 2, sample, Endian.little);
+          _toneSampleIdx++;
+        }
+        unawaited(PlatformBridge.writeAudioPcm(buf.buffer.asUint8List()));
+      });
+    }
+  }
+
+  Future<void> _stopAllTones() async {
+    _toneTimer?.cancel();
+    _toneTimer = null;
+    if (Platform.isAndroid) {
+      await PlatformBridge.stopRingAndDialTones();
+    }
+    if (_tonePlayerActive && (Platform.isLinux || Platform.isWindows)) {
+      _tonePlayerActive = false;
+      await PlatformBridge.stopAudioPlayer();
+    }
   }
 
   Future<void> startActiveCall({
@@ -106,6 +183,8 @@ class VoiceCallEngine extends ChangeNotifier {
     required int remotePort,
   }) async {
     if (_state.phase == VoiceCallPhase.active) return;
+    await _stopAllTones();
+
     final resolvedIp = (remoteIp != null && remoteIp.isNotEmpty)
         ? remoteIp
         : _state.peerIp;
@@ -155,6 +234,7 @@ class VoiceCallEngine extends ChangeNotifier {
   }
 
   Future<void> endCall([String reason = '']) async {
+    await _stopAllTones();
     _durationTimer?.cancel();
     _durationTimer = null;
     _punchTimer?.cancel();

@@ -143,6 +143,77 @@ class PlatformBridge {
     await _safeInvoke(_wifiChannel, 'stopWifiP2p');
   }
 
+  static Future<Map<String, dynamic>> createWifiDirectGroup() async {
+    if (!Platform.isAndroid) return const {};
+    try {
+      final res = await _wifiChannel
+          .invokeMethod<Map>('createWifiDirectGroup')
+          .timeout(const Duration(seconds: 6));
+      return res?.cast<String, dynamic>() ?? const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  static Future<void> removeWifiDirectGroup() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'removeWifiDirectGroup');
+  }
+
+  static Future<Map<String, dynamic>> getBlePhyCapabilities() async {
+    if (!Platform.isAndroid) {
+      return {'codedPhySupported': false, 'activePhy': 'Standard BLE'};
+    }
+    try {
+      final res = await _wifiChannel
+          .invokeMethod<Map>('getBlePhyCapabilities')
+          .timeout(const Duration(seconds: 2));
+      return res?.cast<String, dynamic>() ?? const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  static Future<Map<String, dynamic>> startCodedPhyMesh(String username) async {
+    if (!Platform.isAndroid) return const {'codedPhy': false, 'started': false};
+    try {
+      final res = await _wifiChannel
+          .invokeMethod<Map>('startCodedPhyMesh', {'username': username})
+          .timeout(const Duration(seconds: 3));
+      return res?.cast<String, dynamic>() ?? const {};
+    } catch (_) {
+      return const {'codedPhy': false, 'started': false};
+    }
+  }
+
+  static Future<void> stopCodedPhyMesh() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'stopCodedPhyMesh');
+  }
+
+  static Future<Map<String, dynamic>> startWifiAware({
+    required String username,
+    int port = 45454,
+  }) async {
+    if (!Platform.isAndroid) return const {'supported': false, 'started': false};
+    try {
+      final res = await _wifiChannel
+          .invokeMethod<Map>('startWifiAware', {
+            'username': username,
+            'port': port,
+          })
+          .timeout(const Duration(seconds: 3));
+      return res?.cast<String, dynamic>() ?? const {};
+    } catch (_) {
+      return const {'supported': false, 'started': false};
+    }
+  }
+
+  static Future<void> stopWifiAware() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'stopWifiAware');
+  }
+
   static Future<void> startForegroundMesh({
     required int peerCount,
     required int relayedCount,
@@ -244,6 +315,21 @@ class PlatformBridge {
     }
     if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'stop');
+  }
+
+  static Future<void> startIncomingRingtone() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_audioChannel, 'startIncomingRingtone');
+  }
+
+  static Future<void> startOutgoingDialTone() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_audioChannel, 'startOutgoingDialTone');
+  }
+
+  static Future<void> stopRingAndDialTones() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_audioChannel, 'stopRingAndDialTones');
   }
 
   static Future<Uint8List?> getVideoThumbnail(String videoPath) async {

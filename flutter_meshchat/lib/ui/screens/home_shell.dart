@@ -31,6 +31,7 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final selectedPeer = ctrl.selectedPeer;
+    final selectedGroup = ctrl.selectedGroup;
 
     return Stack(
       children: [
@@ -38,7 +39,7 @@ class _HomeShellState extends State<HomeShell> {
           builder: (context, constraints) {
             final isWide = constraints.maxWidth >= 760;
 
-            if (!isWide && selectedPeer != null) {
+            if (!isWide && (selectedPeer != null || selectedGroup != null)) {
               return PopScope(
                 canPop: false,
                 onPopInvokedWithResult: (didPop, _) {
@@ -49,6 +50,7 @@ class _HomeShellState extends State<HomeShell> {
                     child: ChatScreen(
                       controller: ctrl,
                       peer: selectedPeer,
+                      group: selectedGroup,
                       onBack: ctrl.closeChat,
                     ),
                   ),
@@ -56,7 +58,8 @@ class _HomeShellState extends State<HomeShell> {
               );
             }
 
-            final mainBody = _buildTabContent(ctrl, isWide, selectedPeer);
+            final mainBody =
+                _buildTabContent(ctrl, isWide, selectedPeer, selectedGroup);
 
             if (isWide) {
               return Scaffold(
@@ -151,6 +154,7 @@ class _HomeShellState extends State<HomeShell> {
     AppController ctrl,
     bool isWide,
     PeerContact? selectedPeer,
+    MeshGroup? selectedGroup,
   ) {
     if (_tabIndex == 1) {
       return MeshMonitorScreen(controller: ctrl);
@@ -167,13 +171,17 @@ class _HomeShellState extends State<HomeShell> {
         SizedBox(width: 340, child: listPane),
         const VerticalDivider(width: 1),
         Expanded(
-          child: selectedPeer == null
+          child: (selectedPeer == null && selectedGroup == null)
               ? const Center(
                   child: Text(
-                    'Select a Friend or Nearby Wi-Fi Node to start an offline encrypted chat',
+                    'Select a Friend, Group, or Nearby Wi-Fi Node to start an offline encrypted chat',
                   ),
                 )
-              : ChatScreen(controller: ctrl, peer: selectedPeer),
+              : ChatScreen(
+                  controller: ctrl,
+                  peer: selectedPeer,
+                  group: selectedGroup,
+                ),
         ),
       ],
     );
@@ -188,6 +196,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final friends = controller.friends;
+    final groups = controller.groups;
     final discovered = controller.meshEngine.discoveredPeers;
 
     return ListView(
@@ -258,6 +267,38 @@ class _ChatsAndFriendsPane extends StatelessWidget {
           const SizedBox(height: 10),
         ],
         Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Group Chats',
+                  style: theme.textTheme.labelLarge,
+                ),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () => _showCreateGroupDialog(context),
+                icon: const Icon(Icons.group_add, size: 18),
+                label: const Text('Create Group'),
+              ),
+            ],
+          ),
+        ),
+        if (groups.isNotEmpty) ...[
+          ...groups.map((g) => _GroupTile(group: g, controller: controller)),
+          const SizedBox(height: 8),
+        ] else
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Text(
+              'Create a group to message multiple friends across Wi-Fi + BLE hops.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        const SizedBox(height: 6),
+        Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
           child: Text(
             'Friends & Saved Chats',
@@ -288,6 +329,115 @@ class _ChatsAndFriendsPane extends StatelessWidget {
           ...friends.map((peer) => _FriendTile(peer: peer, controller: controller)),
       ],
     );
+  }
+
+  Future<void> _showCreateGroupDialog(BuildContext context) async {
+    final nameCtrl = TextEditingController();
+    final selfUser = controller.account?.username.toLowerCase() ?? '';
+    final candidates = <String, String>{};
+    for (final p in controller.friends) {
+      if (p.username.toLowerCase() != selfUser) {
+        candidates[p.username.toLowerCase()] = p.displayName;
+      }
+    }
+    for (final d in controller.meshEngine.discoveredPeers) {
+      final u = d.username.toLowerCase();
+      if (u != selfUser && !u.startsWith('ble_')) {
+        candidates.putIfAbsent(u, () => d.displayName);
+      }
+    }
+    final selected = <String>{};
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final canCreate = nameCtrl.text.trim().isNotEmpty;
+          return AlertDialog(
+            title: const Text('Create Offline Group'),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    onChanged: (_) => setDialogState(() {}),
+                    decoration: const InputDecoration(
+                      labelText: 'Group Name',
+                      hintText: 'e.g. Camp Mesh, Field Team',
+                      prefixIcon: Icon(Icons.groups_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'Select Friends to Add',
+                    style: Theme.of(ctx).textTheme.labelMedium,
+                  ),
+                  const SizedBox(height: 6),
+                  if (candidates.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        'No friends discovered yet — you can still create the group and add friends later.',
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: candidates.entries.map((e) {
+                          final checked = selected.contains(e.key);
+                          return CheckboxListTile(
+                            dense: true,
+                            value: checked,
+                            title: Text(e.value),
+                            subtitle: Text('@${e.key}'),
+                            onChanged: (val) {
+                              setDialogState(() {
+                                if (val == true) {
+                                  selected.add(e.key);
+                                } else {
+                                  selected.remove(e.key);
+                                }
+                              });
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton.icon(
+                onPressed: canCreate
+                    ? () async {
+                        final groupName = nameCtrl.text.trim();
+                        Navigator.of(ctx).pop();
+                        await controller.createGroup(
+                          groupName: groupName,
+                          memberUsernames: selected.toList(),
+                        );
+                      }
+                    : null,
+                icon: const Icon(Icons.check),
+                label: const Text('Create'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    nameCtrl.dispose();
   }
 
   Future<void> _connectAndOpenDiscovered(DiscoveredServicePeer d) async {
@@ -359,6 +509,63 @@ class _TransportBadge extends StatelessWidget {
   }
 }
 
+class _GroupTile extends StatelessWidget {
+  final MeshGroup group;
+  final AppController controller;
+
+  const _GroupTile({required this.group, required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final selected = controller.selectedGroupId == group.groupId;
+
+    return Card(
+      color: selected ? theme.colorScheme.secondaryContainer : null,
+      child: ListTile(
+        onTap: () => controller.openGroupChat(group.groupId),
+        leading: CircleAvatar(
+          backgroundColor: theme.colorScheme.primaryContainer,
+          foregroundColor: theme.colorScheme.onPrimaryContainer,
+          child: const Icon(Icons.groups),
+        ),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                group.groupName,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '${group.members.length} members',
+                style: theme.textTheme.labelSmall?.copyWith(fontSize: 10),
+              ),
+            ),
+          ],
+        ),
+        subtitle: Text(
+          group.lastMessagePreview.isNotEmpty
+              ? group.lastMessagePreview
+              : '@${group.members.join(", @")}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: group.unreadCount > 0
+            ? Badge(label: Text('${group.unreadCount}'))
+            : null,
+      ),
+    );
+  }
+}
+
 class _FriendTile extends StatelessWidget {
   final PeerContact peer;
   final AppController controller;
@@ -369,6 +576,12 @@ class _FriendTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final selected = controller.selectedPeerUsername == peer.username;
+    final isRelay = peer.reachability == PeerReachability.meshRelay;
+    final statusLabel = !peer.isActiveOnline
+        ? 'Offline'
+        : isRelay
+            ? '${peer.hopCount} hops'
+            : 'Online';
 
     return Card(
       color: selected ? theme.colorScheme.secondaryContainer : null,
@@ -410,7 +623,7 @@ class _FriendTile extends StatelessWidget {
                   ),
                   const SizedBox(width: 4),
                   Text(
-                    peer.isActiveOnline ? 'Online' : 'Offline',
+                    statusLabel,
                     style: theme.textTheme.labelSmall?.copyWith(
                       fontSize: 10,
                       color: peer.isActiveOnline
@@ -426,9 +639,11 @@ class _FriendTile extends StatelessWidget {
         ),
         subtitle: Text(
           peer.lastMessagePreview.isNotEmpty
-              ? peer.lastMessagePreview
-              : (peer.reachability == PeerReachability.meshRelay
-                  ? '@${peer.username} • Mesh Relay (${peer.hopCount} hops)'
+              ? (isRelay && peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty
+                  ? '${peer.lastMessagePreview} • via ${peer.viaPeerName}'
+                  : peer.lastMessagePreview)
+              : (isRelay
+                  ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
                   : peer.isActiveOnline
                       ? '@${peer.username} • Online (Wi-Fi)'
                       : '@${peer.username} • Offline (Queued on send)'),

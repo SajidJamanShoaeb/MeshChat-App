@@ -11,12 +11,15 @@ enum DeliveryStatus { pending, sent, delivered }
 
 enum MeshPacketType {
   hello,
+  presence,
   heartbeat,
   peerOffline,
   text,
   image,
   videoStart,
   videoChunk,
+  groupCreate,
+  groupMsg,
   deleteMsg,
   ack,
   callOffer,
@@ -316,6 +319,129 @@ class ChatMessage {
       );
 }
 
+class MeshGroup {
+  final String groupId;
+  final String ownerUsername;
+  final String groupName;
+  final String creatorUsername;
+  final List<String> members;
+  final String lastMessagePreview;
+  final int lastActivityMs;
+  final int unreadCount;
+
+  const MeshGroup({
+    required this.groupId,
+    required this.ownerUsername,
+    required this.groupName,
+    required this.creatorUsername,
+    required this.members,
+    this.lastMessagePreview = '',
+    required this.lastActivityMs,
+    this.unreadCount = 0,
+  });
+
+  String get peerKey => 'group:$groupId';
+
+  MeshGroup copyWith({
+    String? groupName,
+    List<String>? members,
+    String? lastMessagePreview,
+    int? lastActivityMs,
+    int? unreadCount,
+  }) {
+    return MeshGroup(
+      groupId: groupId,
+      ownerUsername: ownerUsername,
+      groupName: groupName ?? this.groupName,
+      creatorUsername: creatorUsername,
+      members: members ?? this.members,
+      lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
+      lastActivityMs: lastActivityMs ?? this.lastActivityMs,
+      unreadCount: unreadCount ?? this.unreadCount,
+    );
+  }
+
+  Map<String, Object?> toDb() => {
+        'group_id': groupId,
+        'owner_username': ownerUsername,
+        'group_name': groupName,
+        'creator_username': creatorUsername,
+        'members_json': jsonEncode(members),
+        'last_message_preview': lastMessagePreview,
+        'last_activity_ms': lastActivityMs,
+        'unread_count': unreadCount,
+      };
+
+  factory MeshGroup.fromDb(Map<String, Object?> map) {
+    final rawMembers = map['members_json'] as String? ?? '[]';
+    List<String> parsedMembers = const [];
+    try {
+      parsedMembers = (jsonDecode(rawMembers) as List<dynamic>)
+          .map((e) => e.toString().trim().toLowerCase())
+          .where((e) => e.isNotEmpty)
+          .toList();
+    } catch (_) {}
+    return MeshGroup(
+      groupId: map['group_id'] as String,
+      ownerUsername: map['owner_username'] as String,
+      groupName: map['group_name'] as String,
+      creatorUsername: (map['creator_username'] as String?) ?? '',
+      members: parsedMembers,
+      lastMessagePreview: (map['last_message_preview'] as String?) ?? '',
+      lastActivityMs: (map['last_activity_ms'] as int?) ?? 0,
+      unreadCount: (map['unread_count'] as int?) ?? 0,
+    );
+  }
+}
+
+class PendingRelayEntry {
+  final String id;
+  final String ownerUsername;
+  final String targetPeerId;
+  final String packetType;
+  final String serializedPacketJson;
+  final String? mediaLocalPath;
+  final int createdAtMs;
+  final int expiresAtMs;
+
+  const PendingRelayEntry({
+    required this.id,
+    required this.ownerUsername,
+    required this.targetPeerId,
+    required this.packetType,
+    required this.serializedPacketJson,
+    this.mediaLocalPath,
+    required this.createdAtMs,
+    required this.expiresAtMs,
+  });
+
+  bool get isExpired =>
+      DateTime.now().millisecondsSinceEpoch > expiresAtMs;
+
+  Map<String, Object?> toDb() => {
+        'id': id,
+        'owner_username': ownerUsername,
+        'target_peer_id': targetPeerId,
+        'packet_type': packetType,
+        'packet_json': serializedPacketJson,
+        'media_local_path': mediaLocalPath,
+        'created_at_ms': createdAtMs,
+        'expires_at_ms': expiresAtMs,
+      };
+
+  factory PendingRelayEntry.fromDb(Map<String, Object?> map) =>
+      PendingRelayEntry(
+        id: map['id'] as String,
+        ownerUsername: map['owner_username'] as String,
+        targetPeerId: map['target_peer_id'] as String,
+        packetType: map['packet_type'] as String,
+        serializedPacketJson: map['packet_json'] as String,
+        mediaLocalPath: map['media_local_path'] as String?,
+        createdAtMs: (map['created_at_ms'] as int?) ?? 0,
+        expiresAtMs: (map['expires_at_ms'] as int?) ?? 0,
+      );
+}
+
 class RouteAdvertisement {
   final String peerId;
   final String displayName;
@@ -382,6 +508,12 @@ class MeshPacket {
   final int totalChunks;
   final int chunkIndex;
   final String thumbnailBase64;
+  final String groupId;
+  final String groupName;
+  final List<String> groupMembers;
+  final String messageKind;
+  final String senderDeviceId;
+  final Map<String, Map<String, String>> memberEnvelopes;
   final List<RouteAdvertisement> routes;
   final int timestamp;
 
@@ -393,7 +525,7 @@ class MeshPacket {
     required this.senderPublicKey,
     this.senderAvatarBase64 = '',
     required this.receiverId,
-    this.hopCount = defaultHopLimit,
+    this.hopCount = 0,
     this.maxHops = defaultHopLimit,
     this.visitedNodes = const [],
     this.encryptedPayload = '',
@@ -406,12 +538,20 @@ class MeshPacket {
     this.totalChunks = 0,
     this.chunkIndex = 0,
     this.thumbnailBase64 = '',
+    this.groupId = '',
+    this.groupName = '',
+    this.groupMembers = const [],
+    this.messageKind = '',
+    this.senderDeviceId = '',
+    this.memberEnvelopes = const {},
     this.routes = const [],
     int? timestamp,
   })  : packetId = packetId ?? const Uuid().v4(),
         timestamp = timestamp ?? DateTime.now().millisecondsSinceEpoch;
 
-  int get hopsTraversed => (maxHops - hopCount + 1).clamp(1, 10);
+  String get originPeerId => senderId;
+  String get targetPeerId => receiverId;
+  int get hopsTraversed => (hopCount + 1).clamp(1, 10);
 
   MeshPacket copyWith({
     int? hopCount,
@@ -438,6 +578,12 @@ class MeshPacket {
       totalChunks: totalChunks,
       chunkIndex: chunkIndex,
       thumbnailBase64: thumbnailBase64,
+      groupId: groupId,
+      groupName: groupName,
+      groupMembers: groupMembers,
+      messageKind: messageKind,
+      senderDeviceId: senderDeviceId,
+      memberEnvelopes: memberEnvelopes,
       routes: routes,
       timestamp: timestamp,
     );
@@ -448,6 +594,8 @@ class MeshPacket {
   Map<String, dynamic> toJson() => {
         'packetId': packetId,
         'type': type.name,
+        'originPeerId': senderId,
+        'targetPeerId': receiverId,
         'senderId': senderId,
         'senderName': senderName,
         'senderPublicKey': senderPublicKey,
@@ -466,6 +614,12 @@ class MeshPacket {
         if (totalChunks > 0) 'totalChunks': totalChunks,
         if (chunkIndex > 0) 'chunkIndex': chunkIndex,
         if (thumbnailBase64.isNotEmpty) 'thumbnailBase64': thumbnailBase64,
+        if (groupId.isNotEmpty) 'groupId': groupId,
+        if (groupName.isNotEmpty) 'groupName': groupName,
+        if (groupMembers.isNotEmpty) 'groupMembers': groupMembers,
+        if (messageKind.isNotEmpty) 'messageKind': messageKind,
+        if (senderDeviceId.isNotEmpty) 'senderDeviceId': senderDeviceId,
+        if (memberEnvelopes.isNotEmpty) 'memberEnvelopes': memberEnvelopes,
         'routes': routes.map((r) => r.toJson()).toList(),
         'timestamp': timestamp,
       };
@@ -473,20 +627,43 @@ class MeshPacket {
   static MeshPacket? fromJsonBytes(List<int> bytes) {
     try {
       final raw = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      return fromJson(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static MeshPacket? fromJson(Map<String, dynamic> raw) {
+    try {
       final typeStr = raw['type'] as String? ?? 'text';
       final type = MeshPacketType.values.firstWhere(
         (e) => e.name == typeStr,
         orElse: () => MeshPacketType.text,
       );
+      final rawEnvelopes = raw['memberEnvelopes'] as Map<String, dynamic>?;
+      final parsedEnvelopes = <String, Map<String, String>>{};
+      if (rawEnvelopes != null) {
+        for (final entry in rawEnvelopes.entries) {
+          if (entry.value is Map) {
+            final inner = (entry.value as Map)
+                .map((k, v) => MapEntry(k.toString(), v.toString()));
+            parsedEnvelopes[entry.key] = inner;
+          }
+        }
+      }
+      final origin = (raw['originPeerId'] as String?) ??
+          (raw['senderId'] as String? ?? '');
+      final target = (raw['targetPeerId'] as String?) ??
+          (raw['receiverId'] as String? ?? '');
       return MeshPacket(
         packetId: raw['packetId'] as String?,
         type: type,
-        senderId: raw['senderId'] as String? ?? '',
+        senderId: origin,
         senderName: raw['senderName'] as String? ?? '',
         senderPublicKey: raw['senderPublicKey'] as String? ?? '',
         senderAvatarBase64: raw['senderAvatarBase64'] as String? ?? '',
-        receiverId: raw['receiverId'] as String? ?? '',
-        hopCount: raw['hopCount'] as int? ?? defaultHopLimit,
+        receiverId: target,
+        hopCount: raw['hopCount'] as int? ?? 0,
         maxHops: raw['maxHops'] as int? ?? defaultHopLimit,
         visitedNodes: (raw['visitedNodes'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
@@ -501,6 +678,14 @@ class MeshPacket {
         totalChunks: raw['totalChunks'] as int? ?? 0,
         chunkIndex: raw['chunkIndex'] as int? ?? 0,
         thumbnailBase64: raw['thumbnailBase64'] as String? ?? '',
+        groupId: raw['groupId'] as String? ?? '',
+        groupName: raw['groupName'] as String? ?? '',
+        groupMembers: (raw['groupMembers'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(),
+        messageKind: raw['messageKind'] as String? ?? '',
+        senderDeviceId: raw['senderDeviceId'] as String? ?? '',
+        memberEnvelopes: parsedEnvelopes,
         routes: (raw['routes'] as List<dynamic>? ?? const [])
             .whereType<Map<String, dynamic>>()
             .map(RouteAdvertisement.fromJson)

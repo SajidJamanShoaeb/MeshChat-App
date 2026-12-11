@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:uuid/uuid.dart';
 
 import '../core/crypto/crypto_service.dart';
 import '../core/db/local_database.dart';
@@ -18,8 +19,10 @@ class AppController extends ChangeNotifier {
   LocalAccount? _account;
   UserMeshSettings _settings = const UserMeshSettings();
   List<PeerContact> _peers = [];
+  List<MeshGroup> _groups = [];
   List<ChatMessage> _activeMessages = [];
   String? _selectedPeerUsername;
+  String? _selectedGroupId;
   String? _authError;
   bool _isBusy = false;
   bool _isForeground = true;
@@ -32,9 +35,11 @@ class AppController extends ChangeNotifier {
     meshEngine = WifiMeshEngine(db: db, voiceCallEngine: voiceCallEngine)
       ..addListener(notifyListeners);
     meshEngine.onPeersUpdated = _reloadPeers;
-    meshEngine.onMessagesUpdated = (peer) {
-      if (_selectedPeerUsername == peer) {
-        _reloadMessages(peer);
+    meshEngine.onGroupsUpdated = _reloadGroups;
+    meshEngine.onMessagesUpdated = (convKey) {
+      if (_selectedPeerUsername == convKey ||
+          (_selectedGroupId != null && convKey == 'group:$_selectedGroupId')) {
+        _reloadMessages(convKey);
       }
     };
   }
@@ -43,8 +48,10 @@ class AppController extends ChangeNotifier {
   UserMeshSettings get settings => _settings;
   List<PeerContact> get peers => _peers;
   List<PeerContact> get friends => _peers.where((p) => p.isFriend).toList();
+  List<MeshGroup> get groups => _groups;
   List<ChatMessage> get activeMessages => _activeMessages;
   String? get selectedPeerUsername => _selectedPeerUsername;
+  String? get selectedGroupId => _selectedGroupId;
   String? get authError => _authError;
   bool get isBusy => _isBusy;
 
@@ -60,6 +67,14 @@ class AppController extends ChangeNotifier {
     if (_selectedPeerUsername == null) return null;
     for (final p in _peers) {
       if (p.username == _selectedPeerUsername) return p;
+    }
+    return null;
+  }
+
+  MeshGroup? get selectedGroup {
+    if (_selectedGroupId == null) return null;
+    for (final g in _groups) {
+      if (g.groupId == _selectedGroupId) return g;
     }
     return null;
   }
@@ -90,6 +105,7 @@ class AppController extends ChangeNotifier {
       if (_account != null) {
         await db.markAllPeersOffline(_account!.username);
         await _reloadPeers();
+        await _reloadGroups();
       }
     } catch (_) {
       // Proceed cleanly to Auth screen if local startup checks fail
@@ -217,6 +233,7 @@ class AppController extends ChangeNotifier {
       notifyListeners();
 
       unawaited(_reloadPeers());
+      unawaited(_reloadGroups());
     } catch (e) {
       _authError = 'Could not create offline account ($e). Please try again.';
     } finally {
@@ -257,6 +274,7 @@ class AppController extends ChangeNotifier {
       unawaited(() async {
         await db.markAllPeersOffline(existing.username);
         await _reloadPeers();
+        await _reloadGroups();
       }());
     } catch (e) {
       _authError = 'Offline login failed ($e).';
@@ -318,13 +336,16 @@ class AppController extends ChangeNotifier {
     await db.setSetting('active_username', '');
     _account = null;
     _peers = [];
+    _groups = [];
     _activeMessages = [];
     _selectedPeerUsername = null;
+    _selectedGroupId = null;
     _didAutoPromptThisSession = false;
     notifyListeners();
   }
 
   Future<void> openChat(String peerUsername) async {
+    _selectedGroupId = null;
     _selectedPeerUsername = peerUsername;
     meshEngine.setActiveChatPeer(peerUsername);
     notifyListeners();
@@ -339,8 +360,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> openGroupChat(String groupId) async {
+    _selectedPeerUsername = null;
+    _selectedGroupId = groupId;
+    final convKey = 'group:$groupId';
+    meshEngine.setActiveChatPeer(convKey);
+    notifyListeners();
+    if (_account != null) {
+      await db.clearGroupUnread(_account!.username, groupId);
+      await _reloadGroups();
+      await _reloadMessages(convKey);
+    }
+  }
+
   void closeChat() {
     _selectedPeerUsername = null;
+    _selectedGroupId = null;
     meshEngine.setActiveChatPeer(null);
     notifyListeners();
   }
@@ -393,6 +428,93 @@ class AppController extends ChangeNotifier {
     await _reloadPeers();
   }
 
+  Future<void> createGroup({
+    required String groupName,
+    required List<String> memberUsernames,
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    final cleanName = groupName.trim();
+    if (cleanName.isEmpty) return;
+
+    final memberSet = <String>{self.username.trim().toLowerCase()};
+    for (final m in memberUsernames) {
+      final norm = m.trim().toLowerCase();
+      if (norm.isNotEmpty) memberSet.add(norm);
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final group = MeshGroup(
+      groupId: const Uuid().v4(),
+      ownerUsername: self.username,
+      groupName: cleanName,
+      creatorUsername: self.username,
+      members: memberSet.toList(),
+      lastMessagePreview: 'Group created (${memberSet.length} members)',
+      lastActivityMs: now,
+    );
+    await db.upsertGroup(group);
+    await _reloadGroups();
+    unawaited(meshEngine.sendGroupCreate(group));
+    await openGroupChat(group.groupId);
+  }
+
+  Future<void> addMembersToGroup(
+    String groupId,
+    List<String> newMembers,
+  ) async {
+    final self = _account;
+    if (self == null) return;
+    final existing = await db.getGroup(self.username, groupId);
+    if (existing == null) return;
+
+    final merged = <String>{
+      ...existing.members.map((e) => e.trim().toLowerCase()),
+      ...newMembers
+          .map((e) => e.trim().toLowerCase())
+          .where((e) => e.isNotEmpty),
+    }.toList();
+
+    final updated = existing.copyWith(
+      members: merged,
+      lastActivityMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.upsertGroup(updated);
+    await _reloadGroups();
+    unawaited(meshEngine.sendGroupCreate(updated));
+  }
+
+  Future<void> clearGroupChat(String groupId) async {
+    final self = _account;
+    if (self == null) return;
+    final convKey = 'group:$groupId';
+    await db.clearChatMessages(
+      ownerUsername: self.username,
+      peerUsername: convKey,
+    );
+    final existing = await db.getGroup(self.username, groupId);
+    if (existing != null) {
+      await db.upsertGroup(existing.copyWith(lastMessagePreview: ''));
+    }
+    if (_selectedGroupId == groupId) {
+      await _reloadMessages(convKey);
+    }
+    await _reloadGroups();
+  }
+
+  Future<void> deleteGroupAndChat(String groupId) async {
+    final self = _account;
+    if (self == null) return;
+    await db.deleteGroupAndChat(
+      ownerUsername: self.username,
+      groupId: groupId,
+    );
+    if (_selectedGroupId == groupId) {
+      closeChat();
+    }
+    await _reloadGroups();
+  }
+
   Future<void> updateSettings(UserMeshSettings updated) async {
     _settings = updated;
     notifyListeners();
@@ -442,9 +564,15 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _reloadMessages(String peerUsername) async {
+  Future<void> _reloadGroups() async {
     if (_account == null) return;
-    _activeMessages = await db.getMessages(_account!.username, peerUsername);
+    _groups = await db.getGroups(_account!.username);
+    notifyListeners();
+  }
+
+  Future<void> _reloadMessages(String conversationKey) async {
+    if (_account == null) return;
+    _activeMessages = await db.getMessages(_account!.username, conversationKey);
     notifyListeners();
   }
 

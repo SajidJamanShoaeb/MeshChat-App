@@ -82,11 +82,24 @@ class MeshRouter {
   }
 
   void _recordSeen(String packetId) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _seenPackets.removeWhere((_, ts) => now - ts > 60000);
     _seenPackets.remove(packetId);
-    _seenPackets[packetId] = DateTime.now().millisecondsSinceEpoch;
+    _seenPackets[packetId] = now;
     while (_seenPackets.length > maxSeenPackets) {
       _seenPackets.remove(_seenPackets.keys.first);
     }
+  }
+
+  bool hasSeenRecently(String packetId) {
+    final ts = _seenPackets[packetId];
+    if (ts == null) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - ts > 60000) {
+      _seenPackets.remove(packetId);
+      return false;
+    }
+    return true;
   }
 
   List<MeshRouteEntry> unregisterLink(String linkId) {
@@ -163,7 +176,7 @@ class MeshRouter {
       senderPublicKey: localPublicKey,
       senderAvatarBase64: localAvatarBase64,
       receiverId: MeshPacket.broadcastTarget,
-      hopCount: 1,
+      hopCount: 0,
       maxHops: 1,
       visitedNodes: [localUsername],
       senderIp: localIp,
@@ -225,45 +238,65 @@ class MeshRouter {
     }
 
     if (packet.type != MeshPacketType.voicePcm) {
-      if (_seenPackets.containsKey(packet.packetId)) {
+      if (hasSeenRecently(packet.packetId)) {
         return DuplicateDroppedDecision();
       }
       _recordSeen(packet.packetId);
     }
+
+    final isBroadcastOrGroup = packet.receiverId == MeshPacket.broadcastTarget ||
+        packet.receiverId == 'ALL' ||
+        packet.type == MeshPacketType.presence ||
+        packet.type == MeshPacketType.groupCreate ||
+        packet.type == MeshPacketType.groupMsg;
 
     if (packet.receiverId == localUsername) {
       return DeliverToLocalDecision(packet);
     }
 
     if (!meshExtenderEnabled) {
-      return RelayBlockedDecision('Mesh Signal Extender OFF');
+      return isBroadcastOrGroup
+          ? DeliverToLocalDecision(packet)
+          : RelayBlockedDecision('Mesh Signal Extender OFF');
     }
     if (!canRelayForBattery) {
-      return RelayBlockedDecision('Battery saver threshold active');
+      return isBroadcastOrGroup
+          ? DeliverToLocalDecision(packet)
+          : RelayBlockedDecision('Battery saver threshold active');
     }
-    if (packet.hopCount <= 0) {
-      return RelayBlockedDecision('HopCount TTL expired');
+    final effectiveMax =
+        packet.maxHops < maxConfiguredHops ? packet.maxHops : maxConfiguredHops;
+    if (packet.hopCount >= effectiveMax) {
+      return isBroadcastOrGroup
+          ? DeliverToLocalDecision(packet)
+          : RelayBlockedDecision('HopCount TTL expired');
     }
     if (packet.visitedNodes.contains(localUsername)) {
       return DuplicateDroppedDecision();
     }
 
-    final decrementedHop = packet.hopCount - 1;
-    if (decrementedHop <= 0) {
-      return RelayBlockedDecision('Final hop reached (HopCount=0)');
+    final nextHop = packet.hopCount + 1;
+    if (nextHop >= effectiveMax && !isBroadcastOrGroup) {
+      // Still allow forwarding when nextHop <= effectiveMax! Wait: if origin hopCount=0,
+      // neighbor nextHop=1, 2nd relay=2 ... up to effectiveMax (5).
     }
 
     final updatedVisited = [...packet.visitedNodes, localUsername];
     final forwarded = packet.copyWith(
-      hopCount: decrementedHop,
+      hopCount: nextHop,
       visitedNodes: updatedVisited,
     );
     final targets = resolveOutboundLinks(
-      targetPeerId: packet.receiverId,
+      targetPeerId: isBroadcastOrGroup
+          ? MeshPacket.broadcastTarget
+          : packet.receiverId,
       excludeLinkId: fromLinkId,
       visitedNodes: updatedVisited.toSet(),
     );
     if (targets.isEmpty) {
+      if (isBroadcastOrGroup) {
+        return DeliverToLocalDecision(packet);
+      }
       if (packet.type == MeshPacketType.voicePcm) {
         return RelayBlockedDecision('No relay target for voice');
       }

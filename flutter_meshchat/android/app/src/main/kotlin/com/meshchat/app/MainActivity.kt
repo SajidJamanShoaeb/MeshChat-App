@@ -3,7 +3,17 @@ package com.meshchat.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
+import android.bluetooth.le.BluetoothLeAdvertiser
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -20,12 +30,28 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
-import java.io.ByteArrayOutputStream
 import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
+import android.net.wifi.aware.AttachCallback
+import android.net.wifi.aware.DiscoverySessionCallback
+import android.net.wifi.aware.PeerHandle
+import android.net.wifi.aware.PublishConfig
+import android.net.wifi.aware.PublishDiscoverySession
+import android.net.wifi.aware.SubscribeConfig
+import android.net.wifi.aware.SubscribeDiscoverySession
+import android.net.wifi.aware.WifiAwareManager
+import android.net.wifi.aware.WifiAwareNetworkSpecifier
+import android.net.wifi.aware.WifiAwareSession
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
@@ -34,7 +60,11 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
@@ -47,9 +77,14 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
+import java.net.Inet6Address
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.sin
 
 class MainActivity : FlutterActivity() {
 
@@ -86,6 +121,25 @@ class MainActivity : FlutterActivity() {
     private var pendingWifiResult: MethodChannel.Result? = null
     private var pendingBluetoothResult: MethodChannel.Result? = null
 
+    private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var incomingRingtone: Ringtone? = null
+    private var vibratorInstance: Vibrator? = null
+    private val toneRunning = AtomicBoolean(false)
+    private var toneThread: Thread? = null
+    private var toneTrack: AudioTrack? = null
+
+    private var codedAdvCallback: AdvertisingSetCallback? = null
+    private var codedScanCallback: ScanCallback? = null
+    private var codedAdvertisingActive = false
+    private var codedScanningActive = false
+
+    private var awareSession: WifiAwareSession? = null
+    private var awarePublishSession: PublishDiscoverySession? = null
+    private var awareSubscribeSession: SubscribeDiscoverySession? = null
+    private var awareNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var awareSelfUsername: String = ""
+    private var awareSelfPort: Int = 45454
+
     private val p2pReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -115,6 +169,8 @@ class MainActivity : FlutterActivity() {
                                         "groupOwnerIp" to (info.groupOwnerAddress?.hostAddress ?: "")
                                     )
                                 )
+                            } else {
+                                eventSink?.success(mapOf("event" to "p2pDisconnected"))
                             }
                         }
                     }
@@ -209,6 +265,33 @@ class MainActivity : FlutterActivity() {
                     "scanWifiSsids" -> {
                         result.success(scanNearbyWifiSsids())
                     }
+                    "createWifiDirectGroup" -> {
+                        createWifiDirectGroup(result)
+                    }
+                    "removeWifiDirectGroup" -> {
+                        removeWifiDirectGroup()
+                        result.success(true)
+                    }
+                    "getBlePhyCapabilities" -> {
+                        result.success(getBlePhyCapabilities())
+                    }
+                    "startCodedPhyMesh" -> {
+                        val username = call.argument<String>("username").orEmpty()
+                        result.success(startCodedPhyMesh(username))
+                    }
+                    "stopCodedPhyMesh" -> {
+                        stopCodedPhyMesh()
+                        result.success(true)
+                    }
+                    "startWifiAware" -> {
+                        val username = call.argument<String>("username").orEmpty()
+                        val port = call.argument<Int>("port") ?: 45454
+                        result.success(startWifiAware(username, port))
+                    }
+                    "stopWifiAware" -> {
+                        stopWifiAware()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -284,6 +367,18 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopMic" -> {
                         stopAudioRecord()
+                        result.success(true)
+                    }
+                    "startIncomingRingtone" -> {
+                        startIncomingRingtone()
+                        result.success(true)
+                    }
+                    "startOutgoingDialTone" -> {
+                        startOutgoingDialTone()
+                        result.success(true)
+                    }
+                    "stopRingAndDialTones" -> {
+                        stopRingAndDialTones()
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -518,17 +613,557 @@ class MainActivity : FlutterActivity() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun createWifiDirectGroup(result: MethodChannel.Result) {
+        initWifiP2p()
+        val manager = wifiP2pManager
+        val channel = p2pChannel
+        if (manager == null || channel == null) {
+            startLocalOnlyHotspotFallback(result)
+            return
+        }
+        runCatching {
+            manager.requestGroupInfo(channel) { existingGroup ->
+                if (existingGroup != null && existingGroup.isGroupOwner &&
+                    !existingGroup.networkName.isNullOrBlank() &&
+                    !existingGroup.passphrase.isNullOrBlank()
+                ) {
+                    emitP2pGroupStarted(
+                        existingGroup.networkName,
+                        existingGroup.passphrase,
+                        "192.168.49.1"
+                    )
+                    result.success(
+                        mapOf(
+                            "started" to true,
+                            "ssid" to existingGroup.networkName,
+                            "passphrase" to existingGroup.passphrase,
+                            "ip" to "192.168.49.1"
+                        )
+                    )
+                } else {
+                    manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            mainHandler.postDelayed({
+                                runCatching {
+                                    manager.requestGroupInfo(channel) { group ->
+                                        if (group != null && !group.networkName.isNullOrBlank()) {
+                                            emitP2pGroupStarted(
+                                                group.networkName,
+                                                group.passphrase.orEmpty(),
+                                                "192.168.49.1"
+                                            )
+                                        }
+                                    }
+                                }
+                            }, 350)
+                            result.success(mapOf("started" to true))
+                        }
+
+                        override fun onFailure(reason: Int) {
+                            startLocalOnlyHotspotFallback(result)
+                        }
+                    })
+                }
+            }
+        }.onFailure {
+            startLocalOnlyHotspotFallback(result)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocalOnlyHotspotFallback(result: MethodChannel.Result) {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wm == null) {
+            result.success(mapOf("started" to false))
+            return
+        }
+        runCatching {
+            hotspotReservation?.close()
+            hotspotReservation = null
+            wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
+                    hotspotReservation = reservation
+                    val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        reservation?.softApConfiguration?.ssid.orEmpty()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        reservation?.wifiConfiguration?.SSID.orEmpty()
+                    }
+                    val pwd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        reservation?.softApConfiguration?.passphrase.orEmpty()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        reservation?.wifiConfiguration?.preSharedKey.orEmpty()
+                    }
+                    if (ssid.isNotBlank()) {
+                        emitP2pGroupStarted(ssid, pwd, "192.168.43.1")
+                    }
+                    result.success(
+                        mapOf(
+                            "started" to ssid.isNotBlank(),
+                            "ssid" to ssid,
+                            "passphrase" to pwd,
+                            "ip" to "192.168.43.1"
+                        )
+                    )
+                }
+
+                override fun onFailed(reason: Int) {
+                    result.success(mapOf("started" to false, "reason" to reason))
+                }
+            }, mainHandler)
+        }.onFailure {
+            result.success(mapOf("started" to false))
+        }
+    }
+
+    private fun emitP2pGroupStarted(ssid: String, passphrase: String, gwIp: String) {
+        mainHandler.post {
+            eventSink?.success(
+                mapOf(
+                    "event" to "p2pGroupStarted",
+                    "ssid" to ssid,
+                    "passphrase" to passphrase,
+                    "groupOwnerIp" to gwIp,
+                    "isGroupOwner" to true
+                )
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun removeWifiDirectGroup() {
+        runCatching { hotspotReservation?.close() }
+        hotspotReservation = null
+        val manager = wifiP2pManager ?: return
+        val channel = p2pChannel ?: return
+        runCatching { manager.removeGroup(channel, null) }
+    }
+
+    private fun getBlePhyCapabilities(): Map<String, Any> {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter
+        val coded = adapter?.isLeCodedPhySupported ?: false
+        val ext = adapter?.isLeExtendedAdvertisingSupported ?: false
+        return mapOf(
+            "codedPhySupported" to coded,
+            "extendedAdvSupported" to ext,
+            "activePhy" to if (coded) "LE_CODED (S=8)" else "LE_1M"
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startCodedPhyMesh(username: String): Map<String, Any> {
+        stopCodedPhyMesh()
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter ?: return mapOf("codedPhy" to false, "started" to false)
+        val codedSupported = adapter.isLeCodedPhySupported && adapter.isLeExtendedAdvertisingSupported
+        if (!codedSupported) {
+            return mapOf("codedPhy" to false, "started" to false)
+        }
+        val bleAdv = adapter.bluetoothLeAdvertiser
+        val bleScan = adapter.bluetoothLeScanner
+        val serviceUuid = ParcelUuid(UUID.fromString("6d657368-0000-1000-8000-00805f9b34fb"))
+
+        if (bleAdv != null) {
+            val clean = username.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
+            val tag = "MC_$clean".toByteArray(Charsets.UTF_8)
+            val params = AdvertisingSetParameters.Builder()
+                .setLegacyMode(false)
+                .setConnectable(true)
+                .setScannable(false)
+                .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+                .setPrimaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .setSecondaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .build()
+            val data = AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addServiceUuid(serviceUuid)
+                .addServiceData(serviceUuid, tag)
+                .build()
+            val advCb = object : AdvertisingSetCallback() {
+                override fun onAdvertisingSetStarted(
+                    advertisingSet: AdvertisingSet?,
+                    txPower: Int,
+                    status: Int
+                ) {
+                    codedAdvertisingActive = (status == ADVERTISE_SUCCESS)
+                }
+            }
+            codedAdvCallback = advCb
+            runCatching {
+                bleAdv.startAdvertisingSet(params, data, null, null, null, advCb)
+            }
+        }
+
+        if (bleScan != null) {
+            val settings = ScanSettings.Builder()
+                .setLegacy(false)
+                .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build()
+            val scanCb = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                    val res = result ?: return
+                    val record = res.scanRecord ?: return
+                    val svcData = record.getServiceData(serviceUuid)
+                    val hasSvc = record.serviceUuids?.any {
+                        it.uuid.toString().equals(serviceUuid.uuid.toString(), ignoreCase = true)
+                    } == true || svcData != null
+                    val devName = record.deviceName.orEmpty()
+                    if (!hasSvc && !devName.startsWith("MC_")) return
+
+                    val tagStr = svcData?.toString(Charsets.UTF_8) ?: devName
+                    val peerUser = if (tagStr.startsWith("MC_")) {
+                        tagStr.substring(3).trim().lowercase()
+                    } else {
+                        ""
+                    }
+                    if (peerUser.isBlank()) return
+                    val phyLabel = if (res.primaryPhy == BluetoothDevice.PHY_LE_CODED) {
+                        "LE_CODED"
+                    } else {
+                        "LE_1M"
+                    }
+                    mainHandler.post {
+                        eventSink?.success(
+                            mapOf(
+                                "event" to "bleCodedPeer",
+                                "deviceId" to (res.device?.address ?: ""),
+                                "username" to peerUser,
+                                "rssi" to res.rssi,
+                                "phy" to phyLabel
+                            )
+                        )
+                    }
+                }
+            }
+            codedScanCallback = scanCb
+            runCatching {
+                bleScan.startScan(null, settings, scanCb)
+                codedScanningActive = true
+            }
+        }
+
+        return mapOf(
+            "codedPhy" to true,
+            "started" to true,
+            "txPower" to "TX_POWER_HIGH"
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopCodedPhyMesh() {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter
+        codedAdvCallback?.let { cb ->
+            runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(cb) }
+        }
+        codedScanCallback?.let { cb ->
+            runCatching { adapter?.bluetoothLeScanner?.stopScan(cb) }
+        }
+        codedAdvCallback = null
+        codedScanCallback = null
+        codedAdvertisingActive = false
+        codedScanningActive = false
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startWifiAware(username: String, port: Int): Map<String, Any> {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) {
+            return mapOf("supported" to false, "started" to false)
+        }
+        val awareManager = getSystemService(Context.WIFI_AWARE_SERVICE) as? WifiAwareManager
+            ?: return mapOf("supported" to false, "started" to false)
+        if (!awareManager.isAvailable) {
+            return mapOf("supported" to true, "available" to false, "started" to false)
+        }
+
+        stopWifiAware()
+        awareSelfUsername = username.trim().lowercase()
+        awareSelfPort = port
+
+        awareManager.attach(object : AttachCallback() {
+            override fun onAttached(session: WifiAwareSession?) {
+                if (session == null) return
+                awareSession = session
+                val infoBytes = "$awareSelfUsername|$awareSelfPort".toByteArray(Charsets.UTF_8)
+                val pubConfig = PublishConfig.Builder()
+                    .setServiceName("meshchat_nan")
+                    .setServiceSpecificInfo(infoBytes)
+                    .build()
+                session.publish(pubConfig, object : DiscoverySessionCallback() {
+                    override fun onPublishStarted(publishSession: PublishDiscoverySession) {
+                        awarePublishSession = publishSession
+                    }
+
+                    override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+                        handleWifiAwareMessage(peerHandle, message, isPublish = true)
+                    }
+                }, mainHandler)
+
+                val subConfig = SubscribeConfig.Builder()
+                    .setServiceName("meshchat_nan")
+                    .build()
+                session.subscribe(subConfig, object : DiscoverySessionCallback() {
+                    override fun onSubscribeStarted(subscribeSession: SubscribeDiscoverySession) {
+                        awareSubscribeSession = subscribeSession
+                    }
+
+                    override fun onServiceDiscovered(
+                        peerHandle: PeerHandle,
+                        serviceSpecificInfo: ByteArray,
+                        matchFilter: MutableList<ByteArray>
+                    ) {
+                        val info = serviceSpecificInfo.toString(Charsets.UTF_8)
+                        val parts = info.split("|")
+                        val peerUser = parts.firstOrNull()?.trim()?.lowercase().orEmpty()
+                        val peerPort = parts.getOrNull(1)?.toIntOrNull() ?: 45454
+                        if (peerUser.isNotBlank() && peerUser != awareSelfUsername) {
+                            runCatching {
+                                awareSubscribeSession?.sendMessage(
+                                    peerHandle,
+                                    1,
+                                    "$awareSelfUsername|$awareSelfPort".toByteArray(Charsets.UTF_8)
+                                )
+                            }
+                            emitWifiAwarePeer(peerUser, null, peerPort)
+                            requestWifiAwareNetworkIfSupported(awareSubscribeSession, peerHandle, peerUser, peerPort)
+                        }
+                    }
+
+                    override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+                        handleWifiAwareMessage(peerHandle, message, isPublish = false)
+                    }
+                }, mainHandler)
+            }
+        }, mainHandler)
+
+        return mapOf("supported" to true, "available" to true, "started" to true)
+    }
+
+    private fun handleWifiAwareMessage(peerHandle: PeerHandle, message: ByteArray, isPublish: Boolean) {
+        val text = message.toString(Charsets.UTF_8)
+        val parts = text.split("|")
+        val peerUser = parts.firstOrNull()?.trim()?.lowercase().orEmpty()
+        val peerPort = parts.getOrNull(1)?.toIntOrNull() ?: 45454
+        if (peerUser.isNotBlank() && peerUser != awareSelfUsername) {
+            emitWifiAwarePeer(peerUser, null, peerPort)
+            if (isPublish) {
+                requestWifiAwareNetworkIfSupported(awarePublishSession, peerHandle, peerUser, peerPort)
+            }
+        }
+    }
+
+    private fun requestWifiAwareNetworkIfSupported(
+        discoverySession: android.net.wifi.aware.DiscoverySession?,
+        peerHandle: PeerHandle,
+        peerUser: String,
+        peerPort: Int
+    ) {
+        if (discoverySession == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching {
+            val specifier = WifiAwareNetworkSpecifier.Builder(discoverySession, peerHandle)
+                .setPort(peerPort)
+                .build()
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                .setNetworkSpecifier(specifier)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val v4 = linkProperties.linkAddresses.firstOrNull {
+                        it.address !is Inet6Address && !it.address.isLoopbackAddress
+                    }?.address?.hostAddress
+                    if (!v4.isNullOrBlank()) {
+                        emitWifiAwarePeer(peerUser, v4, peerPort)
+                    }
+                }
+            }
+            awareNetworkCallback = cb
+            cm.requestNetwork(req, cb)
+        }
+    }
+
+    private fun emitWifiAwarePeer(username: String, ip: String?, port: Int) {
+        mainHandler.post {
+            eventSink?.success(
+                mapOf(
+                    "event" to "wifiAwarePeer",
+                    "username" to username,
+                    "ip" to (ip ?: ""),
+                    "port" to port
+                )
+            )
+        }
+    }
+
+    private fun stopWifiAware() {
+        awareNetworkCallback?.let { cb ->
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        awareNetworkCallback = null
+        runCatching { awarePublishSession?.close() }
+        runCatching { awareSubscribeSession?.close() }
+        runCatching { awareSession?.close() }
+        awarePublishSession = null
+        awareSubscribeSession = null
+        awareSession = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startIncomingRingtone() {
+        stopRingAndDialTones()
+        runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val rt = uri?.let { RingtoneManager.getRingtone(applicationContext, it) }
+            if (rt != null) {
+                rt.audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    rt.isLooping = true
+                }
+                rt.play()
+                incomingRingtone = rt
+            } else {
+                startSynthesizedToneLoop(isIncoming = true)
+            }
+        }.onFailure {
+            startSynthesizedToneLoop(isIncoming = true)
+        }
+
+        runCatching {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibratorInstance = vib
+            val pattern = longArrayOf(0, 450, 950)
+            vib?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+        }
+    }
+
+    private fun startOutgoingDialTone() {
+        stopRingAndDialTones()
+        startSynthesizedToneLoop(isIncoming = false)
+    }
+
+    private fun startSynthesizedToneLoop(isIncoming: Boolean) {
+        toneRunning.set(true)
+        val sr = 16000
+        val minBuf = AudioTrack.getMinBufferSize(
+            sr,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(
+                            if (isIncoming) AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+                            else AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+                        )
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return
+        }
+        toneTrack = track
+        track.play()
+
+        toneThread = Thread {
+            val chunkSamples = 320 // 20ms
+            val pcm = ShortArray(chunkSamples)
+            var sampleIdx = 0L
+            while (toneRunning.get()) {
+                val cycleSamples = if (isIncoming) sr * 2 else (sr * 3.5).toInt()
+                val activeSamples = if (isIncoming) (sr * 0.9).toInt() else (sr * 1.0).toInt()
+                for (i in 0 until chunkSamples) {
+                    val posInCycle = (sampleIdx % cycleSamples).toInt()
+                    val sampleVal = if (posInCycle < activeSamples) {
+                        val t = sampleIdx.toDouble() / sr
+                        val env = if (posInCycle < 400) posInCycle / 400.0
+                        else if (activeSamples - posInCycle < 400) (activeSamples - posInCycle) / 400.0
+                        else 1.0
+                        val wave = if (isIncoming) {
+                            (sin(2.0 * PI * 659.25 * t) * 0.45 +
+                                sin(2.0 * PI * 880.0 * t) * 0.35)
+                        } else {
+                            (sin(2.0 * PI * 440.0 * t) * 0.25 +
+                                sin(2.0 * PI * 480.0 * t) * 0.25)
+                        }
+                        (wave * env * 14000).toInt().coerceIn(-32767, 32767)
+                    } else {
+                        0
+                    }
+                    pcm[i] = sampleVal.toShort()
+                    sampleIdx++
+                }
+                if (!toneRunning.get()) break
+                runCatching { track.write(pcm, 0, pcm.size) }
+            }
+        }.apply {
+            isDaemon = true
+            name = "MeshChatToneThread"
+            start()
+        }
+    }
+
+    private fun stopRingAndDialTones() {
+        toneRunning.set(false)
+        runCatching { incomingRingtone?.stop() }
+        incomingRingtone = null
+        runCatching { vibratorInstance?.cancel() }
+        vibratorInstance = null
+        runCatching { toneThread?.join(200) }
+        toneThread = null
+        runCatching {
+            toneTrack?.pause()
+            toneTrack?.flush()
+            toneTrack?.stop()
+            toneTrack?.release()
+        }
+        toneTrack = null
+    }
+
+    @SuppressLint("MissingPermission")
     private fun teardownWifiP2p() {
         if (receiverRegistered) {
             runCatching { unregisterReceiver(p2pReceiver) }
             receiverRegistered = false
         }
+        removeWifiDirectGroup()
+        stopCodedPhyMesh()
+        stopWifiAware()
         val manager = wifiP2pManager ?: return
         val channel = p2pChannel ?: return
         localServiceInfo?.let { runCatching { manager.removeLocalService(channel, it, null) } }
         serviceRequest?.let { runCatching { manager.removeServiceRequest(channel, it, null) } }
         runCatching { manager.stopPeerDiscovery(channel, null) }
-        runCatching { manager.removeGroup(channel, null) }
         localServiceInfo = null
         serviceRequest = null
     }
@@ -562,6 +1197,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun startAudioTrack(sampleRate: Int) {
+        stopRingAndDialTones()
         stopAudioTrack()
         requestVoiceAudioFocus()
         configureAudioRoute(speakerRoutingEnabled)
@@ -890,8 +1526,12 @@ class MainActivity : FlutterActivity() {
         pendingLocationResult = null
         pendingWifiResult = null
         pendingBluetoothResult = null
+        stopRingAndDialTones()
         stopAudioRecord()
         stopAudioTrack()
+        removeWifiDirectGroup()
+        stopCodedPhyMesh()
+        stopWifiAware()
         if (multicastLock?.isHeld == true) {
             runCatching { multicastLock?.release() }
         }

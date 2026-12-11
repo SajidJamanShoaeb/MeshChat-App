@@ -21,6 +21,8 @@ class LocalDatabase {
   final Map<String, String> _memSettings = {};
   final Map<String, PeerContact> _memPeers = {};
   final List<ChatMessage> _memMessages = [];
+  final Map<String, MeshGroup> _memGroups = {};
+  final Map<String, PendingRelayEntry> _memRelayQueue = {};
 
   Future<SharedPreferences?> _getPrefs() async {
     if (_prefs != null) return _prefs;
@@ -48,7 +50,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 3,
+        version: 4,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -109,6 +111,33 @@ class LocalDatabase {
               value TEXT NOT NULL
             )
           ''');
+
+          await db.execute('''
+            CREATE TABLE groups (
+              group_id TEXT NOT NULL,
+              owner_username TEXT NOT NULL,
+              group_name TEXT NOT NULL,
+              creator_username TEXT NOT NULL DEFAULT '',
+              members_json TEXT NOT NULL,
+              last_message_preview TEXT NOT NULL DEFAULT '',
+              last_activity_ms INTEGER NOT NULL,
+              unread_count INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (owner_username, group_id)
+            )
+          ''');
+
+          await db.execute('''
+            CREATE TABLE pending_relay_queue (
+              id TEXT PRIMARY KEY,
+              owner_username TEXT NOT NULL,
+              target_peer_id TEXT NOT NULL,
+              packet_type TEXT NOT NULL,
+              packet_json TEXT NOT NULL,
+              media_local_path TEXT,
+              created_at_ms INTEGER NOT NULL,
+              expires_at_ms INTEGER NOT NULL
+            )
+          ''');
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -129,6 +158,37 @@ class LocalDatabase {
             } catch (_) {}
             try {
               await db.execute("ALTER TABLE peers ADD COLUMN ble_device_id TEXT");
+            } catch (_) {}
+          }
+          if (oldVersion < 4) {
+            try {
+              await db.execute('''
+                CREATE TABLE IF NOT EXISTS groups (
+                  group_id TEXT NOT NULL,
+                  owner_username TEXT NOT NULL,
+                  group_name TEXT NOT NULL,
+                  creator_username TEXT NOT NULL DEFAULT '',
+                  members_json TEXT NOT NULL,
+                  last_message_preview TEXT NOT NULL DEFAULT '',
+                  last_activity_ms INTEGER NOT NULL,
+                  unread_count INTEGER NOT NULL DEFAULT 0,
+                  PRIMARY KEY (owner_username, group_id)
+                )
+              ''');
+            } catch (_) {}
+            try {
+              await db.execute('''
+                CREATE TABLE IF NOT EXISTS pending_relay_queue (
+                  id TEXT PRIMARY KEY,
+                  owner_username TEXT NOT NULL,
+                  target_peer_id TEXT NOT NULL,
+                  packet_type TEXT NOT NULL,
+                  packet_json TEXT NOT NULL,
+                  media_local_path TEXT,
+                  created_at_ms INTEGER NOT NULL,
+                  expires_at_ms INTEGER NOT NULL
+                )
+              ''');
             } catch (_) {}
           }
         },
@@ -769,5 +829,186 @@ class LocalDatabase {
       final thumb = File('$path.thumb.jpg');
       if (await thumb.exists()) await thumb.delete();
     } catch (_) {}
+  }
+
+  Future<List<MeshGroup>> getGroups(String ownerUsername) async {
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'groups',
+              where: 'owner_username = ?',
+              whereArgs: [ownerUsername],
+              orderBy: 'last_activity_ms DESC',
+            )
+            .timeout(_ioTimeout);
+        return rows.map(MeshGroup.fromDb).toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memGroups.values
+        .where((g) => g.ownerUsername == ownerUsername)
+        .toList()
+      ..sort((a, b) => b.lastActivityMs.compareTo(a.lastActivityMs));
+  }
+
+  Future<MeshGroup?> getGroup(String ownerUsername, String groupId) async {
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'groups',
+              where: 'owner_username = ? AND group_id = ?',
+              whereArgs: [ownerUsername, groupId],
+              limit: 1,
+            )
+            .timeout(_ioTimeout);
+        if (rows.isEmpty) return null;
+        return MeshGroup.fromDb(rows.first);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memGroups['$ownerUsername:$groupId'];
+  }
+
+  Future<void> upsertGroup(MeshGroup group) async {
+    _memGroups['${group.ownerUsername}:${group.groupId}'] = group;
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .insert(
+              'groups',
+              group.toDb(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            )
+            .timeout(_ioTimeout);
+        return;
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> clearGroupUnread(String ownerUsername, String groupId) async {
+    final key = '$ownerUsername:$groupId';
+    final mg = _memGroups[key];
+    if (mg != null) {
+      _memGroups[key] = mg.copyWith(unreadCount: 0);
+    }
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .update(
+              'groups',
+              {'unread_count': 0},
+              where: 'owner_username = ? AND group_id = ?',
+              whereArgs: [ownerUsername, groupId],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> deleteGroupAndChat({
+    required String ownerUsername,
+    required String groupId,
+  }) async {
+    await clearChatMessages(
+      ownerUsername: ownerUsername,
+      peerUsername: 'group:$groupId',
+    );
+    _memGroups.remove('$ownerUsername:$groupId');
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'groups',
+              where: 'owner_username = ? AND group_id = ?',
+              whereArgs: [ownerUsername, groupId],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> enqueuePendingRelay(PendingRelayEntry entry) async {
+    _memRelayQueue[entry.id] = entry;
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .insert(
+              'pending_relay_queue',
+              entry.toDb(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<List<PendingRelayEntry>> getPendingRelayQueue(
+    String ownerUsername,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _memRelayQueue.removeWhere((_, e) => e.expiresAtMs < now);
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'pending_relay_queue',
+              where: 'expires_at_ms < ?',
+              whereArgs: [now],
+            )
+            .timeout(_ioTimeout);
+        final rows = await db
+            .query(
+              'pending_relay_queue',
+              where: 'owner_username = ?',
+              whereArgs: [ownerUsername],
+              orderBy: 'created_at_ms ASC',
+            )
+            .timeout(_ioTimeout);
+        return rows.map(PendingRelayEntry.fromDb).toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memRelayQueue.values
+        .where((e) => e.ownerUsername == ownerUsername && !e.isExpired)
+        .toList()
+      ..sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
+  }
+
+  Future<void> removePendingRelay(String id) async {
+    _memRelayQueue.remove(id);
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'pending_relay_queue',
+              where: 'id = ?',
+              whereArgs: [id],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
   }
 }
