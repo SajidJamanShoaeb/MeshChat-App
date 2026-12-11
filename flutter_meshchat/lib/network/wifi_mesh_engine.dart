@@ -5,11 +5,13 @@ import 'dart:typed_data';
 import 'package:bonsoir/bonsoir.dart';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
+import 'package:wifi_iot/wifi_iot.dart';
 
 import '../core/crypto/crypto_service.dart';
 import '../core/db/local_database.dart';
 import '../core/media/image_compression_service.dart';
 import '../models/mesh_models.dart';
+import '../services/ble_mesh_service.dart';
 import 'mesh_router.dart';
 import 'platform_bridge.dart';
 import 'voice_call_engine.dart';
@@ -35,6 +37,7 @@ class WifiMeshEngine extends ChangeNotifier {
   final LocalDatabase db;
   final VoiceCallEngine voiceCallEngine;
   final MeshRouter _router = MeshRouter();
+  late final BleMeshService _bleService;
 
   ServerSocket? _serverSocket;
   RawDatagramSocket? _udpSocket;
@@ -52,14 +55,24 @@ class WifiMeshEngine extends ChangeNotifier {
   String? _activeChatPeerId;
   bool _isRunning = false;
   bool _isAppForeground = true;
+  bool _hotspotTaskRunning = false;
   int _packetsRelayed = 0;
   String? _localIp;
-  String _statusBanner = 'Wi-Fi Mesh Idle';
+  String _statusBanner = 'Wi-Fi + BLE Mesh Idle';
 
   Function(String peerUsername)? onMessagesUpdated;
   Function()? onPeersUpdated;
 
-  WifiMeshEngine({required this.db, required this.voiceCallEngine});
+  WifiMeshEngine({required this.db, required this.voiceCallEngine}) {
+    _bleService = BleMeshService(
+      onTelemetry: (msg) {
+        _appendEvent(msg);
+        notifyListeners();
+      },
+      onPeerDiscovered: _onBlePeerDiscovered,
+      onFrameReceived: _onBleFrameReceived,
+    );
+  }
 
   bool get isRunning => _isRunning;
   int get packetsRelayed => _packetsRelayed;
@@ -125,12 +138,19 @@ class WifiMeshEngine extends ChangeNotifier {
     _isRunning = true;
     _localIp = await _findLocalWifiIp();
     _statusBanner = Platform.isAndroid
-        ? 'Android Wi-Fi Direct + mDNS Mesh Active'
-        : 'Desktop Wi-Fi mDNS + UDP Multicast Mesh Active';
+        ? 'Android Wi-Fi Direct + BLE GATT Mesh Active'
+        : 'Desktop BLE GATT + Wi-Fi mDNS Mesh Active';
 
     await _startTcpServer();
     await _startUdpBeaconListener();
     await _startMdns(account);
+    unawaited(
+      _bleService.start(
+        username: account.username,
+        displayName: account.displayName,
+        publicKeyBase64: account.publicKeyBase64,
+      ),
+    );
 
     if (Platform.isAndroid) {
       await PlatformBridge.acquireMulticastLock();
@@ -165,6 +185,7 @@ class WifiMeshEngine extends ChangeNotifier {
     _beaconTimer = null;
     await _p2pEventSub?.cancel();
     _p2pEventSub = null;
+    await _bleService.stop();
 
     try {
       await _bonsoirBroadcast?.stop();
@@ -206,27 +227,302 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     _isRunning = false;
-    _statusBanner = 'Wi-Fi Mesh Stopped';
+    _statusBanner = 'Wi-Fi + BLE Mesh Stopped';
     notifyListeners();
   }
 
   Future<void> manualScanBurst() async {
-    if (_account == null) return;
+    final self = _account;
+    if (self == null) return;
     _localIp = await _findLocalWifiIp();
+    _appendEvent('Manual scan triggered (BLE + Wi-Fi Direct / mDNS / Hotspot)');
+    notifyListeners();
+
+    unawaited(
+      _bleService.start(
+        username: self.username,
+        displayName: self.displayName,
+        publicKeyBase64: self.publicKeyBase64,
+      ),
+    );
     await _sendUdpPresenceBeacon();
-    if (Platform.isAndroid) {
+
+    if (Platform.isLinux) {
+      unawaited(_startLinuxHotspotWithTelemetry());
+    } else if (Platform.isAndroid) {
       await PlatformBridge.discoverDnsSd();
+      unawaited(_scanAndAutoConnectMeshHotspot());
     }
-    _appendEvent('Manual Wi-Fi Direct DNS-SD + mDNS scan triggered');
     notifyListeners();
   }
 
+  Future<void> _startLinuxHotspotWithTelemetry() async {
+    if (_hotspotTaskRunning) return;
+    _hotspotTaskRunning = true;
+    try {
+      _appendEvent(
+        'Hotspot status: Starting MeshChat-Node Wi-Fi hotspot (nmcli)...',
+      );
+      notifyListeners();
+
+      const args = [
+        'device',
+        'wifi',
+        'hotspot',
+        'ifname',
+        'wlan0',
+        'ssid',
+        'MeshChat-Node',
+        'password',
+        'meshchat1234',
+      ];
+      var result = await Process.run('nmcli', args)
+          .timeout(const Duration(seconds: 12));
+      var out = '${result.stdout}\n${result.stderr}'.trim();
+
+      if (result.exitCode != 0 &&
+          (out.toLowerCase().contains('not authorized') ||
+              out.toLowerCase().contains('permission') ||
+              out.toLowerCase().contains('insufficient') ||
+              out.toLowerCase().contains('root'))) {
+        _appendEvent('Hotspot status: Requesting elevation via pkexec...');
+        notifyListeners();
+        result = await Process.run('pkexec', ['nmcli', ...args])
+            .timeout(const Duration(seconds: 25));
+        out = '${result.stdout}\n${result.stderr}'.trim();
+      }
+
+      if (result.exitCode == 0) {
+        _localIp = await _findLocalWifiIp();
+        _appendEvent(
+          'Hotspot status: Active (MeshChat-Node) ${out.isEmpty ? "" : "• $out"}',
+        );
+        await _sendUdpPresenceBeacon();
+      } else {
+        _appendEvent(
+          'Hotspot status: Failed (exit ${result.exitCode}) ${out.isEmpty ? "No wlan0 adapter" : "• $out"}',
+        );
+      }
+    } catch (e) {
+      _appendEvent('Hotspot status: Error ($e)');
+    } finally {
+      _hotspotTaskRunning = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _scanAndAutoConnectMeshHotspot() async {
+    if (_hotspotTaskRunning) return;
+    _hotspotTaskRunning = true;
+    try {
+      final ssids = await PlatformBridge.scanWifiSsids();
+      final matches =
+          ssids.where((s) => s.startsWith('MeshChat-Node')).toList();
+      if (matches.isEmpty) {
+        _appendEvent(
+          'Hotspot status: Scanned ${ssids.length} Wi-Fi SSIDs (no MeshChat-Node* found)',
+        );
+        notifyListeners();
+        return;
+      }
+
+      final targetSsid = matches.first;
+      String? currentSsid;
+      try {
+        currentSsid = (await WiFiForIoTPlugin.getSSID())?.replaceAll('"', '');
+      } catch (_) {}
+
+      if (currentSsid == targetSsid) {
+        _appendEvent('Hotspot status: Already connected to $targetSsid');
+        notifyListeners();
+        return;
+      }
+
+      _appendEvent(
+        'Hotspot status: Found $targetSsid — auto-connecting via wifi_iot...',
+      );
+      notifyListeners();
+
+      final ok = await WiFiForIoTPlugin.findAndConnect(
+        targetSsid,
+        password: 'meshchat1234',
+        joinOnce: true,
+        withInternet: false,
+      ).timeout(const Duration(seconds: 12), onTimeout: () => false);
+
+      if (ok) {
+        try {
+          await WiFiForIoTPlugin.forceWifiUsage(true);
+        } catch (_) {}
+        _localIp = await _findLocalWifiIp();
+        _appendEvent('Hotspot status: Connected to $targetSsid ($_localIp)');
+        await _sendUdpPresenceBeacon();
+      } else {
+        _appendEvent('Hotspot status: Could not auto-connect to $targetSsid');
+      }
+    } catch (e) {
+      _appendEvent('Hotspot status: Android Wi-Fi scan error ($e)');
+    } finally {
+      _hotspotTaskRunning = false;
+      notifyListeners();
+    }
+  }
+
   Future<void> connectToDiscoveredPeer(String address, {int port = meshTcpPort}) async {
-    if (address.contains('.') && address.split('.').length == 4) {
+    if (address.startsWith('ble:')) {
+      final deviceId = address.substring(4);
+      await _bleService.connectAndHandshake(deviceId);
+    } else if (address.contains('.') && address.split('.').length == 4) {
       await _connectTcp(address, port);
     } else if (Platform.isAndroid) {
       await PlatformBridge.connectP2pPeer(address);
       _appendEvent('Initiated Wi-Fi Direct P2P group ($address)');
+    }
+  }
+
+  Future<void> _onBlePeerDiscovered(BleDiscoveredPeer peer) async {
+    final self = _account;
+    if (self == null || peer.username == self.username) return;
+    final key = 'ble:${peer.deviceId}';
+    _discoveredPeers[key] = DiscoveredServicePeer(
+      address: key,
+      username: peer.username,
+      displayName: peer.displayName,
+      keyFingerprint: '',
+      transportLabel: 'Bluetooth LE GATT',
+      tcpPort: 0,
+      lastSeenMs: peer.lastSeen.millisecondsSinceEpoch,
+    );
+    await _upsertPeerReachability(
+      username: peer.username,
+      displayName: peer.displayName,
+      publicKey: '',
+      reachability: PeerReachability.directWifi,
+      hopCount: 1,
+      deviceAddress: key,
+    );
+    notifyListeners();
+  }
+
+  Future<void> _onBleFrameReceived(BleIncomingFrame frame) async {
+    final self = _account;
+    if (self == null) return;
+    final json = frame.json;
+    final type = json['t'] as String? ?? '';
+    final senderId = (json['u'] as String? ?? '').trim().toLowerCase();
+    if (senderId.isEmpty || senderId == self.username) return;
+
+    _bleService.bindUsernameToDevice(senderId, frame.deviceId);
+    final senderName = (json['n'] as String? ?? senderId).trim();
+    final bleAddr = 'ble:${frame.deviceId}';
+
+    if (type == 'hello') {
+      final pubKey = json['k'] as String? ?? '';
+      _discoveredPeers[bleAddr] = DiscoveredServicePeer(
+        address: bleAddr,
+        username: senderId,
+        displayName: senderName,
+        keyFingerprint: '',
+        transportLabel: 'Bluetooth LE GATT',
+        tcpPort: 0,
+        lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      await _upsertPeerReachability(
+        username: senderId,
+        displayName: senderName,
+        publicKey: pubKey,
+        reachability: PeerReachability.directWifi,
+        hopCount: 1,
+        deviceAddress: bleAddr,
+      );
+      _appendEvent('BLE Handshake synced @$senderId ($senderName)');
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'ack') {
+      final msgId = json['id'] as String? ?? '';
+      if (msgId.isNotEmpty) {
+        await db.updateMessageDelivery(
+          messageId: msgId,
+          status: DeliveryStatus.delivered,
+          hopCount: 1,
+          viaPath: 'BLE GATT',
+        );
+        onMessagesUpdated?.call(senderId);
+        _appendEvent('BLE Delivery ACK from @$senderId');
+        notifyListeners();
+      }
+      return;
+    }
+
+    if (type == 'msg') {
+      final msgId = json['id'] as String? ?? const Uuid().v4();
+      final ts = json['ts'] as int? ?? DateTime.now().millisecondsSinceEpoch;
+      var body = json['b'] as String? ?? '';
+      final isEnc = json['enc'] as bool? ?? false;
+      final senderPubKey = json['k'] as String? ?? '';
+      final iv = json['iv'] as String? ?? '';
+
+      if (isEnc && senderPubKey.isNotEmpty && iv.isNotEmpty) {
+        try {
+          body = await CryptoService.decryptFromPeer(
+            cipherTextBase64: body,
+            ivBase64: iv,
+            receiverPrivateKeyJson: self.privateKeyJson,
+            senderPublicKeyBase64: senderPubKey,
+          );
+        } catch (_) {}
+      }
+
+      final msg = ChatMessage(
+        id: msgId,
+        ownerUsername: self.username,
+        peerUsername: senderId,
+        senderId: senderId,
+        receiverId: self.username,
+        content: body,
+        kind: MessageKind.text,
+        timestamp: ts,
+        isOutgoing: false,
+        status: DeliveryStatus.delivered,
+        hopCount: 1,
+        viaPath: 'BLE GATT',
+      );
+      await db.insertMessage(msg);
+
+      final existingPeer = await db.getPeer(self.username, senderId);
+      final unread = _activeChatPeerId == senderId
+          ? 0
+          : (existingPeer?.unreadCount ?? 0) + 1;
+
+      await db.upsertPeer(
+        PeerContact(
+          ownerUsername: self.username,
+          username: senderId,
+          displayName: senderName,
+          publicKeyBase64: senderPubKey.isNotEmpty
+              ? senderPubKey
+              : (existingPeer?.publicKeyBase64 ?? ''),
+          isFriend: true,
+          reachability: PeerReachability.directWifi,
+          hopCount: 1,
+          deviceAddress: bleAddr,
+          lastMessagePreview: body,
+          lastSeenMs: ts,
+          unreadCount: unread,
+        ),
+      );
+      onMessagesUpdated?.call(senderId);
+      onPeersUpdated?.call();
+      _appendEvent('BLE Message received from @$senderId');
+
+      await _bleService.sendJsonFrame(frame.deviceId, {
+        't': 'ack',
+        'id': msgId,
+        'u': self.username,
+      });
+      notifyListeners();
     }
   }
 
@@ -778,22 +1074,68 @@ class WifiMeshEngine extends ChangeNotifier {
     onMessagesUpdated?.call(targetPeerId);
     onPeersUpdated?.call();
 
-    if (targetPubKey.isEmpty) return;
     final links = _router.resolveOutboundLinks(targetPeerId: targetPeerId);
-    if (links.isEmpty) return;
+    if (links.isNotEmpty && targetPubKey.isNotEmpty) {
+      await _transmitPacket(
+        self: self,
+        targetPeerId: targetPeerId,
+        targetPubKey: targetPubKey,
+        messageId: id,
+        type: kind == MessageKind.image ? MeshPacketType.image : MeshPacketType.text,
+        rawPayload: rawPayload,
+        timestamp: now,
+        links: links,
+        viaPath: route?.viaNodeName ?? '',
+        hopCount: route?.hopCount ?? 1,
+      );
+      return;
+    }
 
-    await _transmitPacket(
-      self: self,
-      targetPeerId: targetPeerId,
-      targetPubKey: targetPubKey,
-      messageId: id,
-      type: kind == MessageKind.image ? MeshPacketType.image : MeshPacketType.text,
-      rawPayload: rawPayload,
-      timestamp: now,
-      links: links,
-      viaPath: route?.viaNodeName ?? '',
-      hopCount: route?.hopCount ?? 1,
-    );
+    // Fallback: Direct BLE GATT Chat when no Wi-Fi router / TCP link is active
+    final bleDeviceId = _bleService.deviceIdForUsername(targetPeerId) ??
+        (peer?.deviceAddress?.startsWith('ble:') == true
+            ? peer!.deviceAddress!.substring(4)
+            : null);
+    if (bleDeviceId != null && kind == MessageKind.text) {
+      var payloadBody = rawPayload;
+      var iv = '';
+      var isEnc = false;
+      if (targetPubKey.isNotEmpty) {
+        try {
+          final enc = await CryptoService.encryptForPeer(
+            plaintext: rawPayload,
+            senderPrivateKeyJson: self.privateKeyJson,
+            receiverPublicKeyBase64: targetPubKey,
+          );
+          payloadBody = enc.cipherTextBase64;
+          iv = enc.ivBase64;
+          isEnc = true;
+        } catch (_) {}
+      }
+
+      final sent = await _bleService.sendJsonFrame(bleDeviceId, {
+        't': 'msg',
+        'id': id,
+        'u': self.username,
+        'n': self.displayName,
+        'k': self.publicKeyBase64,
+        'b': payloadBody,
+        'iv': iv,
+        'enc': isEnc,
+        'ts': now,
+      });
+      if (sent) {
+        await db.updateMessageDelivery(
+          messageId: id,
+          status: DeliveryStatus.sent,
+          hopCount: 1,
+          viaPath: 'BLE GATT',
+        );
+        onMessagesUpdated?.call(targetPeerId);
+        _appendEvent('BLE Message sent to @$targetPeerId');
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> _transmitPacket({

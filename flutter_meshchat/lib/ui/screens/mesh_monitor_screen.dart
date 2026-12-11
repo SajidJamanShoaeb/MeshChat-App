@@ -55,22 +55,28 @@ class MeshMonitorScreen extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 14),
-        Text('Discovered Pre-Connect Wi-Fi Nodes', style: theme.textTheme.titleSmall),
+        Text('Discovered Nodes (BLE GATT & Wi-Fi)', style: theme.textTheme.titleSmall),
         const SizedBox(height: 8),
         if (discovered.isEmpty)
           const Card(
             child: ListTile(
               leading: Icon(Icons.wifi_find),
-              title: Text('Scanning DNS-SD, mDNS (_meshchat._tcp) & Hotspot UDP...'),
+              title: Text('Scanning BLE GATT, DNS-SD, mDNS & Hotspot UDP...'),
             ),
           )
         else
           ...discovered.map(
             (d) => Card(
               child: ListTile(
-                leading: const Icon(Icons.wifi),
+                leading: Icon(
+                  d.address.startsWith('ble:') ? Icons.bluetooth : Icons.wifi,
+                ),
                 title: Text('${d.displayName} (@${d.username})'),
-                subtitle: Text('${d.transportLabel} • ${d.address}:${d.tcpPort}'),
+                subtitle: Text(
+                  d.address.startsWith('ble:')
+                      ? '${d.transportLabel} • ${d.address.substring(4)}'
+                      : '${d.transportLabel} • ${d.address}:${d.tcpPort}',
+                ),
                 trailing: FilledButton.tonal(
                   onPressed: () =>
                       engine.connectToDiscoveredPeer(d.address, port: d.tcpPort),
@@ -97,7 +103,7 @@ class MeshMonitorScreen extends StatelessWidget {
                 title: Text('${r.displayName} (@${r.peerId})'),
                 subtitle: Text(
                   r.isDirect
-                      ? 'Direct Wi-Fi Link • 1 hop'
+                      ? 'Direct Link • 1 hop'
                       : 'Mesh Relay via ${r.viaNodeName ?? "node"} • ${r.hopCount} hops',
                 ),
               ),
@@ -114,7 +120,7 @@ class MeshMonitorScreen extends StatelessWidget {
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: engine.recentEvents
-                        .take(15)
+                        .take(25)
                         .map(
                           (e) => Padding(
                             padding: const EdgeInsets.symmetric(vertical: 2),

@@ -182,6 +182,9 @@ class MainActivity : FlutterActivity() {
                     "ensureBluetoothEnabled" -> {
                         ensureBluetoothEnabled(result)
                     }
+                    "scanWifiSsids" -> {
+                        result.success(scanNearbyWifiSsids())
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -623,6 +626,26 @@ class MainActivity : FlutterActivity() {
             pendingBluetoothResult = null
             res?.success(isBluetoothServiceEnabled())
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun scanNearbyWifiSsids(): List<String> {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return emptyList()
+        runCatching {
+            @Suppress("DEPRECATION")
+            wm.startScan()
+        }
+        val list = runCatching { wm.scanResults }.getOrNull() ?: return emptyList()
+        return list.mapNotNull { sr ->
+            @Suppress("DEPRECATION")
+            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                sr.wifiSsid?.toString()?.trim('"')
+            } else {
+                sr.SSID
+            }
+            raw?.takeIf { it.isNotBlank() }
+        }.distinct()
     }
 
     @Suppress("DEPRECATION")

@@ -77,6 +77,18 @@ class PlatformBridge {
     return gpsOk && wifiOk;
   }
 
+  static Future<List<String>> scanWifiSsids() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final list = await _wifiChannel
+          .invokeMethod<List<dynamic>>('scanWifiSsids')
+          .timeout(const Duration(seconds: 4));
+      return list?.whereType<String>().toList() ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
   static Future<void> _safeInvoke(MethodChannel ch, String method, [Map<String, dynamic>? args]) async {
     try {
       await ch.invokeMethod(method, args).timeout(const Duration(seconds: 2));

@@ -211,7 +211,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
             child: Text(
-              'Nearby Active Wi-Fi Users (Pre-Connect)',
+              'Nearby Active Wi-Fi & BLE Nodes',
               style: theme.textTheme.labelLarge,
             ),
           ),
@@ -220,7 +220,11 @@ class _ChatsAndFriendsPane extends StatelessWidget {
               child: ListTile(
                 leading: CircleAvatar(
                   backgroundColor: theme.colorScheme.secondaryContainer,
-                  child: const Icon(Icons.wifi),
+                  child: Icon(
+                    d.address.startsWith('ble:')
+                        ? Icons.bluetooth
+                        : Icons.wifi,
+                  ),
                 ),
                 title: Text('${d.displayName} (@${d.username})'),
                 subtitle: Text(d.transportLabel),

@@ -1,0 +1,418 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:ble_peripheral/ble_peripheral.dart' as ble_p;
+import 'package:flutter/foundation.dart';
+import 'package:universal_ble/universal_ble.dart';
+
+class BleDiscoveredPeer {
+  final String deviceId;
+  final String username;
+  final String displayName;
+  final int rssi;
+  final DateTime lastSeen;
+
+  const BleDiscoveredPeer({
+    required this.deviceId,
+    required this.username,
+    required this.displayName,
+    required this.rssi,
+    required this.lastSeen,
+  });
+}
+
+class BleIncomingFrame {
+  final String deviceId;
+  final Map<String, dynamic> json;
+
+  const BleIncomingFrame({required this.deviceId, required this.json});
+}
+
+/// Cross-platform Bluetooth Low Energy beacon & GATT chat bridge for Android, Windows, and Linux.
+///
+/// Uses valid 128-bit hex UUID `6d657368-0000-1000-8000-00805f9b34fb` (`6d657368` = ASCII "mesh")
+/// because non-hex characters like `'m','e','s','h'` throw IllegalArgumentException in Android/BlueZ/WinRT.
+class BleMeshService {
+  static const String bleServiceUuid = '6d657368-0000-1000-8000-00805f9b34fb';
+  static const String bleCharUuid = '6d657368-0001-1000-8000-00805f9b34fb';
+  static const int meshCompanyId = 0x4D43; // "MC"
+
+  final void Function(String message)? onTelemetry;
+  final void Function(BleDiscoveredPeer peer)? onPeerDiscovered;
+  final void Function(BleIncomingFrame frame)? onFrameReceived;
+
+  BleMeshService({
+    this.onTelemetry,
+    this.onPeerDiscovered,
+    this.onFrameReceived,
+  });
+
+  StreamSubscription<BleDevice>? _scanSub;
+  final Map<String, BleDiscoveredPeer> _peersByDeviceId = {};
+  final Map<String, String> _deviceIdByUsername = {};
+  final Map<String, StreamSubscription<Uint8List>> _notifySubs = {};
+  final Map<String, StringBuffer> _rxBuffers = {};
+  final Set<String> _connectedCentralIds = {};
+
+  bool _peripheralInitialized = false;
+  bool _advertising = false;
+  bool _scanning = false;
+  String _selfUsername = '';
+  String _selfDisplayName = '';
+  String _selfPublicKey = '';
+
+  bool get isScanning => _scanning;
+  bool get isAdvertising => _advertising;
+
+  String? deviceIdForUsername(String username) =>
+      _deviceIdByUsername[username.toLowerCase()];
+
+  void bindUsernameToDevice(String username, String deviceId) {
+    if (username.isEmpty || deviceId.isEmpty) return;
+    _deviceIdByUsername[username.toLowerCase()] = deviceId;
+  }
+
+  Future<void> start({
+    required String username,
+    required String displayName,
+    required String publicKeyBase64,
+  }) async {
+    _selfUsername = username;
+    _selfDisplayName = displayName;
+    _selfPublicKey = publicKeyBase64;
+
+    await startAdvertising();
+    await startScan();
+  }
+
+  Future<void> stop() async {
+    await stopScan();
+    await stopAdvertising();
+    for (final sub in _notifySubs.values) {
+      await sub.cancel();
+    }
+    _notifySubs.clear();
+    for (final id in _connectedCentralIds.toList()) {
+      try {
+        await UniversalBle.disconnect(id);
+      } catch (_) {}
+    }
+    _connectedCentralIds.clear();
+    _rxBuffers.clear();
+    _peersByDeviceId.clear();
+    _deviceIdByUsername.clear();
+  }
+
+  Future<void> startAdvertising() async {
+    if (_selfUsername.isEmpty || _advertising) return;
+    final cleanTag = _selfUsername.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    final localName =
+        'MC_${cleanTag.length > 18 ? cleanTag.substring(0, 18) : cleanTag}';
+
+    if (Platform.isLinux) {
+      await _startLinuxBluetoothCtlAdvertise(localName);
+      return;
+    }
+
+    if (!Platform.isAndroid && !Platform.isWindows && !Platform.isMacOS && !Platform.isIOS) {
+      return;
+    }
+
+    try {
+      if (!_peripheralInitialized) {
+        await ble_p.BlePeripheral.initialize();
+        ble_p.BlePeripheral.setAdvertisingStatusUpdateCallback(
+          (bool advertising, String? error) {
+            _advertising = advertising;
+            if (error != null && error.isNotEmpty) {
+              onTelemetry?.call('BLE Advertise warning: $error');
+            } else if (advertising) {
+              onTelemetry?.call('BLE Advertising active ($localName • $bleServiceUuid)');
+            }
+          },
+        );
+        ble_p.BlePeripheral.setWriteRequestCallback(
+          (deviceId, characteristicId, offset, value) {
+            if (value != null && value.isNotEmpty) {
+              _ingestChunk(deviceId, value);
+            }
+            return null;
+          },
+        );
+        await ble_p.BlePeripheral.addService(
+          ble_p.BleService(
+            uuid: bleServiceUuid,
+            primary: true,
+            characteristics: [
+              ble_p.BleCharacteristic(
+                uuid: bleCharUuid,
+                properties: [
+                  ble_p.CharacteristicProperties.read.index,
+                  ble_p.CharacteristicProperties.write.index,
+                  ble_p.CharacteristicProperties.notify.index,
+                ],
+                permissions: [
+                  ble_p.AttributePermissions.readable.index,
+                  ble_p.AttributePermissions.writeable.index,
+                ],
+                value: utf8.encode(localName),
+              ),
+            ],
+          ),
+        );
+        _peripheralInitialized = true;
+      }
+
+      await ble_p.BlePeripheral.startAdvertising(
+        services: [bleServiceUuid],
+        localName: localName,
+      );
+      _advertising = true;
+      onTelemetry?.call('BLE GATT Server ready ($localName)');
+    } catch (e) {
+      onTelemetry?.call('BLE Advertise fallback: $e');
+    }
+  }
+
+  Future<void> stopAdvertising() async {
+    if (!_advertising) return;
+    _advertising = false;
+    if (Platform.isLinux) {
+      try {
+        await Process.run('bluetoothctl', ['advertise', 'off'])
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      return;
+    }
+    try {
+      await ble_p.BlePeripheral.stopAdvertising();
+    } catch (_) {}
+  }
+
+  Future<void> _startLinuxBluetoothCtlAdvertise(String localName) async {
+    try {
+      await Process.run('bluetoothctl', ['power', 'on'])
+          .timeout(const Duration(seconds: 2));
+      await Process.run('bluetoothctl', ['system-alias', localName])
+          .timeout(const Duration(seconds: 2));
+      await Process.run('bluetoothctl', ['discoverable', 'on'])
+          .timeout(const Duration(seconds: 2));
+      final res = await Process.run('bluetoothctl', ['advertise', 'on'])
+          .timeout(const Duration(seconds: 2));
+      _advertising = res.exitCode == 0;
+      onTelemetry?.call(
+        'BLE Linux Advertise ($localName): exit=${res.exitCode} ${res.stdout.toString().trim()}',
+      );
+    } catch (e) {
+      onTelemetry?.call('BLE Linux Advertise skipped: $e');
+    }
+  }
+
+  Future<void> startScan() async {
+    try {
+      final state = await UniversalBle.getBluetoothAvailabilityState()
+          .timeout(const Duration(seconds: 3));
+      if (state != AvailabilityState.poweredOn) {
+        _scanning = false;
+        onTelemetry?.call('BLE Scan waiting: Bluetooth adapter is ${state.name}');
+        return;
+      }
+
+      await _scanSub?.cancel();
+      _scanSub = UniversalBle.scanStream.listen(
+        _handleScanResult,
+        onError: (Object e) {
+          onTelemetry?.call('BLE Scan stream error: $e');
+        },
+      );
+
+      // Unfiltered cross-platform scan filtered in Dart so Android, Windows, and Linux
+      // all spot MeshChat Service UUIDs, MC_* names, and manufacturer tags reliably.
+      await UniversalBle.startScan();
+      _scanning = true;
+      onTelemetry?.call('BLE Scan started ($bleServiceUuid)');
+    } catch (e) {
+      _scanning = false;
+      onTelemetry?.call('BLE Scan unavailable: $e');
+    }
+  }
+
+  Future<void> stopScan() async {
+    _scanning = false;
+    await _scanSub?.cancel();
+    _scanSub = null;
+    try {
+      await UniversalBle.stopScan();
+    } catch (_) {}
+  }
+
+  void _handleScanResult(BleDevice device) {
+    final name = (device.name ?? '').trim();
+    final hasService = device.services.any((s) {
+      final low = s.toLowerCase();
+      return low == bleServiceUuid ||
+          low.contains('6d657368') ||
+          low.contains('0000mesh');
+    });
+    final hasMcName = name.startsWith('MC_') || name.startsWith('MeshChat');
+    final hasManuf =
+        device.manufacturerDataList.any((m) => m.companyId == meshCompanyId);
+
+    if (!hasService && !hasMcName && !hasManuf) return;
+
+    var peerUser = '';
+    if (name.startsWith('MC_')) {
+      peerUser = name.substring(3).trim().toLowerCase();
+    } else if (name.startsWith('MeshChat:')) {
+      peerUser = name.substring(9).trim().toLowerCase();
+    } else {
+      for (final m in device.manufacturerDataList) {
+        if (m.companyId == meshCompanyId && m.payload.isNotEmpty) {
+          peerUser = utf8
+              .decode(m.payload, allowMalformed: true)
+              .trim()
+              .toLowerCase();
+          break;
+        }
+      }
+    }
+
+    if (peerUser.isEmpty) {
+      peerUser = 'ble_${device.deviceId.replaceAll(':', '').toLowerCase()}';
+    }
+    if (peerUser == _selfUsername.toLowerCase()) return;
+
+    final isFirstSpot = !_peersByDeviceId.containsKey(device.deviceId);
+    final peer = BleDiscoveredPeer(
+      deviceId: device.deviceId,
+      username: peerUser,
+      displayName: peerUser,
+      rssi: device.rssi ?? -65,
+      lastSeen: DateTime.now(),
+    );
+    _peersByDeviceId[device.deviceId] = peer;
+    _deviceIdByUsername[peerUser] = device.deviceId;
+
+    if (isFirstSpot) {
+      onTelemetry?.call(
+        'BLE Peer found: @$peerUser (${device.deviceId}, RSSI ${peer.rssi})',
+      );
+    }
+    onPeerDiscovered?.call(peer);
+  }
+
+  Future<bool> connectAndHandshake(String deviceId) async {
+    try {
+      if (!_connectedCentralIds.contains(deviceId)) {
+        await UniversalBle.connect(deviceId).timeout(const Duration(seconds: 8));
+        _connectedCentralIds.add(deviceId);
+        final services = await UniversalBle.discoverServices(deviceId)
+            .timeout(const Duration(seconds: 8));
+        final hasMeshChar = services.any(
+          (s) =>
+              s.uuid.toLowerCase() == bleServiceUuid &&
+              s.characteristics.any((c) => c.uuid.toLowerCase() == bleCharUuid),
+        );
+
+        if (hasMeshChar && !_notifySubs.containsKey(deviceId)) {
+          await UniversalBle.subscribeNotifications(
+            deviceId,
+            bleServiceUuid,
+            bleCharUuid,
+          );
+          _notifySubs[deviceId] = UniversalBle.characteristicValueStream(
+            deviceId,
+            bleCharUuid,
+            serviceId: bleServiceUuid,
+          ).listen(
+            (bytes) => _ingestChunk(deviceId, bytes),
+            onError: (_) {},
+          );
+        }
+        onTelemetry?.call('BLE GATT connected to $deviceId');
+      }
+
+      if (_selfUsername.isNotEmpty) {
+        await sendJsonFrame(deviceId, {
+          't': 'hello',
+          'u': _selfUsername,
+          'n': _selfDisplayName,
+          'k': _selfPublicKey,
+        });
+      }
+      return true;
+    } catch (e) {
+      _connectedCentralIds.remove(deviceId);
+      onTelemetry?.call('BLE GATT connect failed ($deviceId): $e');
+      return false;
+    }
+  }
+
+  Future<bool> sendJsonFrame(String deviceId, Map<String, dynamic> payload) async {
+    final encoded = utf8.encode('${jsonEncode(payload)}\n');
+    const chunkSize = 160;
+
+    // Try Central write first if connected or connectable
+    try {
+      if (!_connectedCentralIds.contains(deviceId)) {
+        await connectAndHandshake(deviceId);
+      }
+      if (_connectedCentralIds.contains(deviceId)) {
+        for (var i = 0; i < encoded.length; i += chunkSize) {
+          final end =
+              (i + chunkSize < encoded.length) ? i + chunkSize : encoded.length;
+          await UniversalBle.write(
+            deviceId,
+            bleServiceUuid,
+            bleCharUuid,
+            Uint8List.fromList(encoded.sublist(i, end)),
+            withoutResponse: false,
+          ).timeout(const Duration(seconds: 5));
+        }
+        return true;
+      }
+    } catch (e) {
+      debugPrint('BLE Central write fallback to peripheral notify: $e');
+    }
+
+    // Fallback: Peripheral GATT Notify push (Android/Windows GATT Server)
+    if (!Platform.isLinux && _advertising) {
+      try {
+        for (var i = 0; i < encoded.length; i += chunkSize) {
+          final end =
+              (i + chunkSize < encoded.length) ? i + chunkSize : encoded.length;
+          await ble_p.BlePeripheral.updateCharacteristic(
+            characteristicId: bleCharUuid,
+            value: Uint8List.fromList(encoded.sublist(i, end)),
+            deviceId: deviceId,
+          );
+        }
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  void _ingestChunk(String deviceId, Uint8List bytes) {
+    final text = utf8.decode(bytes, allowMalformed: true);
+    final buf = _rxBuffers.putIfAbsent(deviceId, () => StringBuffer());
+    buf.write(text);
+
+    var accumulated = buf.toString();
+    while (accumulated.contains('\n')) {
+      final idx = accumulated.indexOf('\n');
+      final line = accumulated.substring(0, idx).trim();
+      accumulated = accumulated.substring(idx + 1);
+      if (line.isNotEmpty) {
+        try {
+          final map = jsonDecode(line) as Map<String, dynamic>;
+          onFrameReceived?.call(BleIncomingFrame(deviceId: deviceId, json: map));
+        } catch (_) {}
+      }
+    }
+    buf
+      ..clear()
+      ..write(accumulated);
+  }
+}
