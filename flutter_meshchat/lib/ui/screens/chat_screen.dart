@@ -1,14 +1,22 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:intl/intl.dart';
 
+import '../../core/location/offline_location_helper.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/mesh_models.dart';
+import '../../network/platform_bridge.dart';
+import '../../services/media_download_service.dart';
+import '../../services/permission_service.dart';
+import '../../services/voice_note_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/message_widgets.dart';
+import '../widgets/satellite_lock_dialog.dart';
 import '../widgets/user_avatar.dart';
-import '../widgets/video_bubble_player.dart';
+import 'shared_media_screen.dart';
+import 'tactical_radar_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   final AppController controller;
@@ -30,28 +38,153 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   final _msgCtrl = TextEditingController();
+  final _searchCtrl = TextEditingController();
+  final _scrollCtrl = ScrollController();
   final _picker = ImagePicker();
+  final VoiceNoteService _voiceNoteService = VoiceNoteService();
+
+  final Map<String, GlobalKey> _msgKeys = {};
+  final Set<String> _downloadingIds = {};
+
+  ChatMessage? _replyingTo;
+  ChatMessage? _editingMessage;
+  bool _hasTypedText = false;
+  bool _searchVisible = false;
+  String _searchQuery = '';
+  int _activeMatchCursor = 0;
+
+  Timer? _typingIdleTimer;
+  DateTime? _lastTypingSentAt;
+  bool _dragCancellingVoice = false;
+
+  StreamSubscription<double>? _compassSub;
+  double? _compassHeading;
+  Map<String, double>? _myLocation;
+  bool _locationLoaded = false;
 
   bool get _isGroup => widget.group != null;
+  String get _conversationKey =>
+      _isGroup ? widget.group!.peerKey : widget.peer!.username;
+
+  @override
+  void initState() {
+    super.initState();
+    _msgCtrl.addListener(_handleComposerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.peer?.username != widget.peer?.username ||
+        oldWidget.group?.groupId != widget.group?.groupId) {
+      _replyingTo = null;
+      _editingMessage = null;
+      _searchVisible = false;
+      _searchQuery = '';
+      _searchCtrl.clear();
+      _msgKeys.clear();
+    }
+    _ensureCompassAndLocationIfNeeded();
+  }
 
   @override
   void dispose() {
+    _typingIdleTimer?.cancel();
+    _compassSub?.cancel();
+    _msgCtrl.removeListener(_handleComposerChanged);
     _msgCtrl.dispose();
+    _searchCtrl.dispose();
+    _scrollCtrl.dispose();
+    _voiceNoteService.dispose();
     super.dispose();
+  }
+
+  void _ensureCompassAndLocationIfNeeded() {
+    final hasLoc = widget.controller.activeMessages
+        .any((m) => m.kind == MessageKind.location && !m.isDeleted);
+    if (!hasLoc) return;
+
+    if (!_locationLoaded) {
+      _locationLoaded = true;
+      final cached = widget.controller.bestAvailableGps;
+      if (cached != null) {
+        _myLocation = cached.toSimpleMap();
+      }
+      if (widget.controller.settings.offlineGpsEnabled) {
+        unawaited(() async {
+          final loc = await PlatformBridge.getCurrentGpsLocation();
+          if (mounted && loc != null) {
+            setState(() => _myLocation = loc);
+          }
+        }());
+      }
+    }
+    if (_compassSub == null && Platform.isAndroid) {
+      _compassSub = PlatformBridge.compassHeadingStream().listen((deg) {
+        if (!mounted) return;
+        if (_compassHeading == null || (deg - _compassHeading!).abs() >= 3.0) {
+          setState(() => _compassHeading = deg);
+        }
+      });
+    }
+  }
+
+  void _handleComposerChanged() {
+    final hasText = _msgCtrl.text.trim().isNotEmpty;
+    if (hasText != _hasTypedText) {
+      setState(() => _hasTypedText = hasText);
+    }
+    if (_editingMessage != null) return;
+
+    if (hasText) {
+      final now = DateTime.now();
+      if (_lastTypingSentAt == null ||
+          now.difference(_lastTypingSentAt!).inMilliseconds >= 2000) {
+        _lastTypingSentAt = now;
+        unawaited(widget.controller.sendTyping(_conversationKey, true));
+      }
+      _typingIdleTimer?.cancel();
+      _typingIdleTimer = Timer(const Duration(milliseconds: 2500), () {
+        unawaited(widget.controller.sendTyping(_conversationKey, false));
+      });
+    }
+  }
+
+  GlobalKey _keyForMessage(String id) =>
+      _msgKeys.putIfAbsent(id, () => GlobalKey());
+
+  void _scrollToMessage(String id) {
+    final ctx = _msgKeys[id]?.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+        alignment: 0.3,
+      );
+    }
   }
 
   Future<void> _pickAndSendPhoto() async {
     final picked = await _picker.pickImage(source: ImageSource.gallery);
     if (picked == null) return;
+    final reply = _replyingTo;
+    setState(() => _replyingTo = null);
     if (_isGroup) {
       await widget.controller.meshEngine.sendGroupImageMessage(
         widget.group!,
         picked.path,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     } else {
       await widget.controller.meshEngine.sendImageMessage(
         widget.peer!.username,
         picked.path,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     }
   }
@@ -75,23 +208,416 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     if (path == null || path.isEmpty) return;
 
+    final reply = _replyingTo;
+    setState(() => _replyingTo = null);
+
     final err = _isGroup
         ? await widget.controller.meshEngine.sendGroupVideoMessage(
             widget.group!,
             path,
+            replyToId: reply?.id,
+            replyToSender: reply?.senderId,
+            replyToPreview: reply != null ? _previewForReply(reply) : null,
           )
         : await widget.controller.meshEngine.sendVideoMessage(
             widget.peer!.username,
             path,
+            replyToId: reply?.id,
+            replyToSender: reply?.senderId,
+            replyToPreview: reply != null ? _previewForReply(reply) : null,
           );
     if (err != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(err)),
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  Future<void> _pickAndSendFile() async {
+    final res = await FilePicker.platform.pickFiles(type: FileType.any);
+    final path = res?.files.single.path;
+    if (path == null || path.isEmpty) return;
+
+    final reply = _replyingTo;
+    setState(() => _replyingTo = null);
+
+    final err = _isGroup
+        ? await widget.controller.meshEngine.sendGroupFileMessage(
+            widget.group!,
+            path,
+            replyToId: reply?.id,
+            replyToSender: reply?.senderId,
+            replyToPreview: reply != null ? _previewForReply(reply) : null,
+          )
+        : await widget.controller.meshEngine.sendFileMessage(
+            widget.peer!.username,
+            path,
+            replyToId: reply?.id,
+            replyToSender: reply?.senderId,
+            replyToPreview: reply != null ? _previewForReply(reply) : null,
+          );
+    if (err != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  Future<void> _shareOfflineLocation() async {
+    final ctrl = widget.controller;
+    var startManual = false;
+
+    if (!ctrl.settings.offlineGpsEnabled) {
+      if (!mounted) return;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Offline GPS is OFF'),
+          content: const Text(
+            'Offline GPS & Location Sharing is currently turned OFF in Emergency & Radar Controls to save battery. Turn it ON now or enter coordinates manually?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop('cancel'),
+              child: const Text('Cancel'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop('manual'),
+              child: const Text('Manual Coords'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop('enable'),
+              child: const Text('Turn On GPS'),
+            ),
+          ],
+        ),
+      );
+      if (choice == 'enable') {
+        await ctrl.updateSettings(
+          ctrl.settings.copyWith(offlineGpsEnabled: true),
+        );
+      } else if (choice == 'manual') {
+        startManual = true;
+      } else {
+        return;
+      }
+    }
+
+    if (!startManual && Platform.isAndroid) {
+      final ok = await PermissionService.requestLocationPermission();
+      if (!ok) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Location permission is needed to read offline GPS.'),
+            ),
+          );
+        }
+        return;
+      }
+    }
+
+    if (!mounted) return;
+    final picked = await showSatelliteLockShareDialog(
+      context,
+      ctrl,
+      startManual: startManual,
+    );
+    if (picked == null || !mounted) return;
+
+    setState(() {
+      _myLocation = {
+        'lat': picked.lat,
+        'lng': picked.lng,
+        'accuracy': picked.accuracy,
+      };
+    });
+
+    final reply = _replyingTo;
+    setState(() => _replyingTo = null);
+    if (_isGroup) {
+      await ctrl.meshEngine.sendGroupLocationMessage(
+        widget.group!,
+        lat: picked.lat,
+        lng: picked.lng,
+        accuracy: picked.accuracy,
+        label: picked.label,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
+      );
+    } else {
+      await ctrl.meshEngine.sendLocationMessage(
+        widget.peer!.username,
+        lat: picked.lat,
+        lng: picked.lng,
+        accuracy: picked.accuracy,
+        label: picked.label,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     }
   }
 
+  Future<void> _showCreatePollDialog() async {
+    final qCtrl = TextEditingController();
+    final optionCtrls = [
+      TextEditingController(),
+      TextEditingController(),
+    ];
+    var allowMultiple = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final validOpts = optionCtrls
+              .map((c) => c.text.trim())
+              .where((t) => t.isNotEmpty)
+              .toList();
+          final canSend = qCtrl.text.trim().isNotEmpty && validOpts.length >= 2;
+          return AlertDialog(
+            title: const Text('Create Offline Poll'),
+            content: SizedBox(
+              width: 340,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: qCtrl,
+                      onChanged: (_) => setDialogState(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Question',
+                        hintText: 'Where should we meet?',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    ...List.generate(optionCtrls.length, (i) {
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: TextField(
+                          controller: optionCtrls[i],
+                          onChanged: (_) => setDialogState(() {}),
+                          decoration: InputDecoration(
+                            labelText: 'Option ${i + 1}',
+                            suffixIcon: optionCtrls.length > 2
+                                ? IconButton(
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: () {
+                                      setDialogState(() {
+                                        optionCtrls.removeAt(i).dispose();
+                                      });
+                                    },
+                                  )
+                                : null,
+                          ),
+                        ),
+                      );
+                    }),
+                    if (optionCtrls.length < 6)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: () => setDialogState(
+                            () => optionCtrls.add(TextEditingController()),
+                          ),
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add Option'),
+                        ),
+                      ),
+                    SwitchListTile(
+                      dense: true,
+                      title: const Text('Allow multiple answers'),
+                      value: allowMultiple,
+                      onChanged: (v) => setDialogState(() => allowMultiple = v),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: canSend
+                    ? () async {
+                        final question = qCtrl.text.trim();
+                        final opts = List<String>.from(validOpts);
+                        final multi = allowMultiple;
+                        Navigator.of(ctx).pop();
+                        if (_isGroup) {
+                          await widget.controller.meshEngine
+                              .sendGroupPollMessage(
+                            widget.group!,
+                            question: question,
+                            options: opts,
+                            allowMultiple: multi,
+                          );
+                        } else {
+                          await widget.controller.meshEngine.sendPollMessage(
+                            widget.peer!.username,
+                            question: question,
+                            options: opts,
+                            allowMultiple: multi,
+                          );
+                        }
+                      }
+                    : null,
+                child: const Text('Send Poll'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    qCtrl.dispose();
+    for (final c in optionCtrls) {
+      c.dispose();
+    }
+  }
+
+  Future<void> _openAttachmentSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.photo_outlined)),
+              title: const Text('Photo (Compressed)'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _pickAndSendPhoto();
+              },
+            ),
+            ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.videocam_outlined)),
+              title: const Text('Video (.mp4)'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _pickAndSendVideo();
+              },
+            ),
+            ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.attach_file)),
+              title: const Text('Document / File (PDF, ZIP, APK)'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _pickAndSendFile();
+              },
+            ),
+            ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.location_on_outlined)),
+              title: const Text('Share Offline Location'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _shareOfflineLocation();
+              },
+            ),
+            ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.poll_outlined)),
+              title: const Text('Create Poll'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _showCreatePollDialog();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _downloadMessageMedia(ChatMessage msg) async {
+    if (_downloadingIds.contains(msg.id)) return;
+    setState(() => _downloadingIds.add(msg.id));
+    final res = await MediaDownloadService.saveToDevice(msg);
+    if (res.ok) {
+      await widget.controller.markMediaDownloaded(
+        messageId: msg.id,
+        savedPath: res.savedPath,
+        conversationKey: _conversationKey,
+      );
+    }
+    if (!mounted) return;
+    setState(() => _downloadingIds.remove(msg.id));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          res.ok ? 'Saved to ${res.displayLocation}' : (res.error ?? 'Save failed'),
+        ),
+        action: res.ok && res.savedPath.isNotEmpty
+            ? SnackBarAction(
+                label: 'Open',
+                onPressed: () => MediaDownloadService.openSaved(
+                  res.savedPath,
+                  mimeType: res.mimeType,
+                ),
+              )
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _showForwardDialog(ChatMessage msg) async {
+    final targets = <({String key, String title, bool isGroup})>[
+      for (final g in widget.controller.groups)
+        (key: g.peerKey, title: 'Group: ${g.groupName}', isGroup: true),
+      for (final f in widget.controller.friends)
+        (key: f.username, title: '${f.displayName} (@${f.username})', isGroup: false),
+    ];
+
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No saved friends or groups to forward to.')),
+      );
+      return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Forward Message To'),
+        content: SizedBox(
+          width: 340,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 320),
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: targets.length,
+              itemBuilder: (_, i) {
+                final t = targets[i];
+                return ListTile(
+                  leading: Icon(t.isGroup ? Icons.groups : Icons.person_outline),
+                  title: Text(t.title),
+                  onTap: () async {
+                    Navigator.of(ctx).pop();
+                    final err = await widget.controller.forwardMessage(msg, t.key);
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(err ?? 'Forwarded to ${t.title}'),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _showDeleteMessageMenu(ChatMessage message) async {
+    final canForEveryone = message.isOutgoing && !message.isDeleted;
     final choice = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -99,7 +625,7 @@ class _ChatScreenState extends State<ChatScreen> {
         content: Text(
           message.kind == MessageKind.text
               ? '"${message.content}"'
-              : 'Remove this ${message.kind.name} attachment?',
+              : 'Remove this ${message.kind.name} message?',
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
         ),
@@ -112,7 +638,7 @@ class _ChatScreenState extends State<ChatScreen> {
             onPressed: () => Navigator.of(ctx).pop('local'),
             child: const Text('Delete for Me'),
           ),
-          if (!_isGroup)
+          if (canForEveryone)
             FilledButton(
               style: FilledButton.styleFrom(
                 backgroundColor: Theme.of(ctx).colorScheme.error,
@@ -127,16 +653,15 @@ class _ChatScreenState extends State<ChatScreen> {
     if (choice == null) return;
 
     await widget.controller.meshEngine.deleteMessage(
-      peerUsername: _isGroup ? widget.group!.peerKey : widget.peer!.username,
+      peerUsername: _conversationKey,
       messageId: message.id,
-      forEveryone: !_isGroup && choice == 'everyone',
+      forEveryone: canForEveryone && choice == 'everyone',
     );
   }
 
   Future<void> _showAddMembersDialog(MeshGroup group) async {
     final existing = group.members.map((e) => e.toLowerCase()).toSet();
-    final selfUser =
-        widget.controller.account?.username.toLowerCase() ?? '';
+    final selfUser = widget.controller.account?.username.toLowerCase() ?? '';
     final candidates = <String, String>{};
     for (final p in widget.controller.peers) {
       final u = p.username.toLowerCase();
@@ -218,10 +743,76 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _handleChatMenu(String action) async {
+    if (action == 'search') {
+      setState(() {
+        _searchVisible = !_searchVisible;
+        if (!_searchVisible) {
+          _searchQuery = '';
+          _searchCtrl.clear();
+        }
+      });
+      return;
+    }
+
+    if (action == 'shared_media') {
+      final title = _isGroup ? widget.group!.groupName : widget.peer!.displayName;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SharedMediaScreen(
+            controller: widget.controller,
+            conversationKey: _conversationKey,
+            title: title,
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (action == 'toggle_mute') {
+      if (_isGroup) {
+        final g = widget.group!;
+        await widget.controller.toggleGroupMute(g.groupId, !g.isMuted);
+      } else {
+        final p = widget.peer!;
+        await widget.controller.togglePeerMute(p.username, !p.isMuted);
+      }
+      return;
+    }
+
     if (_isGroup) {
       final group = widget.group!;
       if (action == 'add_members') {
         await _showAddMembersDialog(group);
+      } else if (action == 'group_info') {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(group.groupName),
+            content: SizedBox(
+              width: 320,
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  Text('${group.members.length} members:'),
+                  const SizedBox(height: 8),
+                  ...group.members.map(
+                    (m) => ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.person_outline),
+                      title: Text('@$m'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Close'),
+              ),
+            ],
+          ),
+        );
       } else if (action == 'clear') {
         final confirm = await showDialog<bool>(
           context: context,
@@ -330,19 +921,101 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Future<void> _finishVoiceRecordingAndSend() async {
+    final rec = await _voiceNoteService.stopAndSaveRecording();
+    if (rec == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Hold microphone button to record a voice message.'),
+          ),
+        );
+      }
+      return;
+    }
+    final quantizedWave = rec.waveform
+        .map((e) => (e * 100).round().clamp(10, 100))
+        .toList();
+    final reply = _replyingTo;
+    setState(() => _replyingTo = null);
+
+    if (_isGroup) {
+      await widget.controller.meshEngine.sendGroupVoiceNoteMessage(
+        widget.group!,
+        localPath: rec.filePath,
+        durationMs: rec.durationMs,
+        fileSizeBytes: rec.fileSizeBytes,
+        waveform: quantizedWave,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
+      );
+    } else {
+      await widget.controller.meshEngine.sendVoiceNoteMessage(
+        widget.peer!.username,
+        localPath: rec.filePath,
+        durationMs: rec.durationMs,
+        fileSizeBytes: rec.fileSizeBytes,
+        waveform: quantizedWave,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
+      );
+    }
+  }
+
+  String _previewForReply(ChatMessage msg) {
+    return switch (msg.kind) {
+      MessageKind.image => '📷 Photo',
+      MessageKind.video => '🎥 Video: ${msg.content}',
+      MessageKind.audio => '🎤 Voice message',
+      MessageKind.file => '📎 ${msg.content}',
+      MessageKind.location => '📍 ${msg.content}',
+      MessageKind.poll => '📊 ${msg.content}',
+      MessageKind.text => msg.content,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final messages = widget.controller.activeMessages;
     final peer = widget.peer;
     final group = widget.group;
+    final selfUsername = widget.controller.account?.username ?? '';
+    final isMuted = _isGroup ? group!.isMuted : peer!.isMuted;
+
+    final isPeerTyping =
+        !_isGroup && widget.controller.meshEngine.isPeerTyping(peer!.username);
+    final groupTyping =
+        _isGroup ? widget.controller.meshEngine.groupTypingSummary(group!.groupId) : null;
+
+    final pinnedMessages =
+        messages.where((m) => m.isPinned && !m.isDeleted).toList();
+    final latestPinned = pinnedMessages.isNotEmpty ? pinnedMessages.last : null;
+
+    final matchedIds = _searchQuery.trim().isEmpty
+        ? const <String>[]
+        : messages
+            .where(
+              (m) =>
+                  !m.isDeleted &&
+                  m.content.toLowerCase().contains(_searchQuery.toLowerCase()),
+            )
+            .map((m) => m.id)
+            .toList();
+    final safeCursor = matchedIds.isEmpty
+        ? 0
+        : _activeMatchCursor.clamp(0, matchedIds.length - 1);
+    final activeMatchId =
+        matchedIds.isEmpty ? null : matchedIds[safeCursor];
 
     return Column(
       children: [
         Material(
           color: theme.colorScheme.surfaceContainerLow,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(
               children: [
                 if (widget.onBack != null)
@@ -370,30 +1043,66 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        group != null ? group.groupName : peer!.displayName,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                        overflow: TextOverflow.ellipsis,
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              group != null ? group.groupName : peer!.displayName,
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (isMuted) ...[
+                            const SizedBox(width: 6),
+                            Icon(
+                              Icons.notifications_off_outlined,
+                              size: 15,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ],
+                        ],
                       ),
                       Text(
-                        group != null
-                            ? '${group.members.length} members • @${group.members.take(4).join(", @")}${group.members.length > 4 ? "…" : ""}'
-                            : peer!.reachability == PeerReachability.directWifi
-                                ? '@${peer.username} • Online (Wi-Fi Direct)'
-                                : peer.reachability == PeerReachability.meshRelay
-                                    ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
-                                    : '@${peer.username} • Offline (Queued on send)',
+                        isPeerTyping
+                            ? 'typing...'
+                            : (groupTyping != null)
+                                ? groupTyping
+                                : group != null
+                                    ? '${group.members.length} members • @${group.members.take(4).join(", @")}${group.members.length > 4 ? "…" : ""}'
+                                    : peer!.reachability ==
+                                            PeerReachability.directWifi
+                                        ? '@${peer.username} • Online (Wi-Fi Direct)'
+                                        : peer.reachability ==
+                                                PeerReachability.meshRelay
+                                            ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
+                                            : '@${peer.username} • Offline (Queued on send)',
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
+                          color: (isPeerTyping || groupTyping != null)
+                              ? AppTheme.meshAccentMint
+                              : theme.colorScheme.onSurfaceVariant,
+                          fontStyle: (isPeerTyping || groupTyping != null)
+                              ? FontStyle.italic
+                              : FontStyle.normal,
+                          fontWeight: (isPeerTyping || groupTyping != null)
+                              ? FontWeight.w600
+                              : FontWeight.normal,
                         ),
                         overflow: TextOverflow.ellipsis,
                       ),
                     ],
                   ),
                 ),
-                if (peer != null)
+                if (peer != null) ...[
+                  IconButton(
+                    tooltip: 'Offline Wi-Fi Video Call',
+                    icon: const Icon(Icons.videocam_outlined),
+                    onPressed: (peer.isActiveOnline ||
+                            peer.effectiveWifiIp != null)
+                        ? () => widget.controller.meshEngine.startVideoCall(peer)
+                        : null,
+                  ),
                   IconButton(
                     tooltip: 'Wi-Fi Voice Call',
                     icon: const Icon(Icons.call),
@@ -402,12 +1111,51 @@ class _ChatScreenState extends State<ChatScreen> {
                         ? () => widget.controller.meshEngine.startVoiceCall(peer)
                         : null,
                   ),
+                ],
                 PopupMenuButton<String>(
                   tooltip: 'Chat Options',
                   icon: const Icon(Icons.more_vert),
                   onSelected: _handleChatMenu,
                   itemBuilder: (context) => [
-                    if (group != null)
+                    const PopupMenuItem(
+                      value: 'search',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.search),
+                        title: Text('Search in Chat'),
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'shared_media',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.perm_media_outlined),
+                        title: Text('Shared Media & Files'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'toggle_mute',
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(
+                          isMuted
+                              ? Icons.notifications_active_outlined
+                              : Icons.notifications_off_outlined,
+                        ),
+                        title: Text(
+                          isMuted ? 'Unmute Notifications' : 'Mute Notifications',
+                        ),
+                      ),
+                    ),
+                    if (group != null) ...[
+                      const PopupMenuItem(
+                        value: 'group_info',
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(Icons.info_outline),
+                          title: Text('Group Info & Members'),
+                        ),
+                      ),
                       const PopupMenuItem(
                         value: 'add_members',
                         child: ListTile(
@@ -416,6 +1164,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           title: Text('Add Friends to Group'),
                         ),
                       ),
+                    ],
                     const PopupMenuItem(
                       value: 'clear',
                       child: ListTile(
@@ -429,7 +1178,10 @@ class _ChatScreenState extends State<ChatScreen> {
                         value: 'delete_group',
                         child: ListTile(
                           dense: true,
-                          leading: Icon(Icons.delete_forever_outlined, color: Colors.red),
+                          leading: Icon(
+                            Icons.delete_forever_outlined,
+                            color: Colors.red,
+                          ),
                           title: Text(
                             'Delete Group & Chat',
                             style: TextStyle(color: Colors.red),
@@ -441,7 +1193,10 @@ class _ChatScreenState extends State<ChatScreen> {
                         value: 'delete_friend',
                         child: ListTile(
                           dense: true,
-                          leading: Icon(Icons.delete_forever_outlined, color: Colors.red),
+                          leading: Icon(
+                            Icons.delete_forever_outlined,
+                            color: Colors.red,
+                          ),
                           title: Text(
                             'Delete Friend & Chat',
                             style: TextStyle(color: Colors.red),
@@ -454,14 +1209,112 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
         ),
+        if (_searchVisible)
+          Material(
+            color: theme.colorScheme.surfaceContainer,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _searchCtrl,
+                      autofocus: true,
+                      onChanged: (v) {
+                        setState(() {
+                          _searchQuery = v;
+                          _activeMatchCursor = 0;
+                        });
+                      },
+                      decoration: const InputDecoration(
+                        hintText: 'Search messages...',
+                        isDense: true,
+                        prefixIcon: Icon(Icons.search, size: 18),
+                      ),
+                    ),
+                  ),
+                  if (matchedIds.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    Text('${safeCursor + 1}/${matchedIds.length}'),
+                    IconButton(
+                      icon: const Icon(Icons.keyboard_arrow_up),
+                      onPressed: () {
+                        final next =
+                            (safeCursor - 1 + matchedIds.length) % matchedIds.length;
+                        setState(() => _activeMatchCursor = next);
+                        _scrollToMessage(matchedIds[next]);
+                      },
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.keyboard_arrow_down),
+                      onPressed: () {
+                        final next = (safeCursor + 1) % matchedIds.length;
+                        setState(() => _activeMatchCursor = next);
+                        _scrollToMessage(matchedIds[next]);
+                      },
+                    ),
+                  ],
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => setState(() {
+                      _searchVisible = false;
+                      _searchQuery = '';
+                      _searchCtrl.clear();
+                    }),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (latestPinned != null)
+          Material(
+            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
+            child: InkWell(
+              onTap: () => _scrollToMessage(latestPinned.id),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.push_pin,
+                      size: 16,
+                      color: theme.colorScheme.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Pinned: ${_previewForReply(latestPinned)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 18,
+                      tooltip: 'Unpin',
+                      onPressed: () => widget.controller.togglePinMessage(
+                        _conversationKey,
+                        latestPinned.id,
+                        false,
+                      ),
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         const Divider(height: 1),
         Expanded(
           child: messages.isEmpty
               ? Center(
                   child: Text(
                     group != null
-                        ? 'End-to-End Encrypted Group Mesh\nSend a message, photo, or video to ${group.groupName}'
-                        : 'End-to-End Encrypted over Wi-Fi\nSend a message, photo, or video to @${peer!.username}',
+                        ? 'End-to-End Encrypted Group Mesh\nSend a message, voice note, poll, location, or media to ${group.groupName}'
+                        : 'End-to-End Encrypted over Wi-Fi\nSend a message, voice note, location, or media to @${peer!.username}',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodyMedium?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
@@ -469,212 +1322,331 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 )
               : ListView.builder(
+                  controller: _scrollCtrl,
                   padding: const EdgeInsets.all(14),
                   itemCount: messages.length,
                   itemBuilder: (context, index) {
                     final msg = messages[index];
-                    return _MessageBubble(
-                      message: msg,
-                      showSenderName: _isGroup && !msg.isOutgoing,
-                      transferProgress: widget.controller.meshEngine
-                          .transferProgressFor(msg.id),
-                      onDeleteRequested: () => _showDeleteMessageMenu(msg),
+                    return KeyedSubtree(
+                      key: _keyForMessage(msg.id),
+                      child: RichMessageBubble(
+                        message: msg,
+                        selfUsername: selfUsername,
+                        showSenderName: _isGroup && !msg.isOutgoing,
+                        transferProgress: widget.controller.meshEngine
+                            .transferProgressFor(msg.id),
+                        isDownloading: _downloadingIds.contains(msg.id),
+                        voiceNoteService: _voiceNoteService,
+                        myLocation: _myLocation,
+                        compassHeading: _compassHeading,
+                        isSearchMatch: matchedIds.contains(msg.id),
+                        isActiveSearchMatch: activeMatchId == msg.id,
+                        onReact: (emoji) => widget.controller.sendReaction(
+                          _conversationKey,
+                          msg.id,
+                          emoji,
+                        ),
+                        onReply: () {
+                          setState(() {
+                            _editingMessage = null;
+                            _replyingTo = msg;
+                          });
+                        },
+                        onForward: () => _showForwardDialog(msg),
+                        onDownload: () => _downloadMessageMedia(msg),
+                        onEdit: () {
+                          setState(() {
+                            _replyingTo = null;
+                            _editingMessage = msg;
+                            _msgCtrl.text = msg.content;
+                          });
+                        },
+                        onPinToggle: () => widget.controller.togglePinMessage(
+                          _conversationKey,
+                          msg.id,
+                          !msg.isPinned,
+                        ),
+                        onDelete: () => _showDeleteMessageMenu(msg),
+                        onShowInfo: () => showMessageInfoDialog(context, msg),
+                        onVotePoll: (selected) => widget.controller.votePoll(
+                          _conversationKey,
+                          msg.id,
+                          selected,
+                        ),
+                        onJumpToMessage: _scrollToMessage,
+                        onOpenRadar: msg.kind == MessageKind.location
+                            ? () {
+                                final loc = OfflineLocationHelper.parseMetadata(
+                                  msg.metadataJson,
+                                  fallbackText: msg.content,
+                                );
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => TacticalRadarScreen(
+                                      controller: widget.controller,
+                                      focusLat: loc?.lat,
+                                      focusLng: loc?.lng,
+                                      focusLabel: loc != null && loc.label.isNotEmpty
+                                          ? '${loc.label} (@${msg.senderId})'
+                                          : '@${msg.senderId}',
+                                    ),
+                                  ),
+                                );
+                              }
+                            : null,
+                      ),
                     );
                   },
                 ),
         ),
-        const Divider(height: 1),
-        SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        if (_replyingTo != null || _editingMessage != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+              border: Border(
+                left: BorderSide(color: theme.colorScheme.primary, width: 4),
+              ),
+            ),
             child: Row(
               children: [
-                IconButton(
-                  tooltip: 'Send Compressed Offline Photo',
-                  icon: const Icon(Icons.photo_outlined),
-                  onPressed: _pickAndSendPhoto,
-                ),
-                IconButton(
-                  tooltip: 'Share Offline Video (.mp4)',
-                  icon: const Icon(Icons.videocam_outlined),
-                  onPressed: _pickAndSendVideo,
-                ),
-                Expanded(
-                  child: TextField(
-                    controller: _msgCtrl,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => _sendText(),
-                    decoration: const InputDecoration(
-                      hintText: 'Encrypted Wi-Fi message...',
-                      isDense: true,
-                    ),
-                  ),
+                Icon(
+                  _editingMessage != null ? Icons.edit : Icons.reply,
+                  size: 18,
+                  color: theme.colorScheme.primary,
                 ),
                 const SizedBox(width: 8),
-                IconButton.filled(
-                  icon: const Icon(Icons.send),
-                  onPressed: _sendText,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _editingMessage != null
+                            ? 'Editing message'
+                            : 'Replying to @${_replyingTo!.senderId}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.primary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        _editingMessage != null
+                            ? _editingMessage!.content
+                            : _previewForReply(_replyingTo!),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: () {
+                    setState(() {
+                      _replyingTo = null;
+                      if (_editingMessage != null) {
+                        _editingMessage = null;
+                        _msgCtrl.clear();
+                      }
+                    });
+                  },
                 ),
               ],
             ),
+          ),
+        const Divider(height: 1),
+        SafeArea(
+          top: false,
+          child: AnimatedBuilder(
+            animation: _voiceNoteService,
+            builder: (context, _) {
+              final recording = _voiceNoteService.isRecording;
+              final secs = (_voiceNoteService.recordDurationMs / 1000).floor();
+              final mm = (secs ~/ 60).toString();
+              final ss = (secs % 60).toString().padLeft(2, '0');
+
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                child: Row(
+                  children: [
+                    if (!recording)
+                      IconButton(
+                        tooltip: 'Attach Photo, Video, File, Location or Poll',
+                        icon: const Icon(Icons.add_circle_outline),
+                        onPressed: _openAttachmentSheet,
+                      ),
+                    if (recording)
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _dragCancellingVoice
+                                ? theme.colorScheme.errorContainer
+                                : theme.colorScheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(24),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.fiber_manual_record,
+                                color: Colors.red,
+                                size: 14,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '$mm:$ss',
+                                style: const TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  _dragCancellingVoice
+                                      ? 'Release to cancel'
+                                      : 'Recording voice note... (slide left to cancel)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: 'Cancel recording',
+                                onPressed: _voiceNoteService.cancelRecording,
+                                icon: const Icon(Icons.delete_outline, size: 18),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: TextField(
+                          controller: _msgCtrl,
+                          minLines: 1,
+                          maxLines: 4,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: (_) => _sendOrSaveEdit(),
+                          decoration: const InputDecoration(
+                            hintText: 'Encrypted Wi-Fi message...',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(width: 6),
+                    if (_hasTypedText || _editingMessage != null)
+                      IconButton.filled(
+                        tooltip: _editingMessage != null ? 'Save Edit' : 'Send',
+                        icon: Icon(
+                          _editingMessage != null ? Icons.check : Icons.send,
+                        ),
+                        onPressed: _sendOrSaveEdit,
+                      )
+                    else if (recording)
+                      IconButton.filled(
+                        tooltip: 'Send Voice Note',
+                        style: IconButton.styleFrom(
+                          backgroundColor: AppTheme.meshAccentMint,
+                        ),
+                        icon: const Icon(Icons.send),
+                        onPressed: _finishVoiceRecordingAndSend,
+                      )
+                    else
+                      GestureDetector(
+                        onLongPressStart: (_) async {
+                          _dragCancellingVoice = false;
+                          final ok = await _voiceNoteService.startRecording();
+                          if (!ok && mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Microphone permission required for voice notes.',
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                        onLongPressMoveUpdate: (d) {
+                          final cancel = d.offsetFromOrigin.dx < -60;
+                          if (cancel != _dragCancellingVoice) {
+                            setState(() => _dragCancellingVoice = cancel);
+                          }
+                        },
+                        onLongPressEnd: (_) async {
+                          if (_dragCancellingVoice) {
+                            _dragCancellingVoice = false;
+                            await _voiceNoteService.cancelRecording();
+                          } else {
+                            await _finishVoiceRecordingAndSend();
+                          }
+                        },
+                        child: IconButton.filledTonal(
+                          tooltip:
+                              'Hold to record voice message (tap on desktop to start/stop)',
+                          icon: const Icon(Icons.mic),
+                          onPressed: () async {
+                            final ok = await _voiceNoteService.startRecording();
+                            if (!ok && mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Microphone permission required for voice notes.',
+                                  ),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            },
           ),
         ),
       ],
     );
   }
 
-  void _sendText() {
+  void _sendOrSaveEdit() {
     final text = _msgCtrl.text.trim();
     if (text.isEmpty) return;
-    _msgCtrl.clear();
-    if (_isGroup) {
-      widget.controller.meshEngine.sendGroupTextMessage(widget.group!, text);
-    } else {
-      widget.controller.meshEngine.sendTextMessage(widget.peer!.username, text);
+
+    if (_editingMessage != null) {
+      final target = _editingMessage!;
+      setState(() {
+        _editingMessage = null;
+        _msgCtrl.clear();
+      });
+      unawaited(widget.controller.editMessage(_conversationKey, target.id, text));
+      return;
     }
-  }
-}
 
-class _MessageBubble extends StatelessWidget {
-  final ChatMessage message;
-  final bool showSenderName;
-  final double? transferProgress;
-  final VoidCallback onDeleteRequested;
+    final reply = _replyingTo;
+    setState(() => _replyingTo = null);
+    _msgCtrl.clear();
+    _typingIdleTimer?.cancel();
+    unawaited(widget.controller.sendTyping(_conversationKey, false));
 
-  const _MessageBubble({
-    required this.message,
-    this.showSenderName = false,
-    required this.transferProgress,
-    required this.onDeleteRequested,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isMe = message.isOutgoing;
-    final bg = isMe
-        ? theme.colorScheme.primary
-        : theme.colorScheme.surfaceContainerHighest;
-    final fg = isMe
-        ? theme.colorScheme.onPrimary
-        : theme.colorScheme.onSurface;
-    final timeStr = DateFormat('HH:mm').format(
-      DateTime.fromMillisecondsSinceEpoch(message.timestamp),
-    );
-
-    return Align(
-      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
-      child: GestureDetector(
-        onLongPress: onDeleteRequested,
-        onSecondaryTapDown: (_) => onDeleteRequested(),
-        child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-          constraints: const BoxConstraints(maxWidth: 340),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(16),
-              topRight: const Radius.circular(16),
-              bottomLeft: Radius.circular(isMe ? 16 : 4),
-              bottomRight: Radius.circular(isMe ? 4 : 16),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              if (showSenderName)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 3),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      '@${message.senderId}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                  ),
-                ),
-              if (message.kind == MessageKind.image &&
-                  message.mediaLocalPath != null &&
-                  File(message.mediaLocalPath!).existsSync())
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: Image.file(
-                      File(message.mediaLocalPath!),
-                      width: 240,
-                      fit: BoxFit.cover,
-                    ),
-                  ),
-                ),
-              if (message.kind == MessageKind.video)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: VideoBubblePlayer(
-                    videoPath: message.mediaLocalPath,
-                    fileName: message.content,
-                    transferProgress: transferProgress,
-                    isOutgoing: isMe,
-                    foregroundColor: fg,
-                  ),
-                ),
-              if (message.kind == MessageKind.text ||
-                  (message.kind == MessageKind.image &&
-                      message.mediaLocalPath == null))
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(message.content, style: TextStyle(color: fg)),
-                ),
-              const SizedBox(height: 4),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (message.hopCount > 1)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: Text(
-                        message.viaPath.isNotEmpty
-                            ? '${message.hopCount} hops'
-                            : '${message.hopCount} hops',
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: fg.withValues(alpha: 0.75),
-                        ),
-                      ),
-                    ),
-                  Text(
-                    timeStr,
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: fg.withValues(alpha: 0.75),
-                    ),
-                  ),
-                  if (isMe) ...[
-                    const SizedBox(width: 4),
-                    Icon(
-                      message.status == DeliveryStatus.delivered
-                          ? Icons.done_all
-                          : message.status == DeliveryStatus.sent
-                              ? Icons.done
-                              : Icons.schedule,
-                      size: 14,
-                      color: message.status == DeliveryStatus.delivered
-                          ? Colors.lightGreenAccent
-                          : fg.withValues(alpha: 0.8),
-                    ),
-                  ],
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+    if (_isGroup) {
+      widget.controller.meshEngine.sendGroupTextMessage(
+        widget.group!,
+        text,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
+      );
+    } else {
+      widget.controller.meshEngine.sendTextMessage(
+        widget.peer!.username,
+        text,
+        replyToId: reply?.id,
+        replyToSender: reply?.senderId,
+        replyToPreview: reply != null ? _previewForReply(reply) : null,
+      );
+    }
   }
 }

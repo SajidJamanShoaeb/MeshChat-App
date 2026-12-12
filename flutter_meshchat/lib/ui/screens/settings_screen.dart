@@ -47,7 +47,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final hasAvatar = (account?.avatarBase64 ?? '').isNotEmpty;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 92),
       children: [
         Card(
           child: Padding(
@@ -164,6 +164,93 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   value: settings.hopLimit.toDouble(),
                   onChanged: (v) => ctrl.updateSettings(
                     settings.copyWith(hopLimit: v.round()),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.emergency_outlined,
+                      color: theme.colorScheme.error,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Emergency & Radar Controls',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Offline GPS & Location Sharing'),
+                  subtitle: Text(
+                    settings.offlineGpsEnabled
+                        ? 'ON: Hardware GNSS active and syncing cached coordinates to local mesh.'
+                        : 'OFF: GPS hardware polling stopped completely to save battery.',
+                  ),
+                  value: settings.offlineGpsEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(
+                      offlineGpsEnabled: v,
+                      breadcrumbTrackerEnabled:
+                          v ? settings.breadcrumbTrackerEnabled : false,
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Tactical Radar & Live Beacon'),
+                  subtitle: Text(
+                    settings.tacticalRadarEnabled
+                        ? 'ON: Live teammate pins, distance rings & compass heading active.'
+                        : 'OFF: Tactical Radar display and live position beacon paused.',
+                  ),
+                  value: settings.tacticalRadarEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(tacticalRadarEnabled: v),
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Breadcrumb Path Tracker'),
+                  subtitle: Text(
+                    settings.breadcrumbTrackerEnabled
+                        ? 'ON: Recording walking trail every 10 seconds (${ctrl.breadcrumbs.length} pts).'
+                        : 'OFF: Walking breadcrumb trail paused.',
+                  ),
+                  value: settings.breadcrumbTrackerEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(
+                      breadcrumbTrackerEnabled: v,
+                      offlineGpsEnabled: v ? true : settings.offlineGpsEnabled,
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('SOS Distress Beacon & Receiver Alarm'),
+                  subtitle: Text(
+                    settings.sosBeaconEnabled
+                        ? 'ON: SOS trigger button visible and incoming SOS siren alarm armed.'
+                        : 'OFF: SOS trigger hidden and incoming SOS alarm muted.',
+                  ),
+                  value: settings.sosBeaconEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(sosBeaconEnabled: v),
                   ),
                 ),
               ],

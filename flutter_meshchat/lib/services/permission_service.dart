@@ -114,6 +114,53 @@ class PermissionService {
     }
   }
 
+  /// Requests Camera + Microphone permissions for offline Wi-Fi video calls.
+  static Future<bool> requestVideoCallPermissions() async {
+    if (kIsWeb || !Platform.isAndroid) {
+      return true;
+    }
+    try {
+      final statuses = await [
+        Permission.camera,
+        Permission.microphone,
+      ].request();
+      final camOk = statuses[Permission.camera]?.isGranted ?? false;
+      final micOk = statuses[Permission.microphone]?.isGranted ?? false;
+      if (camOk && micOk) return true;
+      if ((statuses[Permission.camera]?.isPermanentlyDenied ?? false) ||
+          (statuses[Permission.microphone]?.isPermanentlyDenied ?? false)) {
+        await openAppSettings();
+        return await Permission.camera.isGranted &&
+            await Permission.microphone.isGranted;
+      }
+      return micOk; // allow audio-only fallback if camera denied
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Requests foreground location permission for offline GPS sharing.
+  static Future<bool> requestLocationPermission() async {
+    if (kIsWeb || !Platform.isAndroid) {
+      return true;
+    }
+    try {
+      if (await Permission.locationWhenInUse.isGranted ||
+          await Permission.location.isGranted) {
+        return true;
+      }
+      final status = await Permission.locationWhenInUse.request();
+      if (status.isGranted) return true;
+      if (status.isPermanentlyDenied) {
+        await openAppSettings();
+        return await Permission.locationWhenInUse.isGranted;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> _saveGrantedFlag(bool value) async {
     try {
       final prefs = await SharedPreferences.getInstance()

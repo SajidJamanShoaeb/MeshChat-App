@@ -237,7 +237,9 @@ class MeshRouter {
       return _processHello(fromLinkId, packet, localUsername, maxConfiguredHops);
     }
 
-    if (packet.type != MeshPacketType.voicePcm) {
+    if (packet.type != MeshPacketType.voicePcm &&
+        packet.type != MeshPacketType.videoFrame &&
+        packet.type != MeshPacketType.typing) {
       if (hasSeenRecently(packet.packetId)) {
         return DuplicateDroppedDecision();
       }
@@ -248,7 +250,12 @@ class MeshRouter {
         packet.receiverId == 'ALL' ||
         packet.type == MeshPacketType.presence ||
         packet.type == MeshPacketType.groupCreate ||
-        packet.type == MeshPacketType.groupMsg;
+        packet.type == MeshPacketType.groupMsg ||
+        packet.type == MeshPacketType.storyPost ||
+        packet.type == MeshPacketType.storyView ||
+        packet.type == MeshPacketType.peerGpsSync ||
+        packet.type == MeshPacketType.sosAlert ||
+        packet.type == MeshPacketType.sosStop;
 
     if (packet.receiverId == localUsername) {
       return DeliverToLocalDecision(packet);
@@ -297,8 +304,11 @@ class MeshRouter {
       if (isBroadcastOrGroup) {
         return DeliverToLocalDecision(packet);
       }
-      if (packet.type == MeshPacketType.voicePcm) {
-        return RelayBlockedDecision('No relay target for voice');
+      if (packet.type == MeshPacketType.voicePcm ||
+          packet.type == MeshPacketType.videoFrame ||
+          packet.type == MeshPacketType.typing ||
+          packet.type == MeshPacketType.peerGpsSync) {
+        return RelayBlockedDecision('No relay target for ephemeral media');
       }
       if (_relayBuffer.length >= maxRelayBuffer) {
         _relayBuffer.removeFirst();

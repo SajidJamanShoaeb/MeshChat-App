@@ -11,9 +11,11 @@ import 'package:wifi_iot/wifi_iot.dart';
 
 import '../core/crypto/crypto_service.dart';
 import '../core/db/local_database.dart';
+import '../core/location/offline_location_helper.dart';
 import '../core/media/image_compression_service.dart';
 import '../models/mesh_models.dart';
 import '../services/ble_mesh_service.dart';
+import '../services/voice_note_service.dart';
 import 'mesh_router.dart';
 import 'platform_bridge.dart';
 import 'voice_call_engine.dart';
@@ -27,9 +29,14 @@ class _IncomingVideoTransfer {
   final String groupId;
   final String groupName;
   final String fileName;
+  final int fileSizeBytes;
+  final MessageKind kind;
   final String destPath;
   final String partPath;
   final int totalChunks;
+  final String? replyToId;
+  final String? replyToSender;
+  final String? replyToPreview;
   int receivedChunks = 0;
 
   _IncomingVideoTransfer({
@@ -41,9 +48,14 @@ class _IncomingVideoTransfer {
     this.groupId = '',
     this.groupName = '',
     required this.fileName,
+    this.fileSizeBytes = 0,
+    this.kind = MessageKind.video,
     required this.destPath,
     required this.partPath,
     required this.totalChunks,
+    this.replyToId,
+    this.replyToSender,
+    this.replyToPreview,
   });
 }
 
@@ -123,6 +135,18 @@ class WifiMeshEngine extends ChangeNotifier {
   final Map<String, _IncomingVideoTransfer> _incomingVideoTransfers = {};
   final Set<String> _removedFriendIds = {};
   final List<String> _events = [];
+  final Map<String, int> _typingExpiryMs = {};
+  final Map<String, int> _lastTypingSentMs = {};
+
+  // Offline GPS Relay, Tactical Radar Pins & Emergency SOS State
+  GpsFix? _latestOwnGps;
+  GpsFix? _relayedPhoneGps;
+  final Map<String, RadarPeerPin> _radarPeerPins = {};
+  final Map<String, SosAlertInfo> _activeSosAlerts = {};
+  Timer? _gpsSyncTimer;
+  Timer? _sosBroadcastTimer;
+  bool _isSelfSosActive = false;
+  String? _activeSelfSosAlertId;
 
   LocalAccount? _account;
   UserMeshSettings _settings = const UserMeshSettings();
@@ -138,9 +162,13 @@ class WifiMeshEngine extends ChangeNotifier {
   Function(String peerUsername)? onMessagesUpdated;
   Function()? onPeersUpdated;
   Function()? onGroupsUpdated;
+  Function()? onStoriesUpdated;
+  Function(SosAlertInfo alert)? onSosAlertReceived;
+  Function(String senderUsername)? onSosStopReceived;
 
   WifiMeshEngine({required this.db, required this.voiceCallEngine}) {
     voiceCallEngine.onSendTcpVoicePcm = _sendVoicePcmOverTcp;
+    voiceCallEngine.onSendTcpVideoFrame = _sendVideoFrameOverTcp;
     _bleService = BleMeshService(
       onTelemetry: (msg) {
         _appendEvent(msg);
@@ -160,6 +188,15 @@ class WifiMeshEngine extends ChangeNotifier {
   bool get wifiAwareActive => _wifiAwareActive;
   bool get isWifiGroupOwner => _isWifiGroupOwner;
   String get statusBanner => _statusBanner;
+  GpsFix? get latestOwnGps => _latestOwnGps;
+  GpsFix? get relayedPhoneGps => _relayedPhoneGps;
+  bool get isSelfSosActive => _isSelfSosActive;
+  List<RadarPeerPin> get radarPeerPins =>
+      _radarPeerPins.values.toList()
+        ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
+  List<SosAlertInfo> get activeSosAlerts =>
+      _activeSosAlerts.values.toList()
+        ..sort((a, b) => b.timestampMs.compareTo(a.timestampMs));
   List<DiscoveredServicePeer> get discoveredPeers {
     final now = DateTime.now();
     return _discoveredPeers.values
@@ -170,6 +207,26 @@ class WifiMeshEngine extends ChangeNotifier {
   List<MeshRouteEntry> get activeRoutes => _router.allRoutes;
   List<String> get recentEvents => List.unmodifiable(_events);
   double? transferProgressFor(String messageId) => _transferProgress[messageId];
+
+  bool isPeerTyping(String peerUsername) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final exp = _typingExpiryMs[peerUsername.trim().toLowerCase()];
+    return exp != null && exp > now;
+  }
+
+  String? groupTypingSummary(String groupId) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final prefix = 'group:$groupId|';
+    final typers = <String>[];
+    for (final e in _typingExpiryMs.entries) {
+      if (e.key.startsWith(prefix) && e.value > now) {
+        typers.add('@${e.key.substring(prefix.length)}');
+      }
+    }
+    if (typers.isEmpty) return null;
+    if (typers.length == 1) return '${typers.first} typing...';
+    return '${typers.length} typing...';
+  }
 
   void setActiveChatPeer(String? username) {
     _activeChatPeerId = username;
@@ -320,6 +377,11 @@ class WifiMeshEngine extends ChangeNotifier {
       const Duration(seconds: 5),
       (_) => unawaited(_runZeroScanAutoReconnectTick()),
     );
+    _gpsSyncTimer?.cancel();
+    _gpsSyncTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => unawaited(syncOwnGpsToMesh()),
+    );
 
     await _sendUdpPresenceBeacon();
     unawaited(_probeSubnetGatewaysTcp());
@@ -348,6 +410,14 @@ class WifiMeshEngine extends ChangeNotifier {
     _heartbeatTimer = null;
     _autoReconnectTimer?.cancel();
     _autoReconnectTimer = null;
+    _gpsSyncTimer?.cancel();
+    _gpsSyncTimer = null;
+    _sosBroadcastTimer?.cancel();
+    _sosBroadcastTimer = null;
+    _isSelfSosActive = false;
+    _activeSelfSosAlertId = null;
+    _activeSosAlerts.clear();
+    _radarPeerPins.clear();
     await _p2pEventSub?.cancel();
     _p2pEventSub = null;
 
@@ -1028,6 +1098,19 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> _checkPeerHeartbeats() async {
     final self = _account;
     if (self == null) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    var typingPruned = false;
+    _typingExpiryMs.removeWhere((_, exp) {
+      if (exp <= nowMs) {
+        typingPruned = true;
+        return true;
+      }
+      return false;
+    });
+    if (typingPruned) {
+      notifyListeners();
+    }
+
     final now = DateTime.now();
     final expired = <String>{};
 
@@ -1342,7 +1425,12 @@ class WifiMeshEngine extends ChangeNotifier {
           pkt.receiverId == 'ALL' ||
           pkt.type == MeshPacketType.presence ||
           pkt.type == MeshPacketType.groupCreate ||
-          pkt.type == MeshPacketType.groupMsg;
+          pkt.type == MeshPacketType.groupMsg ||
+          pkt.type == MeshPacketType.storyPost ||
+          pkt.type == MeshPacketType.storyView ||
+          pkt.type == MeshPacketType.peerGpsSync ||
+          pkt.type == MeshPacketType.sosAlert ||
+          pkt.type == MeshPacketType.sosStop;
 
       if (pkt.receiverId == self.username || isBroadcastOrGroup) {
         await _handleLocalDelivery(self, pkt, 'ble:${frame.deviceId}');
@@ -1529,11 +1617,23 @@ class WifiMeshEngine extends ChangeNotifier {
     if (type == 'del_msg') {
       final msgId = json['id'] as String? ?? '';
       if (msgId.isNotEmpty) {
-        await db.deleteMessage(
-          ownerUsername: self.username,
-          peerUsername: senderId,
-          messageId: msgId,
-        );
+        final existing = await db.getMessageById(msgId);
+        if (existing != null) {
+          await db.updateMessage(
+            existing.copyWith(
+              content: '🚫 This message was deleted',
+              isDeleted: true,
+              isPinned: false,
+              clearMediaLocalPath: true,
+            ),
+          );
+        } else {
+          await db.deleteMessage(
+            ownerUsername: self.username,
+            peerUsername: senderId,
+            messageId: msgId,
+          );
+        }
         onMessagesUpdated?.call(senderId);
         onPeersUpdated?.call();
         _appendEvent('BLE Deleted message from @$senderId');
@@ -1620,6 +1720,7 @@ class WifiMeshEngine extends ChangeNotifier {
           lastMessagePreview: body,
           lastSeenMs: ts,
           unreadCount: unread,
+          isMuted: existingPeer?.isMuted ?? false,
         ),
       );
       onMessagesUpdated?.call(senderId);
@@ -1680,6 +1781,7 @@ class WifiMeshEngine extends ChangeNotifier {
           lastMessagePreview: existingPeer?.lastMessagePreview ?? '',
           lastSeenMs: DateTime.now().millisecondsSinceEpoch,
           unreadCount: existingPeer?.unreadCount ?? 0,
+          isMuted: existingPeer?.isMuted ?? false,
         ),
       );
       _appendEvent('DNS-SD discovered $displayName (@$username)');
@@ -1841,6 +1943,54 @@ class WifiMeshEngine extends ChangeNotifier {
             final self = _account;
             if (self == null) continue;
 
+            if (msg.startsWith('SOS_STOP|')) {
+              final parts = msg.split('|');
+              if (parts.length >= 2) {
+                final sender = parts[1].trim().toLowerCase();
+                if (sender.isNotEmpty && sender != self.username.toLowerCase()) {
+                  _handleIncomingSosStop(sender);
+                }
+              }
+              continue;
+            }
+
+            if (msg.startsWith('SOS|')) {
+              final parts = msg.split('|');
+              if (parts.length >= 9) {
+                final alertId = parts[1].trim();
+                final sender = parts[2].trim().toLowerCase();
+                final name = parts[3].trim();
+                final lat = double.tryParse(parts[4]) ?? 0.0;
+                final lng = double.tryParse(parts[5]) ?? 0.0;
+                final acc = double.tryParse(parts[6]) ?? 0.0;
+                final alt = double.tryParse(parts[7]) ?? 0.0;
+                final bat = int.tryParse(parts[8]) ?? 100;
+                final ts = parts.length >= 10
+                    ? (int.tryParse(parts[9]) ?? DateTime.now().millisecondsSinceEpoch)
+                    : DateTime.now().millisecondsSinceEpoch;
+                if (sender.isNotEmpty && sender != self.username.toLowerCase()) {
+                  unawaited(
+                    _handleIncomingSosAlert(
+                      self: self,
+                      alertId: alertId.isNotEmpty ? alertId : '$sender:$ts',
+                      senderUsername: sender,
+                      senderDisplayName: name.isNotEmpty ? name : sender,
+                      senderAvatarBase64: '',
+                      lat: lat,
+                      lng: lng,
+                      accuracy: acc,
+                      altitude: alt,
+                      batteryPercent: bat,
+                      timestampMs: ts,
+                      viaPath: sender,
+                      hopCount: 1,
+                    ),
+                  );
+                }
+              }
+              continue;
+            }
+
             if (msg.startsWith('PEER_OFFLINE|')) {
               final parts = msg.split('|');
               if (parts.length >= 2) {
@@ -1950,8 +2100,11 @@ class WifiMeshEngine extends ChangeNotifier {
       final udpAudioPort = map['voiceUdpPort'] as int? ?? voiceUdpPort;
       final avatar = map['senderAvatarBase64'] as String? ?? '';
 
-      if (type == 'CALL_INVITE') {
-        _appendEvent('Incoming CALL_INVITE via UDP from @$senderId ($senderIp)');
+      if (type == 'CALL_INVITE' || type == 'CALL_VIDEO_INVITE') {
+        final isVideo = type == 'CALL_VIDEO_INVITE' || (map['isVideo'] as bool? ?? false);
+        _appendEvent(
+          'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via UDP from @$senderId ($senderIp)',
+        );
         voiceCallEngine.setIncomingRinging(
           callId: callId,
           peerUsername: senderId,
@@ -1959,14 +2112,17 @@ class WifiMeshEngine extends ChangeNotifier {
           peerAvatarBase64: avatar,
           peerIp: senderIp,
           peerUdpPort: udpAudioPort,
+          isVideoCall: isVideo,
         );
         notifyListeners();
-      } else if (type == 'CALL_ACCEPT') {
+      } else if (type == 'CALL_ACCEPT' || type == 'CALL_VIDEO_ACCEPT') {
+        final isVideo = type == 'CALL_VIDEO_ACCEPT' || (map['isVideo'] as bool? ?? false);
         _appendEvent('CALL_ACCEPT received via UDP from @$senderId ($senderIp)');
         unawaited(
           voiceCallEngine.startActiveCall(
             remoteIp: senderIp,
             remotePort: udpAudioPort,
+            isVideoCall: isVideo ? true : null,
           ),
         );
         notifyListeners();
@@ -2256,6 +2412,27 @@ class WifiMeshEngine extends ChangeNotifier {
     }
   }
 
+  Future<void> _sendVideoFrameOverTcp(String targetPeerId, Uint8List jpegBytes) async {
+    final self = _account;
+    if (self == null || targetPeerId.isEmpty || jpegBytes.isEmpty) return;
+    final pkt = MeshPacket(
+      type: MeshPacketType.videoFrame,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      receiverId: targetPeerId,
+      hopCount: 0,
+      maxHops: _settings.hopLimit,
+      visitedNodes: [self.username],
+      encryptedPayload: base64Encode(jpegBytes),
+      senderIp: _localIp,
+    );
+    final bytes = pkt.toJsonBytes();
+    for (final link in _router.resolveOutboundLinks(targetPeerId: targetPeerId)) {
+      _sendFrame(link, bytes);
+    }
+  }
+
   Future<void> _processIncomingPacket(String fromLinkId, MeshPacket packet) async {
     final self = _account;
     if (self == null) return;
@@ -2290,8 +2467,13 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
 
+    final isEphemeral = packet.type == MeshPacketType.voicePcm ||
+        packet.type == MeshPacketType.videoFrame ||
+        packet.type == MeshPacketType.typing ||
+        packet.type == MeshPacketType.peerGpsSync;
+
     var canRelay = true;
-    if (Platform.isAndroid && packet.type != MeshPacketType.voicePcm) {
+    if (Platform.isAndroid && !isEphemeral) {
       final telem = await PlatformBridge.getBatteryTelemetry();
       final pct = telem['batteryPercent'] as int? ?? 100;
       final charging = telem['isCharging'] as bool? ?? false;
@@ -2311,7 +2493,12 @@ class WifiMeshEngine extends ChangeNotifier {
         packet.receiverId == 'ALL' ||
         packet.type == MeshPacketType.presence ||
         packet.type == MeshPacketType.groupCreate ||
-        packet.type == MeshPacketType.groupMsg;
+        packet.type == MeshPacketType.groupMsg ||
+        packet.type == MeshPacketType.storyPost ||
+        packet.type == MeshPacketType.storyView ||
+        packet.type == MeshPacketType.peerGpsSync ||
+        packet.type == MeshPacketType.sosAlert ||
+        packet.type == MeshPacketType.sosStop;
 
     if (decision is HelloProcessedDecision) {
       final remoteIp = (socketRemoteIp != null && _isValidIpv4(socketRemoteIp))
@@ -2344,10 +2531,16 @@ class WifiMeshEngine extends ChangeNotifier {
         }
         await _flushPendingOutbox();
         await _flushPendingRelayQueue();
+        if (Platform.isAndroid && _settings.offlineGpsEnabled && _latestOwnGps != null) {
+          unawaited(syncOwnGpsToMesh(force: true));
+        }
       }
     } else if (decision is DeliverToLocalDecision) {
       await _handleLocalDelivery(self, decision.packet, fromLinkId);
-      if (decision.packet.type == MeshPacketType.voicePcm) {
+      if (isEphemeral) {
+        if (decision.packet.type == MeshPacketType.typing) {
+          notifyListeners();
+        }
         return;
       }
       // Bridge Relay: forward broadcast/group/presence to BLE-only peers when
@@ -2375,8 +2568,7 @@ class WifiMeshEngine extends ChangeNotifier {
       for (final targetLink in decision.targetLinkIds) {
         _sendFrame(targetLink, bytes);
       }
-      if (_bleService.activeBleOnlyDeviceIds.isNotEmpty &&
-          packet.type != MeshPacketType.voicePcm) {
+      if (_bleService.activeBleOnlyDeviceIds.isNotEmpty && !isEphemeral) {
         await _bleService.broadcastRawFrameToBleOnlyPeers(
           {'t': 'mesh_pkt', 'pkt': decision.forwardedPacket.toJson()},
           excludeUsernames: decision.forwardedPacket.visitedNodes.toSet(),
@@ -2385,7 +2577,7 @@ class WifiMeshEngine extends ChangeNotifier {
       if (isBroadcastOrGroup) {
         await _handleLocalDelivery(self, packet, fromLinkId);
       }
-      if (packet.type != MeshPacketType.voicePcm) {
+      if (!isEphemeral) {
         _packetsRelayed++;
         _appendEvent(
           'Relay: @${packet.senderId} -> @${packet.receiverId} (Hop=${decision.forwardedPacket.hopCount})',
@@ -2394,7 +2586,7 @@ class WifiMeshEngine extends ChangeNotifier {
         return;
       }
     } else if (decision is RelayBlockedDecision) {
-      if (packet.type != MeshPacketType.voicePcm) {
+      if (!isEphemeral) {
         if (decision.storedForForward) {
           final fwd = packet.copyWith(
             hopCount: packet.hopCount + 1,
@@ -2440,6 +2632,61 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
 
+    if (packet.type == MeshPacketType.videoFrame) {
+      if (packet.encryptedPayload.isNotEmpty) {
+        try {
+          final jpeg = base64Decode(packet.encryptedPayload);
+          voiceCallEngine.receiveFallbackVideoFrame(jpeg);
+        } catch (_) {}
+      }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.typing) {
+      final meta = _decodeMetadata(packet.metadataJson);
+      final active = (meta['isTyping'] as bool?) ?? true;
+      final groupId = packet.groupId;
+      final key = groupId.isNotEmpty
+          ? 'group:$groupId|${packet.senderId.trim().toLowerCase()}'
+          : packet.senderId.trim().toLowerCase();
+      if (active) {
+        _typingExpiryMs[key] = DateTime.now().millisecondsSinceEpoch + 4500;
+      } else {
+        _typingExpiryMs.remove(key);
+      }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.peerGpsSync) {
+      await _handleIncomingPeerGpsSync(self, packet);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.sosAlert) {
+      final meta = _decodeMetadata(packet.metadataJson);
+      await _handleIncomingSosAlert(
+        self: self,
+        alertId: (meta['alertId'] as String?) ?? packet.packetId,
+        senderUsername: packet.senderId.trim().toLowerCase(),
+        senderDisplayName: packet.senderName,
+        senderAvatarBase64: packet.senderAvatarBase64,
+        lat: (meta['lat'] as num?)?.toDouble() ?? 0.0,
+        lng: (meta['lng'] as num?)?.toDouble() ?? 0.0,
+        accuracy: (meta['accuracy'] as num?)?.toDouble() ?? 0.0,
+        altitude: (meta['altitude'] as num?)?.toDouble() ?? 0.0,
+        batteryPercent: (meta['batteryPercent'] as num?)?.toInt() ?? 100,
+        timestampMs: (meta['timestampMs'] as num?)?.toInt() ?? packet.timestamp,
+        viaPath: packet.visitedNodes.join(' -> '),
+        hopCount: packet.hopsTraversed,
+      );
+      return;
+    }
+
+    if (packet.type == MeshPacketType.sosStop) {
+      _handleIncomingSosStop(packet.senderId.trim().toLowerCase());
+      return;
+    }
+
     if (packet.type == MeshPacketType.presence) {
       await _handleIncomingPresence(self, packet, directSocketIp);
       return;
@@ -2470,76 +2717,250 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
 
+    if (packet.type == MeshPacketType.msgRead) {
+      final readAt = packet.timestamp > 0
+          ? packet.timestamp
+          : DateTime.now().millisecondsSinceEpoch;
+      final convKey = packet.groupId.isNotEmpty
+          ? 'group:${packet.groupId}'
+          : packet.senderId;
+      await db.markOutgoingMessagesRead(
+        ownerUsername: self.username,
+        peerUsername: convKey,
+        readAtMs: readAt,
+      );
+      onMessagesUpdated?.call(convKey);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.msgReact) {
+      final meta = _decodeMetadata(packet.metadataJson);
+      final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
+      final emoji = (meta['emoji'] as String?) ?? '';
+      if (msgId.isNotEmpty) {
+        final msg = await db.getMessageById(msgId);
+        if (msg != null) {
+          final updated = Map<String, String>.from(msg.reactions);
+          final sender = packet.senderId.trim().toLowerCase();
+          if (emoji.isEmpty || updated[sender] == emoji) {
+            updated.remove(sender);
+          } else {
+            updated[sender] = emoji;
+          }
+          await db.updateMessage(msg.copyWith(reactions: updated));
+          onMessagesUpdated?.call(msg.peerUsername);
+        }
+      }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.msgEdit) {
+      final meta = _decodeMetadata(packet.metadataJson);
+      final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
+      final newContent = (meta['newContent'] as String?) ?? '';
+      if (msgId.isNotEmpty && newContent.isNotEmpty) {
+        final msg = await db.getMessageById(msgId);
+        if (msg != null &&
+            msg.senderId.toLowerCase() == packet.senderId.toLowerCase() &&
+            !msg.isDeleted) {
+          await db.updateMessage(
+            msg.copyWith(content: newContent, isEdited: true),
+          );
+          onMessagesUpdated?.call(msg.peerUsername);
+          onPeersUpdated?.call();
+        }
+      }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.msgPin) {
+      final meta = _decodeMetadata(packet.metadataJson);
+      final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
+      final pinned = (meta['pinned'] as bool?) ?? true;
+      if (msgId.isNotEmpty) {
+        final msg = await db.getMessageById(msgId);
+        if (msg != null) {
+          await db.updateMessage(msg.copyWith(isPinned: pinned));
+          onMessagesUpdated?.call(msg.peerUsername);
+        }
+      }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.pollVote) {
+      final meta = _decodeMetadata(packet.metadataJson);
+      final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
+      final selected = (meta['selectedIndices'] as List<dynamic>?)
+              ?.whereType<num>()
+              .map((n) => n.toInt())
+              .toList() ??
+          const <int>[];
+      if (msgId.isNotEmpty) {
+        final msg = await db.getMessageById(msgId);
+        if (msg != null && msg.kind == MessageKind.poll) {
+          final pollData = Map<String, dynamic>.from(msg.metadataMap);
+          final votesRaw = pollData['votes'];
+          final votes = <String, List<int>>{};
+          if (votesRaw is Map) {
+            for (final e in votesRaw.entries) {
+              if (e.value is List) {
+                votes[e.key.toString()] = (e.value as List)
+                    .whereType<num>()
+                    .map((n) => n.toInt())
+                    .toList();
+              }
+            }
+          }
+          votes[packet.senderId.trim().toLowerCase()] = selected;
+          pollData['votes'] = votes;
+          await db.updateMessage(
+            msg.copyWith(metadataJson: jsonEncode(pollData)),
+          );
+          onMessagesUpdated?.call(msg.peerUsername);
+        }
+      }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.storyPost) {
+      await _handleIncomingStoryPost(self, packet);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.storyView) {
+      final storyId = packet.ackForPacketId;
+      if (storyId.isNotEmpty) {
+        await db.addStoryViewer(
+          ownerUsername: self.username,
+          storyId: storyId,
+          viewerUsername: packet.senderId,
+        );
+        onStoriesUpdated?.call();
+      }
+      return;
+    }
+
     if (packet.type == MeshPacketType.deleteMsg) {
       final msgId = packet.ackForPacketId;
       if (msgId.isNotEmpty) {
-        await db.deleteMessage(
-          ownerUsername: self.username,
-          peerUsername: packet.senderId,
-          messageId: msgId,
-        );
-        onMessagesUpdated?.call(packet.senderId);
+        final existing = await db.getMessageById(msgId);
+        if (existing != null) {
+          await db.updateMessage(
+            existing.copyWith(
+              content: '🚫 This message was deleted',
+              isDeleted: true,
+              isPinned: false,
+              clearMediaLocalPath: true,
+            ),
+          );
+          onMessagesUpdated?.call(existing.peerUsername);
+        } else {
+          await db.deleteMessage(
+            ownerUsername: self.username,
+            peerUsername: packet.senderId,
+            messageId: msgId,
+          );
+          onMessagesUpdated?.call(packet.senderId);
+        }
         onPeersUpdated?.call();
         _appendEvent('Deleted message requested by @${packet.senderId}');
       }
       return;
     }
 
-    if (packet.type == MeshPacketType.videoStart) {
+    if (packet.type == MeshPacketType.videoStart ||
+        packet.type == MeshPacketType.fileStart) {
       await _handleIncomingVideoStart(self, packet, directSocketIp);
       return;
     }
 
-    if (packet.type == MeshPacketType.videoChunk) {
+    if (packet.type == MeshPacketType.videoChunk ||
+        packet.type == MeshPacketType.fileChunk) {
       await _handleIncomingVideoChunk(self, packet, directSocketIp);
       return;
     }
 
     if (packet.type == MeshPacketType.text ||
-        packet.type == MeshPacketType.image) {
+        packet.type == MeshPacketType.image ||
+        packet.type == MeshPacketType.voiceNote ||
+        packet.type == MeshPacketType.pollCreate) {
       _removedFriendIds.remove(packet.senderId);
+      var msgKind = MessageKind.text;
+      if (packet.type == MeshPacketType.image) {
+        msgKind = MessageKind.image;
+      } else if (packet.type == MeshPacketType.voiceNote) {
+        msgKind = MessageKind.audio;
+      } else if (packet.type == MeshPacketType.pollCreate) {
+        msgKind = MessageKind.poll;
+      } else if (packet.messageKind == MessageKind.location.name) {
+        msgKind = MessageKind.location;
+      }
+
       String body = '[Encrypted message could not be verified]';
       String? mediaPath;
-      try {
-        final clear = await CryptoService.decryptFromPeer(
-          cipherTextBase64: packet.encryptedPayload,
-          ivBase64: packet.iv,
-          receiverPrivateKeyJson: self.privateKeyJson,
-          senderPublicKeyBase64: packet.senderPublicKey,
-        );
-        if (packet.type == MeshPacketType.image) {
-          final bytes = base64Decode(clear);
-          mediaPath = await ImageCompressionService.saveIncomingBytes(
-            messageId: packet.packetId,
-            bytes: bytes,
+      int fileSize = packet.fileSizeBytes;
+      if (packet.type == MeshPacketType.pollCreate &&
+          packet.encryptedPayload.isEmpty) {
+        final meta = _decodeMetadata(packet.metadataJson);
+        body = (meta['question'] as String?) ?? 'Poll';
+      } else {
+        try {
+          final clear = await CryptoService.decryptFromPeer(
+            cipherTextBase64: packet.encryptedPayload,
+            ivBase64: packet.iv,
+            receiverPrivateKeyJson: self.privateKeyJson,
+            senderPublicKeyBase64: packet.senderPublicKey,
           );
-          body = 'Photo';
-        } else {
-          body = clear;
-        }
-      } catch (_) {}
+          if (msgKind == MessageKind.image) {
+            final bytes = base64Decode(clear);
+            mediaPath = await ImageCompressionService.saveIncomingBytes(
+              messageId: packet.packetId,
+              bytes: bytes,
+            );
+            fileSize = bytes.length;
+            body = 'Photo';
+          } else if (msgKind == MessageKind.audio) {
+            final bytes = base64Decode(clear);
+            mediaPath = await ImageCompressionService.voiceNotePath(
+              messageId: packet.packetId,
+            );
+            await File(mediaPath).writeAsBytes(bytes, flush: true);
+            fileSize = bytes.length;
+            body = 'Voice message';
+          } else {
+            body = clear;
+          }
+        } catch (_) {}
+      }
+
+      final convKey = packet.groupId.isNotEmpty
+          ? 'group:${packet.groupId}'
+          : packet.senderId;
 
       final msg = ChatMessage(
         id: packet.packetId,
         ownerUsername: self.username,
-        peerUsername: packet.senderId,
+        peerUsername: convKey,
         senderId: packet.senderId,
-        receiverId: self.username,
+        receiverId: packet.groupId.isNotEmpty ? packet.groupId : self.username,
         content: body,
-        kind: packet.type == MeshPacketType.image
-            ? MessageKind.image
-            : MessageKind.text,
+        kind: msgKind,
         mediaLocalPath: mediaPath,
         timestamp: packet.timestamp,
         isOutgoing: false,
         status: DeliveryStatus.delivered,
         hopCount: packet.hopsTraversed,
         viaPath: packet.visitedNodes.join(' -> '),
+        fileSizeBytes: fileSize,
+        replyToId: packet.replyToId,
+        replyToSender: packet.replyToSender,
+        replyToPreview: packet.replyToPreview,
+        metadataJson: packet.metadataJson,
       );
       await db.insertMessage(msg);
 
       final existingPeer = await db.getPeer(self.username, packet.senderId);
-      final unread = _activeChatPeerId == packet.senderId
+      final unread = _activeChatPeerId == convKey
           ? 0
           : (existingPeer?.unreadCount ?? 0) + 1;
 
@@ -2570,16 +2991,44 @@ class WifiMeshEngine extends ChangeNotifier {
           bleDeviceId: existingPeer?.effectiveBleDeviceId,
           lastIpAddress: resolvedWifi,
           deviceAddress: existingPeer?.deviceAddress,
-          lastMessagePreview: body,
+          lastMessagePreview: _previewForKind(msgKind, body),
           lastSeenMs: packet.timestamp,
           unreadCount: unread,
+          isMuted: existingPeer?.isMuted ?? false,
         ),
       );
 
       _sendAck(self, packet, fromLinkId);
-      onMessagesUpdated?.call(packet.senderId);
+      if (msgKind == MessageKind.location) {
+        final loc = OfflineLocationHelper.parseMetadata(
+          packet.metadataJson,
+          fallbackText: body,
+        );
+        if (loc != null) {
+          unawaited(
+            _recordPeerGpsPin(
+              self: self,
+              senderUsername: packet.senderId.trim().toLowerCase(),
+              senderDisplayName: packet.senderName,
+              senderAvatarBase64: packet.senderAvatarBase64,
+              lat: loc.lat,
+              lng: loc.lng,
+              accuracy: loc.accuracy,
+              altitude: 0.0,
+              timestampMs: packet.timestamp,
+              hopCount: packet.hopsTraversed,
+              viaPeerName: packet.visitedNodes.length > 1
+                  ? packet.visitedNodes[packet.visitedNodes.length - 1]
+                  : null,
+            ),
+          );
+        }
+      }
+      onMessagesUpdated?.call(convKey);
       onPeersUpdated?.call();
-    } else if (packet.type == MeshPacketType.callOffer) {
+    } else if (packet.type == MeshPacketType.callOffer ||
+        packet.type == MeshPacketType.videoCallOffer) {
+      final isVideo = packet.type == MeshPacketType.videoCallOffer;
       final peerIp = packet.hopsTraversed <= 1
           ? (directSocketIp ??
               _resolveLockedWifiIp(packet.senderId) ??
@@ -2591,7 +3040,9 @@ class WifiMeshEngine extends ChangeNotifier {
       final avatar = packet.senderAvatarBase64.isNotEmpty
           ? packet.senderAvatarBase64
           : (existing?.avatarBase64 ?? '');
-      _appendEvent('Incoming CALL_INVITE via TCP from @${packet.senderId} ($peerIp)');
+      _appendEvent(
+        'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via TCP from @${packet.senderId} ($peerIp)',
+      );
       voiceCallEngine.setIncomingRinging(
         callId: packet.packetId,
         peerUsername: packet.senderId,
@@ -2599,8 +3050,11 @@ class WifiMeshEngine extends ChangeNotifier {
         peerAvatarBase64: avatar,
         peerIp: peerIp,
         peerUdpPort: packet.voiceUdpPort > 0 ? packet.voiceUdpPort : voiceUdpPort,
+        isVideoCall: isVideo,
       );
-    } else if (packet.type == MeshPacketType.callAccept) {
+    } else if (packet.type == MeshPacketType.callAccept ||
+        packet.type == MeshPacketType.videoCallAccept) {
+      final isVideo = packet.type == MeshPacketType.videoCallAccept;
       final peerIp = packet.hopsTraversed <= 1
           ? (directSocketIp ??
               _resolveLockedWifiIp(packet.senderId) ??
@@ -2612,11 +3066,81 @@ class WifiMeshEngine extends ChangeNotifier {
       await voiceCallEngine.startActiveCall(
         remoteIp: peerIp,
         remotePort: packet.voiceUdpPort > 0 ? packet.voiceUdpPort : voiceUdpPort,
+        isVideoCall: isVideo ? true : null,
       );
     } else if (packet.type == MeshPacketType.callDecline ||
-        packet.type == MeshPacketType.callEnd) {
+        packet.type == MeshPacketType.callEnd ||
+        packet.type == MeshPacketType.videoCallDecline ||
+        packet.type == MeshPacketType.videoCallEnd) {
       await voiceCallEngine.endCall('Call ended by @${packet.senderId}');
     }
+  }
+
+  Map<String, dynamic> _decodeMetadata(String? rawJson) {
+    if (rawJson == null || rawJson.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } catch (_) {}
+    return const {};
+  }
+
+  String _previewForKind(MessageKind kind, String fallback) {
+    return switch (kind) {
+      MessageKind.image => '📷 Photo',
+      MessageKind.video => '🎥 Video',
+      MessageKind.audio => '🎤 Voice message',
+      MessageKind.file => '📎 $fallback',
+      MessageKind.location => '📍 Location',
+      MessageKind.poll => '📊 Poll: $fallback',
+      MessageKind.text => fallback,
+    };
+  }
+
+  Future<void> _handleIncomingStoryPost(
+    LocalAccount self,
+    MeshPacket packet,
+  ) async {
+    final sender = packet.senderId.trim().toLowerCase();
+    if (sender.isEmpty || sender == self.username.toLowerCase()) return;
+    final meta = _decodeMetadata(packet.metadataJson);
+    final kind = (meta['kind'] as String?) ?? 'text';
+    final content = (meta['content'] as String?) ?? '';
+    final bgColor = (meta['bgColorValue'] as num?)?.toInt() ?? 0xFF0B6E5C;
+    final createdAt = (meta['createdAtMs'] as num?)?.toInt() ?? packet.timestamp;
+    final expiresAt = (meta['expiresAtMs'] as num?)?.toInt() ??
+        (createdAt + const Duration(hours: 24).inMilliseconds);
+    if (DateTime.now().millisecondsSinceEpoch > expiresAt) return;
+
+    String? mediaPath;
+    if (kind == 'image' && packet.encryptedPayload.isNotEmpty) {
+      try {
+        final bytes = base64Decode(packet.encryptedPayload);
+        mediaPath = await ImageCompressionService.saveIncomingBytes(
+          messageId: 'story_${packet.packetId}',
+          bytes: bytes,
+        );
+      } catch (_) {}
+    }
+
+    await db.upsertStory(
+      MeshStory(
+        id: packet.packetId,
+        ownerUsername: self.username,
+        authorUsername: sender,
+        authorDisplayName: packet.senderName.isNotEmpty ? packet.senderName : sender,
+        authorAvatarBase64: packet.senderAvatarBase64,
+        kind: kind,
+        content: content,
+        bgColorValue: bgColor,
+        mediaLocalPath: mediaPath,
+        createdAtMs: createdAt,
+        expiresAtMs: expiresAt,
+      ),
+    );
+    _appendEvent('New 24h status update from @$sender');
+    onStoriesUpdated?.call();
+    notifyListeners();
   }
 
   Future<void> _handleIncomingPresence(
@@ -2717,6 +3241,7 @@ class WifiMeshEngine extends ChangeNotifier {
         lastMessagePreview: existing?.lastMessagePreview ?? 'Group created',
         lastActivityMs: existing?.lastActivityMs ?? packet.timestamp,
         unreadCount: existing?.unreadCount ?? 0,
+        isMuted: existing?.isMuted ?? false,
       ),
     );
     _appendEvent(
@@ -2766,6 +3291,7 @@ class WifiMeshEngine extends ChangeNotifier {
     } catch (_) {}
 
     String? mediaPath;
+    int fileSize = packet.fileSizeBytes;
     var previewText = clear;
     if (kind == MessageKind.image && clear != '[Encrypted group message]') {
       try {
@@ -2774,7 +3300,18 @@ class WifiMeshEngine extends ChangeNotifier {
           messageId: packet.packetId,
           bytes: bytes,
         );
+        fileSize = bytes.length;
         previewText = 'Photo';
+      } catch (_) {}
+    } else if (kind == MessageKind.audio && clear != '[Encrypted group message]') {
+      try {
+        final bytes = base64Decode(clear);
+        mediaPath = await ImageCompressionService.voiceNotePath(
+          messageId: packet.packetId,
+        );
+        await File(mediaPath).writeAsBytes(bytes, flush: true);
+        fileSize = bytes.length;
+        previewText = 'Voice message';
       } catch (_) {}
     }
 
@@ -2794,8 +3331,38 @@ class WifiMeshEngine extends ChangeNotifier {
         status: DeliveryStatus.delivered,
         hopCount: packet.hopsTraversed,
         viaPath: packet.visitedNodes.join(' -> '),
+        fileSizeBytes: fileSize,
+        replyToId: packet.replyToId,
+        replyToSender: packet.replyToSender,
+        replyToPreview: packet.replyToPreview,
+        metadataJson: packet.metadataJson,
       ),
     );
+    if (kind == MessageKind.location) {
+      final loc = OfflineLocationHelper.parseMetadata(
+        packet.metadataJson,
+        fallbackText: previewText,
+      );
+      if (loc != null) {
+        unawaited(
+          _recordPeerGpsPin(
+            self: self,
+            senderUsername: packet.senderId.trim().toLowerCase(),
+            senderDisplayName: packet.senderName,
+            senderAvatarBase64: packet.senderAvatarBase64,
+            lat: loc.lat,
+            lng: loc.lng,
+            accuracy: loc.accuracy,
+            altitude: 0.0,
+            timestampMs: packet.timestamp,
+            hopCount: packet.hopsTraversed,
+            viaPeerName: packet.visitedNodes.length > 1
+                ? packet.visitedNodes[packet.visitedNodes.length - 1]
+                : null,
+          ),
+        );
+      }
+    }
 
     final mergedMembers = <String>{
       ...?existing?.members,
@@ -2813,9 +3380,10 @@ class WifiMeshEngine extends ChangeNotifier {
             : (existing?.groupName ?? 'Mesh Group'),
         creatorUsername: existing?.creatorUsername ?? packet.senderId,
         members: mergedMembers,
-        lastMessagePreview: '@${packet.senderId}: $previewText',
+        lastMessagePreview: '@${packet.senderId}: ${_previewForKind(kind, previewText)}',
         lastActivityMs: packet.timestamp,
         unreadCount: unread,
+        isMuted: existing?.isMuted ?? false,
       ),
     );
 
@@ -2835,12 +3403,21 @@ class WifiMeshEngine extends ChangeNotifier {
     final convKey = packet.groupId.isNotEmpty
         ? 'group:${packet.groupId}'
         : packet.senderId;
-    final fileName =
-        packet.fileName.isNotEmpty ? packet.fileName : 'video.mp4';
-    final destPath = await ImageCompressionService.videoDestinationPath(
-      messageId: msgId,
-      fileName: fileName,
-    );
+    final isFile = packet.type == MeshPacketType.fileStart ||
+        packet.messageKind == MessageKind.file.name;
+    final msgKind = isFile ? MessageKind.file : MessageKind.video;
+    final fileName = packet.fileName.isNotEmpty
+        ? packet.fileName
+        : (isFile ? 'attachment.bin' : 'video.mp4');
+    final destPath = isFile
+        ? await ImageCompressionService.fileDestinationPath(
+            messageId: msgId,
+            fileName: fileName,
+          )
+        : await ImageCompressionService.videoDestinationPath(
+            messageId: msgId,
+            fileName: fileName,
+          );
     final partPath = '$destPath.part';
     try {
       final partFile = File(partPath);
@@ -2848,7 +3425,7 @@ class WifiMeshEngine extends ChangeNotifier {
       await partFile.create(recursive: true);
     } catch (_) {}
 
-    if (packet.thumbnailBase64.isNotEmpty) {
+    if (!isFile && packet.thumbnailBase64.isNotEmpty) {
       try {
         await ImageCompressionService.saveVideoThumbnailBytes(
           videoPath: destPath,
@@ -2866,9 +3443,14 @@ class WifiMeshEngine extends ChangeNotifier {
       groupId: packet.groupId,
       groupName: packet.groupName,
       fileName: fileName,
+      fileSizeBytes: packet.fileSizeBytes,
+      kind: msgKind,
       destPath: destPath,
       partPath: partPath,
       totalChunks: packet.totalChunks.clamp(1, 100000),
+      replyToId: packet.replyToId,
+      replyToSender: packet.replyToSender,
+      replyToPreview: packet.replyToPreview,
     );
     _transferProgress[msgId] = 0.01;
 
@@ -2880,13 +3462,18 @@ class WifiMeshEngine extends ChangeNotifier {
         senderId: packet.senderId,
         receiverId: packet.groupId.isNotEmpty ? packet.groupId : self.username,
         content: fileName,
-        kind: MessageKind.video,
+        kind: msgKind,
         mediaLocalPath: null,
         timestamp: packet.timestamp,
         isOutgoing: false,
         status: DeliveryStatus.pending,
         hopCount: packet.hopsTraversed,
         viaPath: packet.visitedNodes.join(' -> '),
+        fileSizeBytes: packet.fileSizeBytes,
+        replyToId: packet.replyToId,
+        replyToSender: packet.replyToSender,
+        replyToPreview: packet.replyToPreview,
+        metadataJson: packet.metadataJson,
       ),
     );
 
@@ -2896,7 +3483,7 @@ class WifiMeshEngine extends ChangeNotifier {
         final unread = _activeChatPeerId == convKey ? 0 : grp.unreadCount + 1;
         await db.upsertGroup(
           grp.copyWith(
-            lastMessagePreview: '@${packet.senderId}: Video',
+            lastMessagePreview: '@${packet.senderId}: ${isFile ? "📎 $fileName" : "Video"}',
             lastActivityMs: packet.timestamp,
             unreadCount: unread,
           ),
@@ -2928,13 +3515,16 @@ class WifiMeshEngine extends ChangeNotifier {
           bleDeviceId: existingPeer?.effectiveBleDeviceId,
           lastIpAddress: resolvedVideoWifi,
           deviceAddress: existingPeer?.deviceAddress,
-          lastMessagePreview: 'Video',
+          lastMessagePreview: isFile ? '📎 $fileName' : 'Video',
           lastSeenMs: packet.timestamp,
           unreadCount: unread,
+          isMuted: existingPeer?.isMuted ?? false,
         ),
       );
     }
-    _appendEvent('Receiving video "$fileName" from @${packet.senderId}...');
+    _appendEvent(
+      'Receiving ${isFile ? "file" : "video"} "$fileName" from @${packet.senderId}...',
+    );
     onMessagesUpdated?.call(convKey);
     onPeersUpdated?.call();
     notifyListeners();
@@ -2972,9 +3562,10 @@ class WifiMeshEngine extends ChangeNotifier {
         }
         await partFile.rename(transfer.destPath);
 
-        if (!await File(
-          ImageCompressionService.thumbnailPathForVideo(transfer.destPath),
-        ).exists()) {
+        if (transfer.kind == MessageKind.video &&
+            !await File(
+              ImageCompressionService.thumbnailPathForVideo(transfer.destPath),
+            ).exists()) {
           final thumb =
               await PlatformBridge.getVideoThumbnail(transfer.destPath);
           if (thumb != null) {
@@ -3014,7 +3605,9 @@ class WifiMeshEngine extends ChangeNotifier {
         final convKey = transfer.groupId.isNotEmpty
             ? 'group:${transfer.groupId}'
             : packet.senderId;
-        _appendEvent('Video "${transfer.fileName}" received from @${packet.senderId}');
+        _appendEvent(
+          '${transfer.kind == MessageKind.file ? "File" : "Video"} "${transfer.fileName}" received from @${packet.senderId}',
+        );
         onMessagesUpdated?.call(convKey);
         onPeersUpdated?.call();
       } else if (transfer.receivedChunks % 2 == 0 ||
@@ -3024,7 +3617,7 @@ class WifiMeshEngine extends ChangeNotifier {
     } catch (e) {
       _incomingVideoTransfers.remove(msgId);
       _transferProgress.remove(msgId);
-      _appendEvent('Video receive failed: $e');
+      _appendEvent('Transfer receive failed: $e');
       notifyListeners();
     }
   }
@@ -3064,17 +3657,32 @@ class WifiMeshEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> sendTextMessage(String targetPeerId, String plaintext) async {
+  Future<void> sendTextMessage(
+    String targetPeerId,
+    String plaintext, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
     _removedFriendIds.remove(targetPeerId);
     await _sendEncrypted(
       targetPeerId: targetPeerId,
       kind: MessageKind.text,
       displayContent: plaintext,
       rawPayload: plaintext,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
     );
   }
 
-  Future<void> sendImageMessage(String targetPeerId, String sourcePath) async {
+  Future<void> sendImageMessage(
+    String targetPeerId,
+    String sourcePath, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
     _removedFriendIds.remove(targetPeerId);
     final msgId = const Uuid().v4();
     final compressed = await ImageCompressionService.compressAndSave(
@@ -3089,10 +3697,115 @@ class WifiMeshEngine extends ChangeNotifier {
       rawPayload: base64Encode(compressed.jpegBytes),
       mediaLocalPath: compressed.localPath,
       forcedId: msgId,
+      fileSizeBytes: compressed.jpegBytes.length,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
     );
   }
 
-  Future<String?> sendVideoMessage(String targetPeerId, String sourcePath) async {
+  Future<void> sendVoiceNoteMessage(
+    String targetPeerId, {
+    required String localPath,
+    required int durationMs,
+    int fileSizeBytes = 0,
+    List<int>? waveform,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    final file = File(localPath);
+    if (!await file.exists()) return;
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) return;
+    _removedFriendIds.remove(targetPeerId);
+    final msgId = const Uuid().v4();
+    final meta = jsonEncode({
+      'durationMs': durationMs,
+      if (waveform != null) 'waveform': waveform,
+    });
+    await _sendEncrypted(
+      targetPeerId: targetPeerId,
+      kind: MessageKind.audio,
+      displayContent: 'Voice message',
+      rawPayload: base64Encode(bytes),
+      mediaLocalPath: localPath,
+      forcedId: msgId,
+      fileSizeBytes: fileSizeBytes > 0 ? fileSizeBytes : bytes.length,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: meta,
+    );
+  }
+
+  Future<void> sendLocationMessage(
+    String targetPeerId, {
+    required double lat,
+    required double lng,
+    double accuracy = 0.0,
+    String label = '',
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    _removedFriendIds.remove(targetPeerId);
+    final coords = '${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}';
+    final meta = jsonEncode({
+      'lat': lat,
+      'lng': lng,
+      'accuracy': accuracy,
+      'label': label,
+    });
+    await _sendEncrypted(
+      targetPeerId: targetPeerId,
+      kind: MessageKind.location,
+      displayContent: label.isNotEmpty ? '$label ($coords)' : coords,
+      rawPayload: coords,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: meta,
+    );
+  }
+
+  Future<void> sendPollMessage(
+    String targetPeerId, {
+    required String question,
+    required List<String> options,
+    bool allowMultiple = false,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    _removedFriendIds.remove(targetPeerId);
+    final msgId = const Uuid().v4();
+    final meta = jsonEncode({
+      'question': question,
+      'options': options,
+      'allowMultiple': allowMultiple,
+      'votes': <String, List<int>>{},
+    });
+    await _sendEncrypted(
+      targetPeerId: targetPeerId,
+      kind: MessageKind.poll,
+      displayContent: question,
+      rawPayload: question,
+      forcedId: msgId,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: meta,
+    );
+  }
+
+  Future<String?> sendVideoMessage(
+    String targetPeerId,
+    String sourcePath, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
     final self = _account;
     if (self == null) return 'Not signed in';
     final srcFile = File(sourcePath);
@@ -3142,6 +3855,10 @@ class WifiMeshEngine extends ChangeNotifier {
         status: DeliveryStatus.pending,
         hopCount: route?.hopCount ?? 1,
         viaPath: route?.viaNodeName ?? 'Wi-Fi TCP',
+        fileSizeBytes: sizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
       ),
     );
 
@@ -3162,8 +3879,9 @@ class WifiMeshEngine extends ChangeNotifier {
         bleDeviceId: peer?.effectiveBleDeviceId,
         lastIpAddress: lockedIp,
         deviceAddress: peer?.deviceAddress,
-        lastMessagePreview: 'Video: $fileName',
+        lastMessagePreview: '🎥 Video: $fileName',
         lastSeenMs: now,
+        isMuted: peer?.isMuted ?? false,
       ),
     );
     onMessagesUpdated?.call(targetPeerId);
@@ -3179,6 +3897,107 @@ class WifiMeshEngine extends ChangeNotifier {
         fileSizeBytes: sizeBytes,
         thumbnailBase64: thumbBase64,
         timestamp: now,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+      ),
+    );
+    return null;
+  }
+
+  Future<String?> sendFileMessage(
+    String targetPeerId,
+    String sourcePath, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    final self = _account;
+    if (self == null) return 'Not signed in';
+    final srcFile = File(sourcePath);
+    if (!await srcFile.exists()) return 'Selected file was not found';
+    final sizeBytes = await srcFile.length();
+    if (sizeBytes <= 0) return 'Selected file is empty';
+    if (sizeBytes > 100 * 1024 * 1024) {
+      return 'File exceeds 100 MB offline Wi-Fi limit';
+    }
+
+    _removedFriendIds.remove(targetPeerId);
+    final msgId = const Uuid().v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final fileName = p.basename(sourcePath);
+    final localPath = await ImageCompressionService.copyFileToChatMedia(
+      sourcePath: sourcePath,
+      messageId: msgId,
+      preferredFileName: fileName,
+    );
+
+    final peer = await db.getPeer(self.username, targetPeerId);
+    final route = _router.getRoute(targetPeerId);
+    final lockedIp =
+        _resolveLockedWifiIp(targetPeerId) ?? peer?.effectiveWifiIp;
+
+    await db.insertMessage(
+      ChatMessage(
+        id: msgId,
+        ownerUsername: self.username,
+        peerUsername: targetPeerId,
+        senderId: self.username,
+        receiverId: targetPeerId,
+        content: fileName,
+        kind: MessageKind.file,
+        mediaLocalPath: localPath,
+        timestamp: now,
+        isOutgoing: true,
+        status: DeliveryStatus.pending,
+        hopCount: route?.hopCount ?? 1,
+        viaPath: route?.viaNodeName ?? 'Wi-Fi TCP',
+        fileSizeBytes: sizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+      ),
+    );
+
+    await db.upsertPeer(
+      PeerContact(
+        ownerUsername: self.username,
+        username: targetPeerId,
+        displayName: peer?.displayName ?? route?.displayName ?? targetPeerId,
+        publicKeyBase64: (route?.publicKeyBase64.isNotEmpty == true)
+            ? route!.publicKeyBase64
+            : (peer?.publicKeyBase64 ?? ''),
+        avatarBase64: peer?.avatarBase64 ?? route?.avatarBase64 ?? '',
+        isFriend: true,
+        reachability: peer?.reachability ?? PeerReachability.offline,
+        hopCount: route?.hopCount ?? 0,
+        viaPeerName: route?.viaNodeName,
+        wifiIp: lockedIp,
+        bleDeviceId: peer?.effectiveBleDeviceId,
+        lastIpAddress: lockedIp,
+        deviceAddress: peer?.deviceAddress,
+        lastMessagePreview: '📎 $fileName',
+        lastSeenMs: now,
+        isMuted: peer?.isMuted ?? false,
+      ),
+    );
+    onMessagesUpdated?.call(targetPeerId);
+    onPeersUpdated?.call();
+
+    unawaited(
+      _streamVideoOverTcp(
+        self: self,
+        targetPeerId: targetPeerId,
+        messageId: msgId,
+        localPath: localPath,
+        fileName: fileName,
+        fileSizeBytes: sizeBytes,
+        thumbnailBase64: '',
+        timestamp: now,
+        isFile: true,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
       ),
     );
     return null;
@@ -3195,6 +4014,10 @@ class WifiMeshEngine extends ChangeNotifier {
     required int timestamp,
     String groupId = '',
     String groupName = '',
+    bool isFile = false,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
   }) async {
     if (groupId.isEmpty && _transferProgress.containsKey(messageId)) return;
     final peer = await db.getPeer(self.username, targetPeerId);
@@ -3225,7 +4048,9 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     if (links.isEmpty || targetPubKey.isEmpty) {
-      _appendEvent('Video queued until @$targetPeerId connects over Wi-Fi');
+      _appendEvent(
+        '${isFile ? "File" : "Video"} queued until @$targetPeerId connects over Wi-Fi',
+      );
       return;
     }
 
@@ -3238,7 +4063,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
       final startPkt = MeshPacket(
         packetId: messageId,
-        type: MeshPacketType.videoStart,
+        type: isFile ? MeshPacketType.fileStart : MeshPacketType.videoStart,
         senderId: self.username,
         senderName: self.displayName,
         senderPublicKey: self.publicKeyBase64,
@@ -3254,6 +4079,10 @@ class WifiMeshEngine extends ChangeNotifier {
         thumbnailBase64: thumbnailBase64,
         groupId: groupId,
         groupName: groupName,
+        messageKind: isFile ? MessageKind.file.name : MessageKind.video.name,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
         timestamp: timestamp,
       );
       _router.markPacketSeenLocally(startPkt.packetId);
@@ -3281,7 +4110,7 @@ class WifiMeshEngine extends ChangeNotifier {
         );
         final chunkPkt = MeshPacket(
           packetId: '$messageId:$i',
-          type: MeshPacketType.videoChunk,
+          type: isFile ? MeshPacketType.fileChunk : MeshPacketType.videoChunk,
           senderId: self.username,
           senderName: self.displayName,
           senderPublicKey: self.publicKeyBase64,
@@ -3305,7 +4134,9 @@ class WifiMeshEngine extends ChangeNotifier {
         }
         if (!chunkOk) {
           _transferProgress.remove(messageId);
-          _appendEvent('Video stream interrupted at chunk ${i + 1}/$totalChunks');
+          _appendEvent(
+            '${isFile ? "File" : "Video"} stream interrupted at chunk ${i + 1}/$totalChunks',
+          );
           notifyListeners();
           return;
         }
@@ -3321,12 +4152,16 @@ class WifiMeshEngine extends ChangeNotifier {
         hopCount: route?.hopCount ?? 1,
         viaPath: 'Wi-Fi TCP',
       );
-      _appendEvent('Video "$fileName" sent to @$targetPeerId');
-      onMessagesUpdated?.call(groupId.isNotEmpty ? 'group:$groupId' : targetPeerId);
+      _appendEvent(
+        '${isFile ? "File" : "Video"} "$fileName" sent to @$targetPeerId',
+      );
+      onMessagesUpdated?.call(
+        groupId.isNotEmpty ? 'group:$groupId' : targetPeerId,
+      );
       notifyListeners();
     } catch (e) {
       _transferProgress.remove(messageId);
-      _appendEvent('Video send error: $e');
+      _appendEvent('${isFile ? "File" : "Video"} send error: $e');
       notifyListeners();
     }
   }
@@ -3338,58 +4173,36 @@ class WifiMeshEngine extends ChangeNotifier {
   }) async {
     final self = _account;
     if (self == null) return;
-    await db.deleteMessage(
-      ownerUsername: self.username,
-      peerUsername: peerUsername,
-      messageId: messageId,
-    );
+    if (forEveryone) {
+      final existing = await db.getMessageById(messageId);
+      if (existing != null) {
+        await db.updateMessage(
+          existing.copyWith(
+            content: '🚫 This message was deleted',
+            isDeleted: true,
+            isPinned: false,
+            clearMediaLocalPath: true,
+          ),
+        );
+      }
+    } else {
+      await db.deleteMessage(
+        ownerUsername: self.username,
+        peerUsername: peerUsername,
+        messageId: messageId,
+      );
+    }
     _transferProgress.remove(messageId);
     onMessagesUpdated?.call(peerUsername);
     onPeersUpdated?.call();
 
     if (forEveryone) {
-      final delPkt = MeshPacket(
+      await _dispatchControlPacketForConversation(
+        conversationKey: peerUsername,
         type: MeshPacketType.deleteMsg,
-        senderId: self.username,
-        senderName: self.displayName,
-        senderPublicKey: self.publicKeyBase64,
-        receiverId: peerUsername,
-        hopCount: 0,
-        maxHops: _settings.hopLimit,
-        visitedNodes: [self.username],
         ackForPacketId: messageId,
-        senderIp: _localIp,
       );
-      _router.markPacketSeenLocally(delPkt.packetId);
-      final bytes = delPkt.toJsonBytes();
-
-      var links = _router
-          .resolveOutboundLinks(targetPeerId: peerUsername)
-          .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
-          .toList();
-      final lockedIp = _resolveLockedWifiIp(peerUsername);
-      if (links.isEmpty && lockedIp != null && _isValidIpv4(lockedIp)) {
-        await _connectTcpAndWaitRoute(lockedIp, peerUsername);
-        links = _router
-            .resolveOutboundLinks(targetPeerId: peerUsername)
-            .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
-            .toList();
-      }
-      var sentTcp = false;
-      for (final link in links) {
-        if (_sendFrame(link, bytes)) sentTcp = true;
-      }
-      if (!sentTcp && lockedIp == null) {
-        final bleId = _bleService.deviceIdForUsername(peerUsername);
-        if (bleId != null) {
-          await _bleService.sendJsonFrame(bleId, {
-            't': 'del_msg',
-            'id': messageId,
-            'u': self.username,
-          });
-        }
-      }
-      _appendEvent('Sent DELETE_MSG -> @$peerUsername');
+      _appendEvent('Sent DELETE_MSG -> $peerUsername');
     }
     notifyListeners();
   }
@@ -3420,6 +4233,17 @@ class WifiMeshEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  MeshPacketType _packetTypeForMessageKind(MessageKind kind) {
+    return switch (kind) {
+      MessageKind.image => MeshPacketType.image,
+      MessageKind.audio => MeshPacketType.voiceNote,
+      MessageKind.poll => MeshPacketType.pollCreate,
+      MessageKind.video => MeshPacketType.videoStart,
+      MessageKind.file => MeshPacketType.fileStart,
+      MessageKind.text || MessageKind.location => MeshPacketType.text,
+    };
+  }
+
   Future<void> _sendEncrypted({
     required String targetPeerId,
     required MessageKind kind,
@@ -3427,6 +4251,11 @@ class WifiMeshEngine extends ChangeNotifier {
     required String rawPayload,
     String? mediaLocalPath,
     String? forcedId,
+    int fileSizeBytes = 0,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+    String? metadataJson,
   }) async {
     final self = _account;
     if (self == null) return;
@@ -3456,6 +4285,11 @@ class WifiMeshEngine extends ChangeNotifier {
       status: DeliveryStatus.pending,
       hopCount: route?.hopCount ?? 1,
       viaPath: route?.viaNodeName ?? '',
+      fileSizeBytes: fileSizeBytes,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: metadataJson,
     );
     await db.insertMessage(msg);
     await db.upsertPeer(
@@ -3473,8 +4307,9 @@ class WifiMeshEngine extends ChangeNotifier {
         bleDeviceId: bleId,
         lastIpAddress: wifiIp,
         deviceAddress: peer?.deviceAddress,
-        lastMessagePreview: displayContent,
+        lastMessagePreview: _previewForKind(kind, displayContent),
         lastSeenMs: now,
+        isMuted: peer?.isMuted ?? false,
       ),
     );
     onMessagesUpdated?.call(targetPeerId);
@@ -3500,18 +4335,26 @@ class WifiMeshEngine extends ChangeNotifier {
           .toList();
     }
 
+    final pktType = _packetTypeForMessageKind(kind);
+
     if (links.isNotEmpty && targetPubKey.isNotEmpty) {
       final ok = await _transmitPacket(
         self: self,
         targetPeerId: targetPeerId,
         targetPubKey: targetPubKey,
         messageId: id,
-        type: kind == MessageKind.image ? MeshPacketType.image : MeshPacketType.text,
+        type: pktType,
         rawPayload: rawPayload,
         timestamp: now,
         links: links,
         viaPath: route?.viaNodeName ?? '',
         hopCount: route?.hopCount ?? 1,
+        messageKind: kind.name,
+        fileSizeBytes: fileSizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+        metadataJson: metadataJson,
       );
       if (ok) return;
     }
@@ -3520,7 +4363,11 @@ class WifiMeshEngine extends ChangeNotifier {
     // or bridge via active BLE-only relay peers if multi-hop target has a public key.
     final hasWifiRoute =
         (wifiIp != null && _isValidIpv4(wifiIp)) || _hasWifiRouteForPeer(targetPeerId);
-    if (!hasWifiRoute && bleId != null && kind == MessageKind.text) {
+    if (!hasWifiRoute &&
+        bleId != null &&
+        (kind == MessageKind.text ||
+            kind == MessageKind.location ||
+            kind == MessageKind.poll)) {
       var payloadBody = rawPayload;
       var iv = '';
       var isEnc = false;
@@ -3537,28 +4384,32 @@ class WifiMeshEngine extends ChangeNotifier {
         } catch (_) {}
       }
 
-      final sent = await _bleService.sendJsonFrame(bleId, {
-        't': 'msg',
-        'id': id,
-        'u': self.username,
-        'n': self.displayName,
-        'k': self.publicKeyBase64,
-        'b': payloadBody,
-        'iv': iv,
-        'enc': isEnc,
-        'ts': now,
-      });
-      if (sent) {
-        await db.updateMessageDelivery(
-          messageId: id,
-          status: DeliveryStatus.sent,
-          hopCount: 1,
-          viaPath: 'BLE GATT',
-        );
-        onMessagesUpdated?.call(targetPeerId);
-        _appendEvent('BLE Message sent to @$targetPeerId');
-        notifyListeners();
-        return;
+      if (kind == MessageKind.text &&
+          replyToId == null &&
+          metadataJson == null) {
+        final sent = await _bleService.sendJsonFrame(bleId, {
+          't': 'msg',
+          'id': id,
+          'u': self.username,
+          'n': self.displayName,
+          'k': self.publicKeyBase64,
+          'b': payloadBody,
+          'iv': iv,
+          'enc': isEnc,
+          'ts': now,
+        });
+        if (sent) {
+          await db.updateMessageDelivery(
+            messageId: id,
+            status: DeliveryStatus.sent,
+            hopCount: 1,
+            viaPath: 'BLE GATT',
+          );
+          onMessagesUpdated?.call(targetPeerId);
+          _appendEvent('BLE Message sent to @$targetPeerId');
+          notifyListeners();
+          return;
+        }
       }
     }
 
@@ -3571,7 +4422,7 @@ class WifiMeshEngine extends ChangeNotifier {
       );
       final packet = MeshPacket(
         packetId: id,
-        type: kind == MessageKind.image ? MeshPacketType.image : MeshPacketType.text,
+        type: pktType,
         senderId: self.username,
         senderName: self.displayName,
         senderPublicKey: self.publicKeyBase64,
@@ -3583,9 +4434,18 @@ class WifiMeshEngine extends ChangeNotifier {
         encryptedPayload: encrypted.cipherTextBase64,
         iv: encrypted.ivBase64,
         senderIp: _localIp,
+        fileSizeBytes: fileSizeBytes,
+        messageKind: kind.name,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+        metadataJson: metadataJson,
         timestamp: now,
       );
-      if (_bleService.hasOpenBleOnlyLink && kind == MessageKind.text) {
+      if (_bleService.hasOpenBleOnlyLink &&
+          (kind == MessageKind.text ||
+              kind == MessageKind.location ||
+              kind == MessageKind.poll)) {
         _router.markPacketSeenLocally(packet.packetId);
         await _bleService.broadcastRawFrameToBleOnlyPeers({
           't': 'mesh_pkt',
@@ -3620,6 +4480,12 @@ class WifiMeshEngine extends ChangeNotifier {
     required List<String> links,
     required String viaPath,
     required int hopCount,
+    String messageKind = '',
+    int fileSizeBytes = 0,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+    String? metadataJson,
   }) async {
     final encrypted = await CryptoService.encryptForPeer(
       plaintext: rawPayload,
@@ -3640,6 +4506,12 @@ class WifiMeshEngine extends ChangeNotifier {
       encryptedPayload: encrypted.cipherTextBase64,
       iv: encrypted.ivBase64,
       senderIp: _localIp,
+      fileSizeBytes: fileSizeBytes,
+      messageKind: messageKind,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: metadataJson,
       timestamp: timestamp,
     );
     _router.markPacketSeenLocally(packet.packetId);
@@ -3673,13 +4545,17 @@ class WifiMeshEngine extends ChangeNotifier {
 
       for (final msg in pending) {
         if (_transferProgress.containsKey(msg.id)) continue;
-        if (msg.kind == MessageKind.video && msg.mediaLocalPath != null) {
+        if ((msg.kind == MessageKind.video || msg.kind == MessageKind.file) &&
+            msg.mediaLocalPath != null) {
           final file = File(msg.mediaLocalPath!);
           if (!await file.exists()) continue;
           final size = await file.length();
-          final thumbBytes =
-              await PlatformBridge.getVideoThumbnail(msg.mediaLocalPath!);
-          final thumbB64 = thumbBytes != null ? base64Encode(thumbBytes) : '';
+          var thumbB64 = '';
+          if (msg.kind == MessageKind.video) {
+            final thumbBytes =
+                await PlatformBridge.getVideoThumbnail(msg.mediaLocalPath!);
+            if (thumbBytes != null) thumbB64 = base64Encode(thumbBytes);
+          }
           await _streamVideoOverTcp(
             self: self,
             targetPeerId: route.peerId,
@@ -3689,11 +4565,16 @@ class WifiMeshEngine extends ChangeNotifier {
             fileSizeBytes: size,
             thumbnailBase64: thumbB64,
             timestamp: msg.timestamp,
+            isFile: msg.kind == MessageKind.file,
+            replyToId: msg.replyToId,
+            replyToSender: msg.replyToSender,
+            replyToPreview: msg.replyToPreview,
           );
           continue;
         }
         var payload = msg.content;
-        if (msg.kind == MessageKind.image && msg.mediaLocalPath != null) {
+        if ((msg.kind == MessageKind.image || msg.kind == MessageKind.audio) &&
+            msg.mediaLocalPath != null) {
           final file = File(msg.mediaLocalPath!);
           if (!await file.exists()) continue;
           payload = base64Encode(await file.readAsBytes());
@@ -3703,14 +4584,18 @@ class WifiMeshEngine extends ChangeNotifier {
           targetPeerId: route.peerId,
           targetPubKey: route.publicKeyBase64,
           messageId: msg.id,
-          type: msg.kind == MessageKind.image
-              ? MeshPacketType.image
-              : MeshPacketType.text,
+          type: _packetTypeForMessageKind(msg.kind),
           rawPayload: payload,
           timestamp: msg.timestamp,
           links: links,
           viaPath: route.viaNodeName ?? '',
           hopCount: route.hopCount,
+          messageKind: msg.kind.name,
+          fileSizeBytes: msg.fileSizeBytes,
+          replyToId: msg.replyToId,
+          replyToSender: msg.replyToSender,
+          replyToPreview: msg.replyToPreview,
+          metadataJson: msg.metadataJson,
         );
       }
     }
@@ -3763,16 +4648,31 @@ class WifiMeshEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> sendGroupTextMessage(MeshGroup group, String plaintext) async {
+  Future<void> sendGroupTextMessage(
+    MeshGroup group,
+    String plaintext, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
     await _sendGroupEncrypted(
       group: group,
       kind: MessageKind.text,
       displayContent: plaintext,
       rawPayload: plaintext,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
     );
   }
 
-  Future<void> sendGroupImageMessage(MeshGroup group, String sourcePath) async {
+  Future<void> sendGroupImageMessage(
+    MeshGroup group,
+    String sourcePath, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
     final msgId = const Uuid().v4();
     final compressed = await ImageCompressionService.compressAndSave(
       sourcePath: sourcePath,
@@ -3786,10 +4686,112 @@ class WifiMeshEngine extends ChangeNotifier {
       rawPayload: base64Encode(compressed.jpegBytes),
       mediaLocalPath: compressed.localPath,
       forcedId: msgId,
+      fileSizeBytes: compressed.jpegBytes.length,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
     );
   }
 
-  Future<String?> sendGroupVideoMessage(MeshGroup group, String sourcePath) async {
+  Future<void> sendGroupVoiceNoteMessage(
+    MeshGroup group, {
+    required String localPath,
+    required int durationMs,
+    int fileSizeBytes = 0,
+    List<int>? waveform,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    final file = File(localPath);
+    if (!await file.exists()) return;
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) return;
+    final msgId = const Uuid().v4();
+    final meta = jsonEncode({
+      'durationMs': durationMs,
+      if (waveform != null) 'waveform': waveform,
+    });
+    await _sendGroupEncrypted(
+      group: group,
+      kind: MessageKind.audio,
+      displayContent: 'Voice message',
+      rawPayload: base64Encode(bytes),
+      mediaLocalPath: localPath,
+      forcedId: msgId,
+      fileSizeBytes: fileSizeBytes > 0 ? fileSizeBytes : bytes.length,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: meta,
+    );
+  }
+
+  Future<void> sendGroupLocationMessage(
+    MeshGroup group, {
+    required double lat,
+    required double lng,
+    double accuracy = 0.0,
+    String label = '',
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    final coords = '${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}';
+    final meta = jsonEncode({
+      'lat': lat,
+      'lng': lng,
+      'accuracy': accuracy,
+      'label': label,
+    });
+    await _sendGroupEncrypted(
+      group: group,
+      kind: MessageKind.location,
+      displayContent: label.isNotEmpty ? '$label ($coords)' : coords,
+      rawPayload: coords,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: meta,
+    );
+  }
+
+  Future<void> sendGroupPollMessage(
+    MeshGroup group, {
+    required String question,
+    required List<String> options,
+    bool allowMultiple = false,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    final msgId = const Uuid().v4();
+    final meta = jsonEncode({
+      'question': question,
+      'options': options,
+      'allowMultiple': allowMultiple,
+      'votes': <String, List<int>>{},
+    });
+    await _sendGroupEncrypted(
+      group: group,
+      kind: MessageKind.poll,
+      displayContent: question,
+      rawPayload: question,
+      forcedId: msgId,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: meta,
+    );
+  }
+
+  Future<String?> sendGroupVideoMessage(
+    MeshGroup group,
+    String sourcePath, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
     final self = _account;
     if (self == null) return 'Not signed in';
     final srcFile = File(sourcePath);
@@ -3833,11 +4835,15 @@ class WifiMeshEngine extends ChangeNotifier {
         status: DeliveryStatus.pending,
         hopCount: 1,
         viaPath: 'Group Wi-Fi TCP',
+        fileSizeBytes: sizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
       ),
     );
     await db.upsertGroup(
       group.copyWith(
-        lastMessagePreview: 'You: Video ($fileName)',
+        lastMessagePreview: 'You: 🎥 Video ($fileName)',
         lastActivityMs: now,
       ),
     );
@@ -3858,6 +4864,89 @@ class WifiMeshEngine extends ChangeNotifier {
           timestamp: now,
           groupId: group.groupId,
           groupName: group.groupName,
+          replyToId: replyToId,
+          replyToSender: replyToSender,
+          replyToPreview: replyToPreview,
+        ),
+      );
+    }
+    return null;
+  }
+
+  Future<String?> sendGroupFileMessage(
+    MeshGroup group,
+    String sourcePath, {
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+  }) async {
+    final self = _account;
+    if (self == null) return 'Not signed in';
+    final srcFile = File(sourcePath);
+    if (!await srcFile.exists()) return 'Selected file was not found';
+    final sizeBytes = await srcFile.length();
+    if (sizeBytes <= 0) return 'Selected file is empty';
+    if (sizeBytes > 100 * 1024 * 1024) {
+      return 'File exceeds 100 MB offline Wi-Fi limit';
+    }
+
+    final msgId = const Uuid().v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final fileName = p.basename(sourcePath);
+    final localPath = await ImageCompressionService.copyFileToChatMedia(
+      sourcePath: sourcePath,
+      messageId: msgId,
+      preferredFileName: fileName,
+    );
+
+    await db.insertMessage(
+      ChatMessage(
+        id: msgId,
+        ownerUsername: self.username,
+        peerUsername: group.peerKey,
+        senderId: self.username,
+        receiverId: group.groupId,
+        content: fileName,
+        kind: MessageKind.file,
+        mediaLocalPath: localPath,
+        timestamp: now,
+        isOutgoing: true,
+        status: DeliveryStatus.pending,
+        hopCount: 1,
+        viaPath: 'Group Wi-Fi TCP',
+        fileSizeBytes: sizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+      ),
+    );
+    await db.upsertGroup(
+      group.copyWith(
+        lastMessagePreview: 'You: 📎 $fileName',
+        lastActivityMs: now,
+      ),
+    );
+    onMessagesUpdated?.call(group.peerKey);
+    onGroupsUpdated?.call();
+
+    for (final member in group.members) {
+      if (member == self.username) continue;
+      unawaited(
+        _streamVideoOverTcp(
+          self: self,
+          targetPeerId: member,
+          messageId: msgId,
+          localPath: localPath,
+          fileName: fileName,
+          fileSizeBytes: sizeBytes,
+          thumbnailBase64: '',
+          timestamp: now,
+          groupId: group.groupId,
+          groupName: group.groupName,
+          isFile: true,
+          replyToId: replyToId,
+          replyToSender: replyToSender,
+          replyToPreview: replyToPreview,
         ),
       );
     }
@@ -3871,6 +4960,11 @@ class WifiMeshEngine extends ChangeNotifier {
     required String rawPayload,
     String? mediaLocalPath,
     String? forcedId,
+    int fileSizeBytes = 0,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+    String? metadataJson,
   }) async {
     final self = _account;
     if (self == null) return;
@@ -3892,11 +4986,16 @@ class WifiMeshEngine extends ChangeNotifier {
         status: DeliveryStatus.pending,
         hopCount: 1,
         viaPath: 'Group Mesh',
+        fileSizeBytes: fileSizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+        metadataJson: metadataJson,
       ),
     );
     await db.upsertGroup(
       group.copyWith(
-        lastMessagePreview: 'You: $displayContent',
+        lastMessagePreview: 'You: ${_previewForKind(kind, displayContent)}',
         lastActivityMs: now,
       ),
     );
@@ -3946,6 +5045,11 @@ class WifiMeshEngine extends ChangeNotifier {
       groupMembers: group.members,
       messageKind: kind.name,
       memberEnvelopes: envelopes,
+      fileSizeBytes: fileSizeBytes,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: metadataJson,
       senderIp: _localIp,
       timestamp: now,
     );
@@ -3989,6 +5093,460 @@ class WifiMeshEngine extends ChangeNotifier {
         );
       }
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Social Signals: Typing, Read Receipts, Reactions, Edits, Pins, Polls, Stories
+  // -------------------------------------------------------------------------
+
+  Future<void> _dispatchControlPacketForConversation({
+    required String conversationKey,
+    required MeshPacketType type,
+    String ackForPacketId = '',
+    String? metadataJson,
+    String encryptedPayload = '',
+    bool allowRelayQueue = true,
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final isGroup = conversationKey.startsWith('group:');
+    final groupId = isGroup ? conversationKey.substring(6) : '';
+
+    if (isGroup) {
+      final group = await db.getGroup(self.username, groupId);
+      final members = group?.members ?? const <String>[];
+      for (final member in members) {
+        final norm = member.trim().toLowerCase();
+        if (norm.isEmpty || norm == self.username.toLowerCase()) continue;
+        final pkt = MeshPacket(
+          type: type,
+          senderId: self.username,
+          senderName: self.displayName,
+          senderPublicKey: self.publicKeyBase64,
+          receiverId: norm,
+          hopCount: 0,
+          maxHops: _settings.hopLimit,
+          visitedNodes: [self.username],
+          groupId: groupId,
+          ackForPacketId: ackForPacketId,
+          encryptedPayload: encryptedPayload,
+          metadataJson: metadataJson,
+          senderIp: _localIp,
+          timestamp: now,
+        );
+        _router.markPacketSeenLocally(pkt.packetId);
+        final bytes = pkt.toJsonBytes();
+        var sent = false;
+        for (final link in _router.resolveOutboundLinks(targetPeerId: norm)) {
+          if (_sendFrame(link, bytes)) sent = true;
+        }
+        if (!sent && _bleService.deviceIdForUsername(norm) != null) {
+          sent = await _bleService.sendJsonFrameToPeer(
+            norm,
+            {'t': 'mesh_pkt', 'pkt': pkt.toJson()},
+            bypassWifiCheck: true,
+          );
+        }
+        if (!sent && allowRelayQueue) {
+          await _enqueuePendingRelayPacket(pkt, targetPeerId: norm);
+        }
+      }
+      return;
+    }
+
+    final targetPeer = conversationKey.trim().toLowerCase();
+    if (targetPeer.isEmpty || targetPeer == self.username.toLowerCase()) return;
+    final pkt = MeshPacket(
+      type: type,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      receiverId: targetPeer,
+      hopCount: 0,
+      maxHops: _settings.hopLimit,
+      visitedNodes: [self.username],
+      ackForPacketId: ackForPacketId,
+      encryptedPayload: encryptedPayload,
+      metadataJson: metadataJson,
+      senderIp: _localIp,
+      timestamp: now,
+    );
+    _router.markPacketSeenLocally(pkt.packetId);
+    final bytes = pkt.toJsonBytes();
+    var sent = false;
+    for (final link in _router.resolveOutboundLinks(targetPeerId: targetPeer)) {
+      if (_sendFrame(link, bytes)) sent = true;
+    }
+    if (!sent && _bleService.hasOpenBleOnlyLink) {
+      await _bleService.broadcastRawFrameToBleOnlyPeers({
+        't': 'mesh_pkt',
+        'pkt': pkt.toJson(),
+      });
+      sent = true;
+    }
+    if (!sent && allowRelayQueue) {
+      await _enqueuePendingRelayPacket(pkt, targetPeerId: targetPeer);
+    }
+  }
+
+  Future<void> sendTypingSignal({
+    required String conversationKey,
+    required bool isTyping,
+  }) async {
+    await _dispatchControlPacketForConversation(
+      conversationKey: conversationKey,
+      type: MeshPacketType.typing,
+      metadataJson: jsonEncode({'isTyping': isTyping}),
+      allowRelayQueue: false,
+    );
+  }
+
+  Future<void> markConversationRead(String conversationKey) async {
+    final self = _account;
+    if (self == null) return;
+    final hasUnread = await db.getMessages(self.username, conversationKey);
+    final anyUnseenIncoming = hasUnread.any(
+      (m) => !m.isOutgoing && m.status != DeliveryStatus.read,
+    );
+    if (!anyUnseenIncoming) return;
+    await _dispatchControlPacketForConversation(
+      conversationKey: conversationKey,
+      type: MeshPacketType.msgRead,
+      allowRelayQueue: false,
+    );
+  }
+
+  Future<void> sendReaction({
+    required String conversationKey,
+    required String messageId,
+    required String emoji,
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    final msg = await db.getMessageById(messageId);
+    if (msg == null) return;
+    final updated = Map<String, String>.from(msg.reactions);
+    final me = self.username.toLowerCase();
+    if (emoji.isEmpty || updated[me] == emoji) {
+      updated.remove(me);
+    } else {
+      updated[me] = emoji;
+    }
+    await db.updateMessage(msg.copyWith(reactions: updated));
+    onMessagesUpdated?.call(conversationKey);
+    await _dispatchControlPacketForConversation(
+      conversationKey: conversationKey,
+      type: MeshPacketType.msgReact,
+      ackForPacketId: messageId,
+      metadataJson: jsonEncode({'messageId': messageId, 'emoji': emoji}),
+    );
+  }
+
+  Future<void> editSentMessage({
+    required String conversationKey,
+    required String messageId,
+    required String newContent,
+  }) async {
+    final clean = newContent.trim();
+    if (clean.isEmpty) return;
+    final msg = await db.getMessageById(messageId);
+    if (msg == null || msg.isDeleted) return;
+    await db.updateMessage(msg.copyWith(content: clean, isEdited: true));
+    onMessagesUpdated?.call(conversationKey);
+    onPeersUpdated?.call();
+    await _dispatchControlPacketForConversation(
+      conversationKey: conversationKey,
+      type: MeshPacketType.msgEdit,
+      ackForPacketId: messageId,
+      metadataJson: jsonEncode({'messageId': messageId, 'newContent': clean}),
+    );
+  }
+
+  Future<void> togglePinMessage({
+    required String conversationKey,
+    required String messageId,
+    required bool pinned,
+  }) async {
+    final msg = await db.getMessageById(messageId);
+    if (msg == null || msg.isDeleted) return;
+    await db.updateMessage(msg.copyWith(isPinned: pinned));
+    onMessagesUpdated?.call(conversationKey);
+    await _dispatchControlPacketForConversation(
+      conversationKey: conversationKey,
+      type: MeshPacketType.msgPin,
+      ackForPacketId: messageId,
+      metadataJson: jsonEncode({'messageId': messageId, 'pinned': pinned}),
+    );
+  }
+
+  Future<void> votePoll({
+    required String conversationKey,
+    required String messageId,
+    required List<int> selectedIndices,
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    final msg = await db.getMessageById(messageId);
+    if (msg == null || msg.kind != MessageKind.poll) return;
+
+    final pollData = Map<String, dynamic>.from(msg.metadataMap);
+    final votesRaw = pollData['votes'];
+    final votes = <String, List<int>>{};
+    if (votesRaw is Map) {
+      for (final e in votesRaw.entries) {
+        if (e.value is List) {
+          votes[e.key.toString()] = (e.value as List)
+              .whereType<num>()
+              .map((n) => n.toInt())
+              .toList();
+        }
+      }
+    }
+    votes[self.username.toLowerCase()] = selectedIndices;
+    pollData['votes'] = votes;
+    await db.updateMessage(msg.copyWith(metadataJson: jsonEncode(pollData)));
+    onMessagesUpdated?.call(conversationKey);
+
+    await _dispatchControlPacketForConversation(
+      conversationKey: conversationKey,
+      type: MeshPacketType.pollVote,
+      ackForPacketId: messageId,
+      metadataJson: jsonEncode({
+        'messageId': messageId,
+        'selectedIndices': selectedIndices,
+      }),
+    );
+  }
+
+  Future<String?> forwardMessage({
+    required ChatMessage source,
+    required String targetConversationKey,
+  }) async {
+    final self = _account;
+    if (self == null) return 'Not signed in';
+    final isGroup = targetConversationKey.startsWith('group:');
+    final group = isGroup
+        ? await db.getGroup(self.username, targetConversationKey.substring(6))
+        : null;
+    if (isGroup && group == null) return 'Target group not found';
+
+    switch (source.kind) {
+      case MessageKind.image:
+        if (source.mediaLocalPath != null &&
+            await File(source.mediaLocalPath!).exists()) {
+          if (group != null) {
+            await sendGroupImageMessage(group, source.mediaLocalPath!);
+          } else {
+            await sendImageMessage(targetConversationKey, source.mediaLocalPath!);
+          }
+          return null;
+        }
+        return 'Image file not available on device';
+      case MessageKind.video:
+        if (source.mediaLocalPath != null &&
+            await File(source.mediaLocalPath!).exists()) {
+          return group != null
+              ? sendGroupVideoMessage(group, source.mediaLocalPath!)
+              : sendVideoMessage(targetConversationKey, source.mediaLocalPath!);
+        }
+        return 'Video file not available on device';
+      case MessageKind.file:
+        if (source.mediaLocalPath != null &&
+            await File(source.mediaLocalPath!).exists()) {
+          return group != null
+              ? sendGroupFileMessage(group, source.mediaLocalPath!)
+              : sendFileMessage(targetConversationKey, source.mediaLocalPath!);
+        }
+        return 'File not available on device';
+      case MessageKind.audio:
+        if (source.mediaLocalPath != null &&
+            await File(source.mediaLocalPath!).exists()) {
+          final meta = source.metadataMap;
+          final dur = (meta['durationMs'] as num?)?.toInt() ?? 1000;
+          final wf = (meta['waveform'] as List<dynamic>?)
+              ?.whereType<num>()
+              .map((n) => n.toInt())
+              .toList();
+          if (group != null) {
+            await sendGroupVoiceNoteMessage(
+              group,
+              localPath: source.mediaLocalPath!,
+              durationMs: dur,
+              fileSizeBytes: source.fileSizeBytes,
+              waveform: wf,
+            );
+          } else {
+            await sendVoiceNoteMessage(
+              targetConversationKey,
+              localPath: source.mediaLocalPath!,
+              durationMs: dur,
+              fileSizeBytes: source.fileSizeBytes,
+              waveform: wf,
+            );
+          }
+          return null;
+        }
+        return 'Voice note file not available';
+      case MessageKind.location:
+        final meta = source.metadataMap;
+        final lat = (meta['lat'] as num?)?.toDouble();
+        final lng = (meta['lng'] as num?)?.toDouble();
+        if (lat != null && lng != null) {
+          final acc = (meta['accuracy'] as num?)?.toDouble() ?? 0.0;
+          final lbl = (meta['label'] as String?) ?? '';
+          if (group != null) {
+            await sendGroupLocationMessage(
+              group,
+              lat: lat,
+              lng: lng,
+              accuracy: acc,
+              label: lbl,
+            );
+          } else {
+            await sendLocationMessage(
+              targetConversationKey,
+              lat: lat,
+              lng: lng,
+              accuracy: acc,
+              label: lbl,
+            );
+          }
+          return null;
+        }
+        continue textFallback;
+      case MessageKind.poll:
+        final meta = source.metadataMap;
+        final q = (meta['question'] as String?) ?? source.content;
+        final opts = (meta['options'] as List<dynamic>?)
+                ?.map((e) => e.toString())
+                .toList() ??
+            const <String>[];
+        if (opts.length >= 2) {
+          final multi = (meta['allowMultiple'] as bool?) ?? false;
+          if (group != null) {
+            await sendGroupPollMessage(
+              group,
+              question: q,
+              options: opts,
+              allowMultiple: multi,
+            );
+          } else {
+            await sendPollMessage(
+              targetConversationKey,
+              question: q,
+              options: opts,
+              allowMultiple: multi,
+            );
+          }
+          return null;
+        }
+        continue textFallback;
+      textFallback:
+      case MessageKind.text:
+        if (group != null) {
+          await sendGroupTextMessage(group, source.content);
+        } else {
+          await sendTextMessage(targetConversationKey, source.content);
+        }
+        return null;
+    }
+  }
+
+  Future<void> postStory({
+    required String kind,
+    required String content,
+    int bgColorValue = 0xFF0B6E5C,
+    String? imagePath,
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    final id = const Uuid().v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final expires = now + const Duration(hours: 24).inMilliseconds;
+    String? savedPath;
+    var payloadB64 = '';
+    if (kind == 'image' && imagePath != null) {
+      final compressed = await ImageCompressionService.compressAndSave(
+        sourcePath: imagePath,
+        messageId: 'story_$id',
+      );
+      if (compressed == null) return;
+      savedPath = compressed.localPath;
+      payloadB64 = base64Encode(compressed.jpegBytes);
+    }
+
+    final story = MeshStory(
+      id: id,
+      ownerUsername: self.username,
+      authorUsername: self.username,
+      authorDisplayName: self.displayName,
+      authorAvatarBase64: self.avatarBase64,
+      kind: kind,
+      content: content,
+      bgColorValue: bgColorValue,
+      mediaLocalPath: savedPath,
+      createdAtMs: now,
+      expiresAtMs: expires,
+    );
+    await db.upsertStory(story);
+    onStoriesUpdated?.call();
+
+    final pkt = MeshPacket(
+      packetId: id,
+      type: MeshPacketType.storyPost,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      senderAvatarBase64: self.avatarBase64,
+      receiverId: MeshPacket.broadcastTarget,
+      hopCount: 0,
+      maxHops: _settings.hopLimit,
+      visitedNodes: [self.username],
+      encryptedPayload: payloadB64,
+      metadataJson: jsonEncode({
+        'kind': kind,
+        'content': content,
+        'bgColorValue': bgColorValue,
+        'createdAtMs': now,
+        'expiresAtMs': expires,
+      }),
+      senderIp: _localIp,
+      timestamp: now,
+    );
+    _router.markPacketSeenLocally(pkt.packetId);
+    final bytes = pkt.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, bytes);
+    }
+    if (_bleService.hasOpenBleOnlyLink && kind == 'text') {
+      await _bleService.broadcastRawFrameToBleOnlyPeers({
+        't': 'mesh_pkt',
+        'pkt': pkt.toJson(),
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> markStoryViewed(MeshStory story) async {
+    final self = _account;
+    if (self == null) return;
+    final me = self.username.toLowerCase();
+    if (story.authorUsername.toLowerCase() == me || story.viewers.contains(me)) {
+      return;
+    }
+    await db.addStoryViewer(
+      ownerUsername: self.username,
+      storyId: story.id,
+      viewerUsername: me,
+    );
+    onStoriesUpdated?.call();
+    await _dispatchControlPacketForConversation(
+      conversationKey: story.authorUsername,
+      type: MeshPacketType.storyView,
+      ackForPacketId: story.id,
+      allowRelayQueue: false,
+    );
   }
 
   Future<void> _enqueuePendingRelayPacket(
@@ -4069,12 +5627,19 @@ class WifiMeshEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> startVoiceCall(PeerContact peer) async {
+  Future<void> startVideoCall(PeerContact peer) =>
+      startVoiceCall(peer, isVideo: true);
+
+  Future<void> startVoiceCall(PeerContact peer, {bool isVideo = false}) async {
     final self = _account;
     if (self == null) return;
-    final micOk = await voiceCallEngine.ensureMicrophonePermission();
-    if (!micOk) {
-      _appendEvent('Voice call blocked: Microphone permission needed');
+    final permOk = isVideo
+        ? await voiceCallEngine.ensureVideoPermissions()
+        : await voiceCallEngine.ensureMicrophonePermission();
+    if (!permOk) {
+      _appendEvent(
+        '${isVideo ? "Video" : "Voice"} call blocked: ${isVideo ? "Camera/Microphone" : "Microphone"} permission needed',
+      );
       notifyListeners();
       return;
     }
@@ -4094,6 +5659,7 @@ class WifiMeshEngine extends ChangeNotifier {
       peerDisplayName: peer.displayName,
       peerAvatarBase64: peer.avatarBase64,
       peerIp: peerIp,
+      isVideoCall: isVideo,
     );
 
     if (peerIp != null &&
@@ -4104,7 +5670,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
     final offer = MeshPacket(
       packetId: callId,
-      type: MeshPacketType.callOffer,
+      type: isVideo ? MeshPacketType.videoCallOffer : MeshPacketType.callOffer,
       senderId: self.username,
       senderName: self.displayName,
       senderPublicKey: self.publicKeyBase64,
@@ -4120,7 +5686,7 @@ class WifiMeshEngine extends ChangeNotifier {
     final tcpBytes = offer.toJsonBytes();
 
     final udpPayload = {
-      'type': 'CALL_INVITE',
+      'type': isVideo ? 'CALL_VIDEO_INVITE' : 'CALL_INVITE',
       'callId': callId,
       'senderId': self.username,
       'senderName': self.displayName,
@@ -4142,7 +5708,9 @@ class WifiMeshEngine extends ChangeNotifier {
         if (peerIp != null && _isValidIpv4(peerIp)) {
           await _sendUdpSignal(peerIp, udpPayload);
         }
-        _appendEvent('Sent CALL_INVITE (${attempt + 1}/3) -> @${peer.username} ($peerIp)');
+        _appendEvent(
+          'Sent ${isVideo ? "CALL_VIDEO_INVITE" : "CALL_INVITE"} (${attempt + 1}/3) -> @${peer.username} ($peerIp)',
+        );
         if (attempt < 2) {
           await Future.delayed(const Duration(milliseconds: 500));
         }
@@ -4155,9 +5723,11 @@ class WifiMeshEngine extends ChangeNotifier {
     final call = voiceCallEngine.state;
     if (self == null || call.phase != VoiceCallPhase.incomingRinging) return;
 
-    final micOk = await voiceCallEngine.ensureMicrophonePermission();
-    if (!micOk) {
-      _appendEvent('Incoming call mic permission denied');
+    final permOk = call.isVideoCall
+        ? await voiceCallEngine.ensureVideoPermissions()
+        : await voiceCallEngine.ensureMicrophonePermission();
+    if (!permOk) {
+      _appendEvent('Incoming call permission denied');
       await declineOrEndCall();
       return;
     }
@@ -4172,10 +5742,13 @@ class WifiMeshEngine extends ChangeNotifier {
     await voiceCallEngine.startActiveCall(
       remoteIp: peerIp,
       remotePort: call.peerUdpPort > 0 ? call.peerUdpPort : voiceUdpPort,
+      isVideoCall: call.isVideoCall,
     );
 
     final accept = MeshPacket(
-      type: MeshPacketType.callAccept,
+      type: call.isVideoCall
+          ? MeshPacketType.videoCallAccept
+          : MeshPacketType.callAccept,
       senderId: self.username,
       senderName: self.displayName,
       senderPublicKey: self.publicKeyBase64,
@@ -4191,7 +5764,7 @@ class WifiMeshEngine extends ChangeNotifier {
     final bytes = accept.toJsonBytes();
 
     final udpAccept = {
-      'type': 'CALL_ACCEPT',
+      'type': call.isVideoCall ? 'CALL_VIDEO_ACCEPT' : 'CALL_ACCEPT',
       'callId': call.callId,
       'senderId': self.username,
       'senderName': self.displayName,
@@ -4217,9 +5790,11 @@ class WifiMeshEngine extends ChangeNotifier {
     final call = voiceCallEngine.state;
     if (self != null && call.peerUsername.isNotEmpty) {
       final isDecline = call.phase == VoiceCallPhase.incomingRinging;
-      final type = isDecline
-          ? MeshPacketType.callDecline
-          : MeshPacketType.callEnd;
+      final type = call.isVideoCall
+          ? (isDecline
+              ? MeshPacketType.videoCallDecline
+              : MeshPacketType.videoCallEnd)
+          : (isDecline ? MeshPacketType.callDecline : MeshPacketType.callEnd);
       final pkt = MeshPacket(
         type: type,
         senderId: self.username,
@@ -4314,6 +5889,7 @@ class WifiMeshEngine extends ChangeNotifier {
           lastMessagePreview: prev?.lastMessagePreview ?? '',
           lastSeenMs: DateTime.now().millisecondsSinceEpoch,
           unreadCount: prev?.unreadCount ?? 0,
+          isMuted: prev?.isMuted ?? false,
         ),
       );
     }
@@ -4367,6 +5943,7 @@ class WifiMeshEngine extends ChangeNotifier {
         lastMessagePreview: prev?.lastMessagePreview ?? '',
         lastSeenMs: DateTime.now().millisecondsSinceEpoch,
         unreadCount: prev?.unreadCount ?? 0,
+        isMuted: prev?.isMuted ?? false,
       ),
     );
     onPeersUpdated?.call();
@@ -4412,6 +5989,393 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<String?> _findLocalWifiIp() async {
     await _refreshLocalIps();
     return _localIp;
+  }
+
+  void updateOwnGpsFix(GpsFix? fix) {
+    _latestOwnGps = fix;
+    notifyListeners();
+  }
+
+  Future<void> syncOwnGpsToMesh({bool force = false}) async {
+    final self = _account;
+    final fix = _latestOwnGps;
+    if (self == null || fix == null) return;
+    if (!_settings.offlineGpsEnabled) return;
+    if (!force && !_settings.tacticalRadarEnabled && Platform.isAndroid == false) {
+      return;
+    }
+    if (!force &&
+        !_settings.tacticalRadarEnabled &&
+        _activeSockets.isEmpty &&
+        !_bleService.hasOpenBleOnlyLink) {
+      return;
+    }
+    if (_activeSockets.isEmpty && !_bleService.hasOpenBleOnlyLink) {
+      return;
+    }
+
+    final pkt = MeshPacket(
+      type: MeshPacketType.peerGpsSync,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      senderAvatarBase64: self.avatarBase64,
+      receiverId: MeshPacket.broadcastTarget,
+      hopCount: 0,
+      maxHops: 2,
+      visitedNodes: [self.username],
+      senderIp: _localIp,
+      metadataJson: jsonEncode({
+        'lat': fix.lat,
+        'lng': fix.lng,
+        'accuracy': fix.accuracy,
+        'altitude': fix.altitude,
+        'satellites': fix.satellites,
+        'provider': fix.provider,
+        'timestampMs': fix.timestampMs,
+      }),
+    );
+    _router.markPacketSeenLocally(pkt.packetId);
+    final bytes = pkt.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, bytes);
+    }
+    if (_bleService.hasOpenBleOnlyLink) {
+      await _bleService.broadcastRawFrameToBleOnlyPeers({
+        't': 'mesh_pkt',
+        'pkt': pkt.toJson(),
+      });
+    }
+  }
+
+  Future<void> _handleIncomingPeerGpsSync(
+    LocalAccount self,
+    MeshPacket packet,
+  ) async {
+    final sender = packet.senderId.trim().toLowerCase();
+    if (sender.isEmpty || sender == self.username.toLowerCase()) return;
+    final meta = _decodeMetadata(packet.metadataJson);
+    final lat = (meta['lat'] as num?)?.toDouble();
+    final lng = (meta['lng'] as num?)?.toDouble();
+    if (lat == null || lng == null) return;
+    final acc = (meta['accuracy'] as num?)?.toDouble() ?? 0.0;
+    final alt = (meta['altitude'] as num?)?.toDouble() ?? 0.0;
+    final sats = (meta['satellites'] as num?)?.toInt() ?? 0;
+    final provider = (meta['provider'] as String?) ?? 'gps';
+    final ts = (meta['timestampMs'] as num?)?.toInt() ?? packet.timestamp;
+
+    await _recordPeerGpsPin(
+      self: self,
+      senderUsername: sender,
+      senderDisplayName: packet.senderName,
+      senderAvatarBase64: packet.senderAvatarBase64,
+      lat: lat,
+      lng: lng,
+      accuracy: acc,
+      altitude: alt,
+      timestampMs: ts,
+      hopCount: packet.hopsTraversed,
+      viaPeerName: packet.visitedNodes.length > 1
+          ? packet.visitedNodes[packet.visitedNodes.length - 1]
+          : null,
+    );
+
+    if (!Platform.isAndroid) {
+      final prevRelayed = _relayedPhoneGps;
+      if (prevRelayed == null || ts >= prevRelayed.timestampMs - 5000) {
+        _relayedPhoneGps = GpsFix(
+          lat: lat,
+          lng: lng,
+          accuracy: acc,
+          altitude: alt,
+          satellites: sats,
+          provider: provider,
+          timestampMs: DateTime.now().millisecondsSinceEpoch,
+          isRelayed: true,
+          relayedFromPeer: sender,
+        );
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> _recordPeerGpsPin({
+    required LocalAccount self,
+    required String senderUsername,
+    required String senderDisplayName,
+    required String senderAvatarBase64,
+    required double lat,
+    required double lng,
+    required double accuracy,
+    required double altitude,
+    required int timestampMs,
+    required int hopCount,
+    String? viaPeerName,
+    bool? isSos,
+    int? batteryPercent,
+  }) async {
+    if (senderUsername.isEmpty || senderUsername == self.username.toLowerCase()) {
+      return;
+    }
+    final existingPeer = await db.getPeer(self.username, senderUsername);
+    final prevPin = _radarPeerPins[senderUsername];
+    final resolvedName = senderDisplayName.trim().isNotEmpty
+        ? senderDisplayName.trim()
+        : (existingPeer?.displayName ?? senderUsername);
+    final resolvedAvatar = senderAvatarBase64.isNotEmpty
+        ? senderAvatarBase64
+        : (existingPeer?.avatarBase64 ?? prevPin?.avatarBase64 ?? '');
+
+    _radarPeerPins[senderUsername] = RadarPeerPin(
+      username: senderUsername,
+      displayName: resolvedName,
+      avatarBase64: resolvedAvatar,
+      lat: lat,
+      lng: lng,
+      accuracy: accuracy,
+      altitude: altitude,
+      lastSeenMs: timestampMs > 0 ? timestampMs : DateTime.now().millisecondsSinceEpoch,
+      isOnline: true,
+      isSos: isSos ?? prevPin?.isSos ?? _activeSosAlerts.containsKey(senderUsername),
+      viaPeerName: viaPeerName ?? prevPin?.viaPeerName,
+      hopCount: hopCount,
+      batteryPercent: batteryPercent ?? prevPin?.batteryPercent,
+    );
+  }
+
+  Future<void> triggerSos({
+    GpsFix? currentFix,
+    required int batteryPercent,
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    _activeSelfSosAlertId ??= const Uuid().v4();
+    _isSelfSosActive = true;
+    if (currentFix != null) {
+      _latestOwnGps = currentFix;
+    }
+
+    await _broadcastSosPacket(batteryPercent: batteryPercent);
+    _sosBroadcastTimer?.cancel();
+    _sosBroadcastTimer = Timer.periodic(const Duration(seconds: 12), (_) async {
+      if (!_isSelfSosActive) return;
+      final telem = await PlatformBridge.getBatteryTelemetry();
+      final pct = (telem['batteryPercent'] as num?)?.toInt() ?? batteryPercent;
+      await _broadcastSosPacket(batteryPercent: pct);
+    });
+    _appendEvent('EMERGENCY SOS BEACON ACTIVE (multi-hop broadcast)');
+    notifyListeners();
+  }
+
+  Future<void> _broadcastSosPacket({required int batteryPercent}) async {
+    final self = _account;
+    if (self == null) return;
+    final fix = _latestOwnGps ?? _relayedPhoneGps;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final alertId = _activeSelfSosAlertId ?? const Uuid().v4();
+    final lat = fix?.lat ?? 0.0;
+    final lng = fix?.lng ?? 0.0;
+    final acc = fix?.accuracy ?? 0.0;
+    final alt = fix?.altitude ?? 0.0;
+
+    final pkt = MeshPacket(
+      type: MeshPacketType.sosAlert,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      senderAvatarBase64: self.avatarBase64,
+      receiverId: MeshPacket.broadcastTarget,
+      hopCount: 0,
+      maxHops: 5,
+      visitedNodes: [self.username],
+      senderIp: _localIp,
+      timestamp: now,
+      metadataJson: jsonEncode({
+        'alertId': alertId,
+        'lat': lat,
+        'lng': lng,
+        'accuracy': acc,
+        'altitude': alt,
+        'batteryPercent': batteryPercent,
+        'timestampMs': now,
+      }),
+    );
+    _router.markPacketSeenLocally(pkt.packetId);
+    final bytes = pkt.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, bytes);
+    }
+    if (_bleService.hasOpenBleOnlyLink) {
+      await _bleService.broadcastRawFrameToBleOnlyPeers({
+        't': 'mesh_pkt',
+        'pkt': pkt.toJson(),
+      });
+    }
+    final sock = _udpSocket;
+    if (sock != null) {
+      final udpStr =
+          'SOS|$alertId|${self.username}|${self.displayName}|$lat|$lng|$acc|$alt|$batteryPercent|$now';
+      final udpPayload = utf8.encode(udpStr);
+      final targets = <String>{
+        multicastGroup,
+        '255.255.255.255',
+        '10.42.0.1',
+        '10.42.0.255',
+        for (final locked in _lockedWifiPeers.values) locked.ip,
+        for (final session in _activeSockets.values) session.remoteIp,
+      };
+      for (final host in targets) {
+        if (_localIps.contains(host)) continue;
+        try {
+          sock.send(udpPayload, InternetAddress(host), meshUdpPort);
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> stopSos() async {
+    final self = _account;
+    _sosBroadcastTimer?.cancel();
+    _sosBroadcastTimer = null;
+    _isSelfSosActive = false;
+    _activeSelfSosAlertId = null;
+    if (self == null) {
+      notifyListeners();
+      return;
+    }
+
+    final pkt = MeshPacket(
+      type: MeshPacketType.sosStop,
+      senderId: self.username,
+      senderName: self.displayName,
+      senderPublicKey: self.publicKeyBase64,
+      receiverId: MeshPacket.broadcastTarget,
+      hopCount: 0,
+      maxHops: 5,
+      visitedNodes: [self.username],
+      senderIp: _localIp,
+    );
+    _router.markPacketSeenLocally(pkt.packetId);
+    final bytes = pkt.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, bytes);
+    }
+    if (_bleService.hasOpenBleOnlyLink) {
+      await _bleService.broadcastRawFrameToBleOnlyPeers({
+        't': 'mesh_pkt',
+        'pkt': pkt.toJson(),
+      });
+    }
+    final sock = _udpSocket;
+    if (sock != null) {
+      final udpPayload = utf8.encode('SOS_STOP|${self.username}');
+      for (final locked in _lockedWifiPeers.values) {
+        try {
+          sock.send(udpPayload, InternetAddress(locked.ip), meshUdpPort);
+        } catch (_) {}
+      }
+      try {
+        sock.send(udpPayload, InternetAddress(multicastGroup), meshUdpPort);
+      } catch (_) {}
+    }
+    _appendEvent('Emergency SOS Beacon Stopped');
+    notifyListeners();
+  }
+
+  Future<void> _handleIncomingSosAlert({
+    required LocalAccount self,
+    required String alertId,
+    required String senderUsername,
+    required String senderDisplayName,
+    required String senderAvatarBase64,
+    required double lat,
+    required double lng,
+    required double accuracy,
+    required double altitude,
+    required int batteryPercent,
+    required int timestampMs,
+    required String viaPath,
+    required int hopCount,
+  }) async {
+    if (senderUsername.isEmpty || senderUsername == self.username.toLowerCase()) {
+      return;
+    }
+    final prev = _activeSosAlerts[senderUsername];
+    final wasAlreadyMuted = prev != null && prev.alertId == alertId && prev.isMuted;
+
+    final alert = SosAlertInfo(
+      alertId: alertId,
+      senderUsername: senderUsername,
+      senderDisplayName:
+          senderDisplayName.isNotEmpty ? senderDisplayName : senderUsername,
+      senderAvatarBase64: senderAvatarBase64,
+      lat: lat,
+      lng: lng,
+      accuracy: accuracy,
+      altitude: altitude,
+      batteryPercent: batteryPercent,
+      timestampMs: timestampMs,
+      viaPath: viaPath,
+      hopCount: hopCount,
+      isMuted: wasAlreadyMuted,
+      isSelf: false,
+    );
+    _activeSosAlerts[senderUsername] = alert;
+
+    if (lat != 0.0 || lng != 0.0) {
+      await _recordPeerGpsPin(
+        self: self,
+        senderUsername: senderUsername,
+        senderDisplayName: senderDisplayName,
+        senderAvatarBase64: senderAvatarBase64,
+        lat: lat,
+        lng: lng,
+        accuracy: accuracy,
+        altitude: altitude,
+        timestampMs: timestampMs,
+        hopCount: hopCount,
+        isSos: true,
+        batteryPercent: batteryPercent,
+      );
+    }
+
+    _appendEvent(
+      '🚨 SOS ALERT from @$senderUsername ($batteryPercent% bat, ${hopCount} hop)',
+    );
+    if (!wasAlreadyMuted) {
+      onSosAlertReceived?.call(alert);
+    }
+    notifyListeners();
+  }
+
+  void _handleIncomingSosStop(String senderUsername) {
+    if (senderUsername.isEmpty) return;
+    final removed = _activeSosAlerts.remove(senderUsername);
+    final pin = _radarPeerPins[senderUsername];
+    if (pin != null) {
+      _radarPeerPins[senderUsername] = pin.copyWith(isSos: false);
+    }
+    if (removed != null) {
+      _appendEvent('SOS cleared by @$senderUsername');
+      onSosStopReceived?.call(senderUsername);
+      notifyListeners();
+    }
+  }
+
+  void muteSosAlert(String senderUsername) {
+    final norm = senderUsername.trim().toLowerCase();
+    final cur = _activeSosAlerts[norm];
+    if (cur != null) {
+      _activeSosAlerts[norm] = cur.copyWith(isMuted: true);
+      notifyListeners();
+    }
+  }
+
+  void muteAllSosAlarms() {
+    for (final entry in _activeSosAlerts.entries.toList()) {
+      _activeSosAlerts[entry.key] = entry.value.copyWith(isMuted: true);
+    }
+    notifyListeners();
   }
 
   void _appendEvent(String msg) {

@@ -23,6 +23,7 @@ class LocalDatabase {
   final List<ChatMessage> _memMessages = [];
   final Map<String, MeshGroup> _memGroups = {};
   final Map<String, PendingRelayEntry> _memRelayQueue = {};
+  final Map<String, MeshStory> _memStories = {};
 
   Future<SharedPreferences?> _getPrefs() async {
     if (_prefs != null) return _prefs;
@@ -50,7 +51,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 4,
+        version: 5,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -83,6 +84,7 @@ class LocalDatabase {
               last_message_preview TEXT NOT NULL DEFAULT '',
               last_seen_ms INTEGER NOT NULL,
               unread_count INTEGER NOT NULL DEFAULT 0,
+              is_muted INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (owner_username, username)
             )
           ''');
@@ -101,7 +103,19 @@ class LocalDatabase {
               is_outgoing INTEGER NOT NULL,
               status TEXT NOT NULL,
               hop_count INTEGER NOT NULL DEFAULT 1,
-              via_path TEXT NOT NULL DEFAULT ''
+              via_path TEXT NOT NULL DEFAULT '',
+              file_size_bytes INTEGER NOT NULL DEFAULT 0,
+              is_downloaded INTEGER NOT NULL DEFAULT 0,
+              downloaded_path TEXT,
+              reactions_json TEXT NOT NULL DEFAULT '{}',
+              reply_to_id TEXT,
+              reply_to_sender TEXT,
+              reply_to_preview TEXT,
+              read_at_ms INTEGER NOT NULL DEFAULT 0,
+              is_edited INTEGER NOT NULL DEFAULT 0,
+              is_deleted INTEGER NOT NULL DEFAULT 0,
+              is_pinned INTEGER NOT NULL DEFAULT 0,
+              metadata_json TEXT
             )
           ''');
 
@@ -122,6 +136,7 @@ class LocalDatabase {
               last_message_preview TEXT NOT NULL DEFAULT '',
               last_activity_ms INTEGER NOT NULL,
               unread_count INTEGER NOT NULL DEFAULT 0,
+              is_muted INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (owner_username, group_id)
             )
           ''');
@@ -134,6 +149,23 @@ class LocalDatabase {
               packet_type TEXT NOT NULL,
               packet_json TEXT NOT NULL,
               media_local_path TEXT,
+              created_at_ms INTEGER NOT NULL,
+              expires_at_ms INTEGER NOT NULL
+            )
+          ''');
+
+          await db.execute('''
+            CREATE TABLE stories (
+              id TEXT PRIMARY KEY,
+              owner_username TEXT NOT NULL,
+              author_username TEXT NOT NULL,
+              author_display_name TEXT NOT NULL DEFAULT '',
+              author_avatar_base64 TEXT NOT NULL DEFAULT '',
+              kind TEXT NOT NULL DEFAULT 'text',
+              content TEXT NOT NULL DEFAULT '',
+              bg_color INTEGER NOT NULL DEFAULT 4278939228,
+              media_local_path TEXT,
+              viewers_json TEXT NOT NULL DEFAULT '[]',
               created_at_ms INTEGER NOT NULL,
               expires_at_ms INTEGER NOT NULL
             )
@@ -185,6 +217,47 @@ class LocalDatabase {
                   packet_type TEXT NOT NULL,
                   packet_json TEXT NOT NULL,
                   media_local_path TEXT,
+                  created_at_ms INTEGER NOT NULL,
+                  expires_at_ms INTEGER NOT NULL
+                )
+              ''');
+            } catch (_) {}
+          }
+          if (oldVersion < 5) {
+            final alterStmts = [
+              "ALTER TABLE peers ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE groups ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN is_downloaded INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN downloaded_path TEXT",
+              "ALTER TABLE messages ADD COLUMN reactions_json TEXT NOT NULL DEFAULT '{}'",
+              "ALTER TABLE messages ADD COLUMN reply_to_id TEXT",
+              "ALTER TABLE messages ADD COLUMN reply_to_sender TEXT",
+              "ALTER TABLE messages ADD COLUMN reply_to_preview TEXT",
+              "ALTER TABLE messages ADD COLUMN read_at_ms INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE messages ADD COLUMN metadata_json TEXT",
+            ];
+            for (final sql in alterStmts) {
+              try {
+                await db.execute(sql);
+              } catch (_) {}
+            }
+            try {
+              await db.execute('''
+                CREATE TABLE IF NOT EXISTS stories (
+                  id TEXT PRIMARY KEY,
+                  owner_username TEXT NOT NULL,
+                  author_username TEXT NOT NULL,
+                  author_display_name TEXT NOT NULL DEFAULT '',
+                  author_avatar_base64 TEXT NOT NULL DEFAULT '',
+                  kind TEXT NOT NULL DEFAULT 'text',
+                  content TEXT NOT NULL DEFAULT '',
+                  bg_color INTEGER NOT NULL DEFAULT 4278939228,
+                  media_local_path TEXT,
+                  viewers_json TEXT NOT NULL DEFAULT '[]',
                   created_at_ms INTEGER NOT NULL,
                   expires_at_ms INTEGER NOT NULL
                 )
@@ -595,18 +668,7 @@ class LocalDatabase {
   }) async {
     final idx = _memMessages.indexWhere((m) => m.id == messageId);
     if (idx != -1) {
-      final prev = _memMessages[idx];
-      _memMessages[idx] = ChatMessage(
-        id: prev.id,
-        ownerUsername: prev.ownerUsername,
-        peerUsername: prev.peerUsername,
-        senderId: prev.senderId,
-        receiverId: prev.receiverId,
-        content: prev.content,
-        kind: prev.kind,
-        mediaLocalPath: prev.mediaLocalPath,
-        timestamp: prev.timestamp,
-        isOutgoing: prev.isOutgoing,
+      _memMessages[idx] = _memMessages[idx].copyWith(
         status: status,
         hopCount: hopCount,
         viaPath: viaPath,
@@ -639,24 +701,14 @@ class LocalDatabase {
     required String messageId,
     required String mediaLocalPath,
     required DeliveryStatus status,
+    int? fileSizeBytes,
   }) async {
     final idx = _memMessages.indexWhere((m) => m.id == messageId);
     if (idx != -1) {
-      final prev = _memMessages[idx];
-      _memMessages[idx] = ChatMessage(
-        id: prev.id,
-        ownerUsername: prev.ownerUsername,
-        peerUsername: prev.peerUsername,
-        senderId: prev.senderId,
-        receiverId: prev.receiverId,
-        content: prev.content,
-        kind: prev.kind,
+      _memMessages[idx] = _memMessages[idx].copyWith(
         mediaLocalPath: mediaLocalPath,
-        timestamp: prev.timestamp,
-        isOutgoing: prev.isOutgoing,
         status: status,
-        hopCount: prev.hopCount,
-        viaPath: prev.viaPath,
+        fileSizeBytes: fileSizeBytes ?? _memMessages[idx].fileSizeBytes,
       );
     }
 
@@ -669,12 +721,190 @@ class LocalDatabase {
               {
                 'media_local_path': mediaLocalPath,
                 'status': status.name,
+                if (fileSizeBytes != null) 'file_size_bytes': fileSizeBytes,
               },
               where: 'id = ?',
               whereArgs: [messageId],
             )
             .timeout(_ioTimeout);
         return;
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<ChatMessage?> getMessageById(
+    String ownerUsername,
+    String messageId,
+  ) async {
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'messages',
+              where: 'owner_username = ? AND id = ?',
+              whereArgs: [ownerUsername, messageId],
+              limit: 1,
+            )
+            .timeout(_ioTimeout);
+        if (rows.isEmpty) return null;
+        return ChatMessage.fromDb(rows.first);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    for (final m in _memMessages) {
+      if (m.ownerUsername == ownerUsername && m.id == messageId) return m;
+    }
+    return null;
+  }
+
+  Future<void> updateMessage(ChatMessage msg) async {
+    final idx = _memMessages.indexWhere((m) => m.id == msg.id);
+    if (idx != -1) {
+      _memMessages[idx] = msg;
+    } else {
+      _memMessages.add(msg);
+    }
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .insert(
+              'messages',
+              msg.toDb(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> markOutgoingMessagesRead({
+    required String ownerUsername,
+    required String peerUsername,
+    required int readAtMs,
+    List<String>? messageIds,
+  }) async {
+    for (var i = 0; i < _memMessages.length; i++) {
+      final m = _memMessages[i];
+      final matchesPeer = m.ownerUsername == ownerUsername &&
+          m.peerUsername == peerUsername &&
+          m.isOutgoing;
+      final matchesId =
+          messageIds == null || messageIds.isEmpty || messageIds.contains(m.id);
+      if (matchesPeer && matchesId && m.status != DeliveryStatus.read) {
+        _memMessages[i] = m.copyWith(
+          status: DeliveryStatus.read,
+          readAtMs: readAtMs,
+        );
+      }
+    }
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        if (messageIds != null && messageIds.isNotEmpty) {
+          final placeholders = List.filled(messageIds.length, '?').join(',');
+          await db
+              .update(
+                'messages',
+                {
+                  'status': DeliveryStatus.read.name,
+                  'read_at_ms': readAtMs,
+                },
+                where: 'owner_username = ? AND id IN ($placeholders)',
+                whereArgs: [ownerUsername, ...messageIds],
+              )
+              .timeout(_ioTimeout);
+        } else {
+          await db
+              .update(
+                'messages',
+                {
+                  'status': DeliveryStatus.read.name,
+                  'read_at_ms': readAtMs,
+                },
+                where:
+                    'owner_username = ? AND peer_username = ? AND is_outgoing = 1 AND status != ?',
+                whereArgs: [
+                  ownerUsername,
+                  peerUsername,
+                  DeliveryStatus.read.name,
+                ],
+              )
+              .timeout(_ioTimeout);
+        }
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<List<ChatMessage>> getSharedMediaAndFiles(
+    String ownerUsername,
+    String peerUsername,
+  ) async {
+    final all = await getMessages(ownerUsername, peerUsername);
+    return all
+        .where(
+          (m) =>
+              !m.isDeleted &&
+              (m.kind == MessageKind.image ||
+                  m.kind == MessageKind.video ||
+                  m.kind == MessageKind.audio ||
+                  m.kind == MessageKind.file),
+        )
+        .toList();
+  }
+
+  Future<void> setPeerMuted(
+    String ownerUsername,
+    String peerUsername,
+    bool muted,
+  ) async {
+    final key = '$ownerUsername:$peerUsername';
+    final mp = _memPeers[key];
+    if (mp != null) _memPeers[key] = mp.copyWith(isMuted: muted);
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .update(
+              'peers',
+              {'is_muted': muted ? 1 : 0},
+              where: 'owner_username = ? AND username = ?',
+              whereArgs: [ownerUsername, peerUsername],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> setGroupMuted(
+    String ownerUsername,
+    String groupId,
+    bool muted,
+  ) async {
+    final key = '$ownerUsername:$groupId';
+    final mg = _memGroups[key];
+    if (mg != null) _memGroups[key] = mg.copyWith(isMuted: muted);
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .update(
+              'groups',
+              {'is_muted': muted ? 1 : 0},
+              where: 'owner_username = ? AND group_id = ?',
+              whereArgs: [ownerUsername, groupId],
+            )
+            .timeout(_ioTimeout);
       } catch (_) {
         _sqliteUnavailable = true;
       }
@@ -1008,6 +1238,72 @@ class LocalDatabase {
             .timeout(_ioTimeout);
       } catch (_) {
         _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> upsertStory(MeshStory story) async {
+    _memStories[story.id] = story;
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .insert(
+              'stories',
+              story.toDb(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<List<MeshStory>> getActiveStories(String ownerUsername) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _memStories.removeWhere((_, s) => s.expiresAtMs < now);
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'stories',
+              where: 'expires_at_ms < ?',
+              whereArgs: [now],
+            )
+            .timeout(_ioTimeout);
+        final rows = await db
+            .query(
+              'stories',
+              where: 'owner_username = ? AND expires_at_ms >= ?',
+              whereArgs: [ownerUsername, now],
+              orderBy: 'created_at_ms DESC',
+            )
+            .timeout(_ioTimeout);
+        return rows.map(MeshStory.fromDb).toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memStories.values
+        .where((s) => s.ownerUsername == ownerUsername && !s.isExpired)
+        .toList()
+      ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+  }
+
+  Future<void> addStoryViewer({
+    required String ownerUsername,
+    required String storyId,
+    required String viewerUsername,
+  }) async {
+    final cleanViewer = viewerUsername.trim().toLowerCase();
+    if (cleanViewer.isEmpty) return;
+    final stories = await getActiveStories(ownerUsername);
+    for (final s in stories) {
+      if (s.id == storyId && !s.viewers.contains(cleanViewer)) {
+        await upsertStory(s.copyWith(viewers: [...s.viewers, cleanViewer]));
+        break;
       }
     }
   }

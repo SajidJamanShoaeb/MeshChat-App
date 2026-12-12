@@ -5,9 +5,9 @@ enum AppThemeOption { system, light, dark }
 
 enum PeerReachability { offline, directWifi, meshRelay }
 
-enum MessageKind { text, image, video }
+enum MessageKind { text, image, video, audio, file, location, poll }
 
-enum DeliveryStatus { pending, sent, delivered }
+enum DeliveryStatus { pending, sent, delivered, read }
 
 enum MeshPacketType {
   hello,
@@ -18,15 +18,35 @@ enum MeshPacketType {
   image,
   videoStart,
   videoChunk,
+  fileStart,
+  fileChunk,
+  voiceNote,
   groupCreate,
   groupMsg,
   deleteMsg,
+  msgReact,
+  msgEdit,
+  msgPin,
+  msgRead,
+  typing,
+  storyPost,
+  storyView,
+  pollCreate,
+  pollVote,
   ack,
   callOffer,
   callAccept,
   callDecline,
   callEnd,
+  videoCallOffer,
+  videoCallAccept,
+  videoCallDecline,
+  videoCallEnd,
+  videoFrame,
   voicePcm,
+  peerGpsSync,
+  sosAlert,
+  sosStop,
 }
 
 enum VoiceCallPhase { idle, outgoingRinging, incomingRinging, active }
@@ -108,6 +128,7 @@ class PeerContact {
   final String lastMessagePreview;
   final int lastSeenMs;
   final int unreadCount;
+  final bool isMuted;
 
   const PeerContact({
     required this.ownerUsername,
@@ -126,6 +147,7 @@ class PeerContact {
     this.lastMessagePreview = '',
     required this.lastSeenMs,
     this.unreadCount = 0,
+    this.isMuted = false,
   });
 
   String? get effectiveWifiIp {
@@ -168,6 +190,7 @@ class PeerContact {
     String? lastMessagePreview,
     int? lastSeenMs,
     int? unreadCount,
+    bool? isMuted,
   }) {
     final nextWifi = clearWifiIp ? null : (wifiIp ?? this.wifiIp);
     final nextLastIp =
@@ -192,6 +215,7 @@ class PeerContact {
       lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
       lastSeenMs: lastSeenMs ?? this.lastSeenMs,
       unreadCount: unreadCount ?? this.unreadCount,
+      isMuted: isMuted ?? this.isMuted,
     );
   }
 
@@ -215,6 +239,7 @@ class PeerContact {
       'last_message_preview': lastMessagePreview,
       'last_seen_ms': lastSeenMs,
       'unread_count': unreadCount,
+      'is_muted': isMuted ? 1 : 0,
     };
   }
 
@@ -245,6 +270,7 @@ class PeerContact {
       lastMessagePreview: (map['last_message_preview'] as String?) ?? '',
       lastSeenMs: (map['last_seen_ms'] as int?) ?? 0,
       unreadCount: (map['unread_count'] as int?) ?? 0,
+      isMuted: (map['is_muted'] as int? ?? 0) == 1,
     );
   }
 }
@@ -263,6 +289,18 @@ class ChatMessage {
   final DeliveryStatus status;
   final int hopCount;
   final String viaPath;
+  final int fileSizeBytes;
+  final bool isDownloaded;
+  final String? downloadedPath;
+  final Map<String, String> reactions;
+  final String? replyToId;
+  final String? replyToSender;
+  final String? replyToPreview;
+  final int readAtMs;
+  final bool isEdited;
+  final bool isDeleted;
+  final bool isPinned;
+  final String? metadataJson;
 
   const ChatMessage({
     required this.id,
@@ -278,7 +316,81 @@ class ChatMessage {
     required this.status,
     required this.hopCount,
     this.viaPath = '',
+    this.fileSizeBytes = 0,
+    this.isDownloaded = false,
+    this.downloadedPath,
+    this.reactions = const {},
+    this.replyToId,
+    this.replyToSender,
+    this.replyToPreview,
+    this.readAtMs = 0,
+    this.isEdited = false,
+    this.isDeleted = false,
+    this.isPinned = false,
+    this.metadataJson,
   });
+
+  Map<String, dynamic> get metadataMap {
+    if (metadataJson == null || metadataJson!.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(metadataJson!);
+      if (decoded is Map) {
+        return decoded.cast<String, dynamic>();
+      }
+    } catch (_) {}
+    return const {};
+  }
+
+  ChatMessage copyWith({
+    String? content,
+    MessageKind? kind,
+    String? mediaLocalPath,
+    bool clearMediaLocalPath = false,
+    DeliveryStatus? status,
+    int? hopCount,
+    String? viaPath,
+    int? fileSizeBytes,
+    bool? isDownloaded,
+    String? downloadedPath,
+    Map<String, String>? reactions,
+    String? replyToId,
+    String? replyToSender,
+    String? replyToPreview,
+    int? readAtMs,
+    bool? isEdited,
+    bool? isDeleted,
+    bool? isPinned,
+    String? metadataJson,
+  }) {
+    return ChatMessage(
+      id: id,
+      ownerUsername: ownerUsername,
+      peerUsername: peerUsername,
+      senderId: senderId,
+      receiverId: receiverId,
+      content: content ?? this.content,
+      kind: kind ?? this.kind,
+      mediaLocalPath:
+          clearMediaLocalPath ? null : (mediaLocalPath ?? this.mediaLocalPath),
+      timestamp: timestamp,
+      isOutgoing: isOutgoing,
+      status: status ?? this.status,
+      hopCount: hopCount ?? this.hopCount,
+      viaPath: viaPath ?? this.viaPath,
+      fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
+      isDownloaded: isDownloaded ?? this.isDownloaded,
+      downloadedPath: downloadedPath ?? this.downloadedPath,
+      reactions: reactions ?? this.reactions,
+      replyToId: replyToId ?? this.replyToId,
+      replyToSender: replyToSender ?? this.replyToSender,
+      replyToPreview: replyToPreview ?? this.replyToPreview,
+      readAtMs: readAtMs ?? this.readAtMs,
+      isEdited: isEdited ?? this.isEdited,
+      isDeleted: isDeleted ?? this.isDeleted,
+      isPinned: isPinned ?? this.isPinned,
+      metadataJson: metadataJson ?? this.metadataJson,
+    );
+  }
 
   Map<String, Object?> toDb() => {
         'id': id,
@@ -294,29 +406,66 @@ class ChatMessage {
         'status': status.name,
         'hop_count': hopCount,
         'via_path': viaPath,
+        'file_size_bytes': fileSizeBytes,
+        'is_downloaded': isDownloaded ? 1 : 0,
+        'downloaded_path': downloadedPath,
+        'reactions_json': jsonEncode(reactions),
+        'reply_to_id': replyToId,
+        'reply_to_sender': replyToSender,
+        'reply_to_preview': replyToPreview,
+        'read_at_ms': readAtMs,
+        'is_edited': isEdited ? 1 : 0,
+        'is_deleted': isDeleted ? 1 : 0,
+        'is_pinned': isPinned ? 1 : 0,
+        'metadata_json': metadataJson,
       };
 
-  factory ChatMessage.fromDb(Map<String, Object?> map) => ChatMessage(
-        id: map['id'] as String,
-        ownerUsername: map['owner_username'] as String,
-        peerUsername: map['peer_username'] as String,
-        senderId: map['sender_id'] as String,
-        receiverId: map['receiver_id'] as String,
-        content: map['content'] as String,
-        kind: MessageKind.values.firstWhere(
-          (e) => e.name == map['kind'],
-          orElse: () => MessageKind.text,
-        ),
-        mediaLocalPath: map['media_local_path'] as String?,
-        timestamp: map['timestamp'] as int,
-        isOutgoing: (map['is_outgoing'] as int) == 1,
-        status: DeliveryStatus.values.firstWhere(
-          (e) => e.name == map['status'],
-          orElse: () => DeliveryStatus.pending,
-        ),
-        hopCount: (map['hop_count'] as int?) ?? 1,
-        viaPath: (map['via_path'] as String?) ?? '',
-      );
+  factory ChatMessage.fromDb(Map<String, Object?> map) {
+    final rawReact = map['reactions_json'] as String? ?? '{}';
+    var parsedReact = <String, String>{};
+    try {
+      final decoded = jsonDecode(rawReact);
+      if (decoded is Map) {
+        parsedReact = decoded.map(
+          (k, v) => MapEntry(k.toString(), v.toString()),
+        );
+      }
+    } catch (_) {}
+
+    return ChatMessage(
+      id: map['id'] as String,
+      ownerUsername: map['owner_username'] as String,
+      peerUsername: map['peer_username'] as String,
+      senderId: map['sender_id'] as String,
+      receiverId: map['receiver_id'] as String,
+      content: map['content'] as String,
+      kind: MessageKind.values.firstWhere(
+        (e) => e.name == map['kind'],
+        orElse: () => MessageKind.text,
+      ),
+      mediaLocalPath: map['media_local_path'] as String?,
+      timestamp: map['timestamp'] as int,
+      isOutgoing: (map['is_outgoing'] as int) == 1,
+      status: DeliveryStatus.values.firstWhere(
+        (e) => e.name == map['status'],
+        orElse: () => DeliveryStatus.pending,
+      ),
+      hopCount: (map['hop_count'] as int?) ?? 1,
+      viaPath: (map['via_path'] as String?) ?? '',
+      fileSizeBytes: (map['file_size_bytes'] as int?) ?? 0,
+      isDownloaded: (map['is_downloaded'] as int? ?? 0) == 1,
+      downloadedPath: map['downloaded_path'] as String?,
+      reactions: parsedReact,
+      replyToId: map['reply_to_id'] as String?,
+      replyToSender: map['reply_to_sender'] as String?,
+      replyToPreview: map['reply_to_preview'] as String?,
+      readAtMs: (map['read_at_ms'] as int?) ?? 0,
+      isEdited: (map['is_edited'] as int? ?? 0) == 1,
+      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      isPinned: (map['is_pinned'] as int? ?? 0) == 1,
+      metadataJson: map['metadata_json'] as String?,
+    );
+  }
 }
 
 class MeshGroup {
@@ -328,6 +477,7 @@ class MeshGroup {
   final String lastMessagePreview;
   final int lastActivityMs;
   final int unreadCount;
+  final bool isMuted;
 
   const MeshGroup({
     required this.groupId,
@@ -338,6 +488,7 @@ class MeshGroup {
     this.lastMessagePreview = '',
     required this.lastActivityMs,
     this.unreadCount = 0,
+    this.isMuted = false,
   });
 
   String get peerKey => 'group:$groupId';
@@ -348,6 +499,7 @@ class MeshGroup {
     String? lastMessagePreview,
     int? lastActivityMs,
     int? unreadCount,
+    bool? isMuted,
   }) {
     return MeshGroup(
       groupId: groupId,
@@ -358,6 +510,7 @@ class MeshGroup {
       lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
       lastActivityMs: lastActivityMs ?? this.lastActivityMs,
       unreadCount: unreadCount ?? this.unreadCount,
+      isMuted: isMuted ?? this.isMuted,
     );
   }
 
@@ -370,6 +523,7 @@ class MeshGroup {
         'last_message_preview': lastMessagePreview,
         'last_activity_ms': lastActivityMs,
         'unread_count': unreadCount,
+        'is_muted': isMuted ? 1 : 0,
       };
 
   factory MeshGroup.fromDb(Map<String, Object?> map) {
@@ -390,6 +544,99 @@ class MeshGroup {
       lastMessagePreview: (map['last_message_preview'] as String?) ?? '',
       lastActivityMs: (map['last_activity_ms'] as int?) ?? 0,
       unreadCount: (map['unread_count'] as int?) ?? 0,
+      isMuted: (map['is_muted'] as int? ?? 0) == 1,
+    );
+  }
+}
+
+class MeshStory {
+  final String id;
+  final String ownerUsername;
+  final String authorUsername;
+  final String authorDisplayName;
+  final String authorAvatarBase64;
+  final String kind; // 'text' | 'image'
+  final String content;
+  final int bgColorValue;
+  final String? mediaLocalPath;
+  final List<String> viewers;
+  final int createdAtMs;
+  final int expiresAtMs;
+
+  const MeshStory({
+    required this.id,
+    required this.ownerUsername,
+    required this.authorUsername,
+    required this.authorDisplayName,
+    this.authorAvatarBase64 = '',
+    required this.kind,
+    required this.content,
+    this.bgColorValue = 0xFF0B6E5C,
+    this.mediaLocalPath,
+    this.viewers = const [],
+    required this.createdAtMs,
+    required this.expiresAtMs,
+  });
+
+  bool get isExpired => DateTime.now().millisecondsSinceEpoch > expiresAtMs;
+
+  MeshStory copyWith({
+    List<String>? viewers,
+    String? mediaLocalPath,
+  }) {
+    return MeshStory(
+      id: id,
+      ownerUsername: ownerUsername,
+      authorUsername: authorUsername,
+      authorDisplayName: authorDisplayName,
+      authorAvatarBase64: authorAvatarBase64,
+      kind: kind,
+      content: content,
+      bgColorValue: bgColorValue,
+      mediaLocalPath: mediaLocalPath ?? this.mediaLocalPath,
+      viewers: viewers ?? this.viewers,
+      createdAtMs: createdAtMs,
+      expiresAtMs: expiresAtMs,
+    );
+  }
+
+  Map<String, Object?> toDb() => {
+        'id': id,
+        'owner_username': ownerUsername,
+        'author_username': authorUsername,
+        'author_display_name': authorDisplayName,
+        'author_avatar_base64': authorAvatarBase64,
+        'kind': kind,
+        'content': content,
+        'bg_color': bgColorValue,
+        'media_local_path': mediaLocalPath,
+        'viewers_json': jsonEncode(viewers),
+        'created_at_ms': createdAtMs,
+        'expires_at_ms': expiresAtMs,
+      };
+
+  factory MeshStory.fromDb(Map<String, Object?> map) {
+    List<String> parsedViewers = const [];
+    try {
+      parsedViewers = (jsonDecode((map['viewers_json'] as String?) ?? '[]')
+              as List<dynamic>)
+          .map((e) => e.toString().trim().toLowerCase())
+          .where((e) => e.isNotEmpty)
+          .toList();
+    } catch (_) {}
+    return MeshStory(
+      id: map['id'] as String,
+      ownerUsername: map['owner_username'] as String,
+      authorUsername: map['author_username'] as String,
+      authorDisplayName: (map['author_display_name'] as String?) ?? '',
+      authorAvatarBase64: (map['author_avatar_base64'] as String?) ?? '',
+      kind: (map['kind'] as String?) ?? 'text',
+      content: (map['content'] as String?) ?? '',
+      bgColorValue: (map['bg_color'] as int?) ?? 0xFF0B6E5C,
+      mediaLocalPath: map['media_local_path'] as String?,
+      viewers: parsedViewers,
+      createdAtMs: (map['created_at_ms'] as int?) ?? 0,
+      expiresAtMs: (map['expires_at_ms'] as int?) ?? 0,
     );
   }
 }
@@ -514,6 +761,10 @@ class MeshPacket {
   final String messageKind;
   final String senderDeviceId;
   final Map<String, Map<String, String>> memberEnvelopes;
+  final String? replyToId;
+  final String? replyToSender;
+  final String? replyToPreview;
+  final String? metadataJson;
   final List<RouteAdvertisement> routes;
   final int timestamp;
 
@@ -544,6 +795,10 @@ class MeshPacket {
     this.messageKind = '',
     this.senderDeviceId = '',
     this.memberEnvelopes = const {},
+    this.replyToId,
+    this.replyToSender,
+    this.replyToPreview,
+    this.metadataJson,
     this.routes = const [],
     int? timestamp,
   })  : packetId = packetId ?? const Uuid().v4(),
@@ -584,6 +839,10 @@ class MeshPacket {
       messageKind: messageKind,
       senderDeviceId: senderDeviceId,
       memberEnvelopes: memberEnvelopes,
+      replyToId: replyToId,
+      replyToSender: replyToSender,
+      replyToPreview: replyToPreview,
+      metadataJson: metadataJson,
       routes: routes,
       timestamp: timestamp,
     );
@@ -620,6 +879,13 @@ class MeshPacket {
         if (messageKind.isNotEmpty) 'messageKind': messageKind,
         if (senderDeviceId.isNotEmpty) 'senderDeviceId': senderDeviceId,
         if (memberEnvelopes.isNotEmpty) 'memberEnvelopes': memberEnvelopes,
+        if (replyToId != null && replyToId!.isNotEmpty) 'replyToId': replyToId,
+        if (replyToSender != null && replyToSender!.isNotEmpty)
+          'replyToSender': replyToSender,
+        if (replyToPreview != null && replyToPreview!.isNotEmpty)
+          'replyToPreview': replyToPreview,
+        if (metadataJson != null && metadataJson!.isNotEmpty)
+          'metadataJson': metadataJson,
         'routes': routes.map((r) => r.toJson()).toList(),
         'timestamp': timestamp,
       };
@@ -686,6 +952,10 @@ class MeshPacket {
         messageKind: raw['messageKind'] as String? ?? '',
         senderDeviceId: raw['senderDeviceId'] as String? ?? '',
         memberEnvelopes: parsedEnvelopes,
+        replyToId: raw['replyToId'] as String?,
+        replyToSender: raw['replyToSender'] as String?,
+        replyToPreview: raw['replyToPreview'] as String?,
+        metadataJson: raw['metadataJson'] as String?,
         routes: (raw['routes'] as List<dynamic>? ?? const [])
             .whereType<Map<String, dynamic>>()
             .map(RouteAdvertisement.fromJson)
@@ -824,6 +1094,10 @@ class UserMeshSettings {
   final bool backgroundRunningEnabled;
   final int autoPauseBatteryPercent;
   final bool windowsMinimizeToTray;
+  final bool offlineGpsEnabled;
+  final bool tacticalRadarEnabled;
+  final bool breadcrumbTrackerEnabled;
+  final bool sosBeaconEnabled;
 
   const UserMeshSettings({
     this.themeOption = AppThemeOption.system,
@@ -833,6 +1107,10 @@ class UserMeshSettings {
     this.backgroundRunningEnabled = true,
     this.autoPauseBatteryPercent = 20,
     this.windowsMinimizeToTray = true,
+    this.offlineGpsEnabled = true,
+    this.tacticalRadarEnabled = true,
+    this.breadcrumbTrackerEnabled = false,
+    this.sosBeaconEnabled = true,
   });
 
   UserMeshSettings copyWith({
@@ -843,6 +1121,10 @@ class UserMeshSettings {
     bool? backgroundRunningEnabled,
     int? autoPauseBatteryPercent,
     bool? windowsMinimizeToTray,
+    bool? offlineGpsEnabled,
+    bool? tacticalRadarEnabled,
+    bool? breadcrumbTrackerEnabled,
+    bool? sosBeaconEnabled,
   }) {
     return UserMeshSettings(
       themeOption: themeOption ?? this.themeOption,
@@ -855,6 +1137,11 @@ class UserMeshSettings {
           autoPauseBatteryPercent ?? this.autoPauseBatteryPercent,
       windowsMinimizeToTray:
           windowsMinimizeToTray ?? this.windowsMinimizeToTray,
+      offlineGpsEnabled: offlineGpsEnabled ?? this.offlineGpsEnabled,
+      tacticalRadarEnabled: tacticalRadarEnabled ?? this.tacticalRadarEnabled,
+      breadcrumbTrackerEnabled:
+          breadcrumbTrackerEnabled ?? this.breadcrumbTrackerEnabled,
+      sosBeaconEnabled: sosBeaconEnabled ?? this.sosBeaconEnabled,
     );
   }
 }
@@ -869,9 +1156,15 @@ class VoiceCallState {
   final int peerUdpPort;
   final bool isMuted;
   final bool isSpeakerOn;
+  final bool isVideoCall;
+  final bool isCameraOn;
+  final bool isFrontCamera;
+  final bool isLowBandwidthAudioOnly;
   final int durationSeconds;
   final int packetsSent;
   final int packetsReceived;
+  final int videoFramesSent;
+  final int videoFramesReceived;
   final String statusNote;
 
   const VoiceCallState({
@@ -884,9 +1177,15 @@ class VoiceCallState {
     this.peerUdpPort = 45455,
     this.isMuted = false,
     this.isSpeakerOn = true,
+    this.isVideoCall = false,
+    this.isCameraOn = true,
+    this.isFrontCamera = true,
+    this.isLowBandwidthAudioOnly = false,
     this.durationSeconds = 0,
     this.packetsSent = 0,
     this.packetsReceived = 0,
+    this.videoFramesSent = 0,
+    this.videoFramesReceived = 0,
     this.statusNote = '',
   });
 
@@ -900,9 +1199,15 @@ class VoiceCallState {
     int? peerUdpPort,
     bool? isMuted,
     bool? isSpeakerOn,
+    bool? isVideoCall,
+    bool? isCameraOn,
+    bool? isFrontCamera,
+    bool? isLowBandwidthAudioOnly,
     int? durationSeconds,
     int? packetsSent,
     int? packetsReceived,
+    int? videoFramesSent,
+    int? videoFramesReceived,
     String? statusNote,
   }) {
     return VoiceCallState(
@@ -915,10 +1220,274 @@ class VoiceCallState {
       peerUdpPort: peerUdpPort ?? this.peerUdpPort,
       isMuted: isMuted ?? this.isMuted,
       isSpeakerOn: isSpeakerOn ?? this.isSpeakerOn,
+      isVideoCall: isVideoCall ?? this.isVideoCall,
+      isCameraOn: isCameraOn ?? this.isCameraOn,
+      isFrontCamera: isFrontCamera ?? this.isFrontCamera,
+      isLowBandwidthAudioOnly:
+          isLowBandwidthAudioOnly ?? this.isLowBandwidthAudioOnly,
       durationSeconds: durationSeconds ?? this.durationSeconds,
       packetsSent: packetsSent ?? this.packetsSent,
       packetsReceived: packetsReceived ?? this.packetsReceived,
+      videoFramesSent: videoFramesSent ?? this.videoFramesSent,
+      videoFramesReceived: videoFramesReceived ?? this.videoFramesReceived,
       statusNote: statusNote ?? this.statusNote,
     );
   }
 }
+
+class GpsFix {
+  final double lat;
+  final double lng;
+  final double accuracy;
+  final double altitude;
+  final int satellites;
+  final int visibleSatellites;
+  final String provider;
+  final int timestampMs;
+  final bool isRelayed;
+  final String? relayedFromPeer;
+
+  const GpsFix({
+    required this.lat,
+    required this.lng,
+    this.accuracy = 0.0,
+    this.altitude = 0.0,
+    this.satellites = 0,
+    this.visibleSatellites = 0,
+    this.provider = 'gps',
+    required this.timestampMs,
+    this.isRelayed = false,
+    this.relayedFromPeer,
+  });
+
+  bool get isHighPrecision => accuracy > 0 && accuracy <= 15.0;
+
+  Map<String, double> toSimpleMap() => {
+        'lat': lat,
+        'lng': lng,
+        'accuracy': accuracy,
+        'altitude': altitude,
+      };
+
+  GpsFix copyWith({
+    double? lat,
+    double? lng,
+    double? accuracy,
+    double? altitude,
+    int? satellites,
+    int? visibleSatellites,
+    String? provider,
+    int? timestampMs,
+    bool? isRelayed,
+    String? relayedFromPeer,
+  }) {
+    return GpsFix(
+      lat: lat ?? this.lat,
+      lng: lng ?? this.lng,
+      accuracy: accuracy ?? this.accuracy,
+      altitude: altitude ?? this.altitude,
+      satellites: satellites ?? this.satellites,
+      visibleSatellites: visibleSatellites ?? this.visibleSatellites,
+      provider: provider ?? this.provider,
+      timestampMs: timestampMs ?? this.timestampMs,
+      isRelayed: isRelayed ?? this.isRelayed,
+      relayedFromPeer: relayedFromPeer ?? this.relayedFromPeer,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'lat': lat,
+        'lng': lng,
+        'accuracy': accuracy,
+        'altitude': altitude,
+        'satellites': satellites,
+        'visibleSatellites': visibleSatellites,
+        'provider': provider,
+        'timestampMs': timestampMs,
+        'isRelayed': isRelayed,
+        if (relayedFromPeer != null) 'relayedFromPeer': relayedFromPeer,
+      };
+
+  static GpsFix? fromMap(Map<dynamic, dynamic>? map) {
+    if (map == null) return null;
+    final lat = (map['lat'] as num?)?.toDouble();
+    final lng = (map['lng'] as num?)?.toDouble();
+    if (lat == null || lng == null) return null;
+    return GpsFix(
+      lat: lat,
+      lng: lng,
+      accuracy: (map['accuracy'] as num?)?.toDouble() ?? 0.0,
+      altitude: (map['altitude'] as num?)?.toDouble() ?? 0.0,
+      satellites: (map['satellites'] as num?)?.toInt() ?? 0,
+      visibleSatellites: (map['visibleSatellites'] as num?)?.toInt() ?? 0,
+      provider: (map['provider'] as String?) ?? 'gps',
+      timestampMs: (map['timestampMs'] as num?)?.toInt() ??
+          (map['timestamp'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
+      isRelayed: (map['isRelayed'] as bool?) ?? false,
+      relayedFromPeer: map['relayedFromPeer'] as String?,
+    );
+  }
+}
+
+class BreadcrumbPoint {
+  final double lat;
+  final double lng;
+  final double accuracy;
+  final int timestampMs;
+
+  const BreadcrumbPoint({
+    required this.lat,
+    required this.lng,
+    this.accuracy = 0.0,
+    required this.timestampMs,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'lat': lat,
+        'lng': lng,
+        'accuracy': accuracy,
+        'timestampMs': timestampMs,
+      };
+
+  static BreadcrumbPoint? fromJson(Map<String, dynamic> json) {
+    final lat = (json['lat'] as num?)?.toDouble();
+    final lng = (json['lng'] as num?)?.toDouble();
+    if (lat == null || lng == null) return null;
+    return BreadcrumbPoint(
+      lat: lat,
+      lng: lng,
+      accuracy: (json['accuracy'] as num?)?.toDouble() ?? 0.0,
+      timestampMs: (json['timestampMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class SosAlertInfo {
+  final String alertId;
+  final String senderUsername;
+  final String senderDisplayName;
+  final String senderAvatarBase64;
+  final double lat;
+  final double lng;
+  final double accuracy;
+  final double altitude;
+  final int batteryPercent;
+  final int timestampMs;
+  final String viaPath;
+  final int hopCount;
+  final bool isMuted;
+  final bool isSelf;
+
+  const SosAlertInfo({
+    required this.alertId,
+    required this.senderUsername,
+    required this.senderDisplayName,
+    this.senderAvatarBase64 = '',
+    required this.lat,
+    required this.lng,
+    this.accuracy = 0.0,
+    this.altitude = 0.0,
+    this.batteryPercent = 100,
+    required this.timestampMs,
+    this.viaPath = '',
+    this.hopCount = 1,
+    this.isMuted = false,
+    this.isSelf = false,
+  });
+
+  bool get hasValidCoordinates => lat != 0.0 || lng != 0.0;
+
+  SosAlertInfo copyWith({
+    double? lat,
+    double? lng,
+    double? accuracy,
+    double? altitude,
+    int? batteryPercent,
+    int? timestampMs,
+    String? viaPath,
+    int? hopCount,
+    bool? isMuted,
+  }) {
+    return SosAlertInfo(
+      alertId: alertId,
+      senderUsername: senderUsername,
+      senderDisplayName: senderDisplayName,
+      senderAvatarBase64: senderAvatarBase64,
+      lat: lat ?? this.lat,
+      lng: lng ?? this.lng,
+      accuracy: accuracy ?? this.accuracy,
+      altitude: altitude ?? this.altitude,
+      batteryPercent: batteryPercent ?? this.batteryPercent,
+      timestampMs: timestampMs ?? this.timestampMs,
+      viaPath: viaPath ?? this.viaPath,
+      hopCount: hopCount ?? this.hopCount,
+      isMuted: isMuted ?? this.isMuted,
+      isSelf: isSelf,
+    );
+  }
+}
+
+class RadarPeerPin {
+  final String username;
+  final String displayName;
+  final String avatarBase64;
+  final double lat;
+  final double lng;
+  final double accuracy;
+  final double altitude;
+  final int lastSeenMs;
+  final bool isOnline;
+  final bool isSos;
+  final String? viaPeerName;
+  final int hopCount;
+  final int? batteryPercent;
+
+  const RadarPeerPin({
+    required this.username,
+    required this.displayName,
+    this.avatarBase64 = '',
+    required this.lat,
+    required this.lng,
+    this.accuracy = 0.0,
+    this.altitude = 0.0,
+    required this.lastSeenMs,
+    this.isOnline = true,
+    this.isSos = false,
+    this.viaPeerName,
+    this.hopCount = 1,
+    this.batteryPercent,
+  });
+
+  RadarPeerPin copyWith({
+    String? displayName,
+    String? avatarBase64,
+    double? lat,
+    double? lng,
+    double? accuracy,
+    double? altitude,
+    int? lastSeenMs,
+    bool? isOnline,
+    bool? isSos,
+    String? viaPeerName,
+    int? hopCount,
+    int? batteryPercent,
+  }) {
+    return RadarPeerPin(
+      username: username,
+      displayName: displayName ?? this.displayName,
+      avatarBase64: avatarBase64 ?? this.avatarBase64,
+      lat: lat ?? this.lat,
+      lng: lng ?? this.lng,
+      accuracy: accuracy ?? this.accuracy,
+      altitude: altitude ?? this.altitude,
+      lastSeenMs: lastSeenMs ?? this.lastSeenMs,
+      isOnline: isOnline ?? this.isOnline,
+      isSos: isSos ?? this.isSos,
+      viaPeerName: viaPeerName ?? this.viaPeerName,
+      hopCount: hopCount ?? this.hopCount,
+      batteryPercent: batteryPercent ?? this.batteryPercent,
+    );
+  }
+}
+

@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/crypto/crypto_service.dart';
 import '../core/db/local_database.dart';
+import '../core/location/offline_location_helper.dart';
 import '../core/media/image_compression_service.dart';
 import '../models/mesh_models.dart';
 import '../network/platform_bridge.dart';
@@ -21,6 +23,7 @@ class AppController extends ChangeNotifier {
   List<PeerContact> _peers = [];
   List<MeshGroup> _groups = [];
   List<ChatMessage> _activeMessages = [];
+  List<MeshStory> _stories = [];
   String? _selectedPeerUsername;
   String? _selectedGroupId;
   String? _authError;
@@ -30,16 +33,42 @@ class AppController extends ChangeNotifier {
   bool _hardwarePromptRunning = false;
   bool _didAutoPromptThisSession = false;
 
+  StreamSubscription<GpsFix>? _gpsSub;
+  Timer? _breadcrumbTimer;
+  List<BreadcrumbPoint> _breadcrumbs = [];
+  bool _isSosAlarmPlaying = false;
+  bool _gpsPollingStarted = false;
+
   AppController() {
     voiceCallEngine = VoiceCallEngine()..addListener(notifyListeners);
     meshEngine = WifiMeshEngine(db: db, voiceCallEngine: voiceCallEngine)
       ..addListener(notifyListeners);
     meshEngine.onPeersUpdated = _reloadPeers;
     meshEngine.onGroupsUpdated = _reloadGroups;
+    meshEngine.onStoriesUpdated = _reloadStories;
     meshEngine.onMessagesUpdated = (convKey) {
       if (_selectedPeerUsername == convKey ||
           (_selectedGroupId != null && convKey == 'group:$_selectedGroupId')) {
         _reloadMessages(convKey);
+        if (_isForeground) {
+          unawaited(meshEngine.markConversationRead(convKey));
+        }
+      }
+    };
+    meshEngine.onSosAlertReceived = (alert) {
+      if (_settings.sosBeaconEnabled &&
+          voiceCallEngine.state.phase == VoiceCallPhase.idle) {
+        _isSosAlarmPlaying = true;
+        unawaited(PlatformBridge.startSosAlarm());
+        notifyListeners();
+      }
+    };
+    meshEngine.onSosStopReceived = (_) {
+      final hasUnmuted = meshEngine.activeSosAlerts.any((a) => !a.isMuted);
+      if (!hasUnmuted && _isSosAlarmPlaying) {
+        _isSosAlarmPlaying = false;
+        unawaited(PlatformBridge.stopSosAlarm());
+        notifyListeners();
       }
     };
   }
@@ -50,10 +79,20 @@ class AppController extends ChangeNotifier {
   List<PeerContact> get friends => _peers.where((p) => p.isFriend).toList();
   List<MeshGroup> get groups => _groups;
   List<ChatMessage> get activeMessages => _activeMessages;
+  List<MeshStory> get stories => _stories;
   String? get selectedPeerUsername => _selectedPeerUsername;
   String? get selectedGroupId => _selectedGroupId;
   String? get authError => _authError;
   bool get isBusy => _isBusy;
+  GpsFix? get latestOwnGps => meshEngine.latestOwnGps;
+  GpsFix? get relayedPhoneGps => meshEngine.relayedPhoneGps;
+  GpsFix? get bestAvailableGps =>
+      meshEngine.latestOwnGps ?? meshEngine.relayedPhoneGps;
+  List<BreadcrumbPoint> get breadcrumbs => List.unmodifiable(_breadcrumbs);
+  List<RadarPeerPin> get radarPeerPins => meshEngine.radarPeerPins;
+  List<SosAlertInfo> get activeSosAlerts => meshEngine.activeSosAlerts;
+  bool get isSelfSosActive => meshEngine.isSelfSosActive;
+  bool get isSosAlarmPlaying => _isSosAlarmPlaying;
 
   /// Never shows the Android permission banner once permissions are granted
   /// OR while Wi-Fi/BLE mesh discovery is already actively running.
@@ -106,6 +145,9 @@ class AppController extends ChangeNotifier {
         await db.markAllPeersOffline(_account!.username);
         await _reloadPeers();
         await _reloadGroups();
+        await _reloadStories();
+        await _loadBreadcrumbs(_account!.username);
+        unawaited(_syncGpsAndBreadcrumbs());
       }
     } catch (_) {
       // Proceed cleanly to Auth screen if local startup checks fail
@@ -173,6 +215,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> onAppDetached() async {
     _isForeground = false;
+    await _stopGpsAndBreadcrumbs();
+    await muteSosAlarm();
     try {
       await meshEngine.stopMesh().timeout(const Duration(milliseconds: 800));
     } catch (_) {}
@@ -234,6 +278,9 @@ class AppController extends ChangeNotifier {
 
       unawaited(_reloadPeers());
       unawaited(_reloadGroups());
+      unawaited(_reloadStories());
+      unawaited(_loadBreadcrumbs(account.username));
+      unawaited(_syncGpsAndBreadcrumbs());
     } catch (e) {
       _authError = 'Could not create offline account ($e). Please try again.';
     } finally {
@@ -275,6 +322,9 @@ class AppController extends ChangeNotifier {
         await db.markAllPeersOffline(existing.username);
         await _reloadPeers();
         await _reloadGroups();
+        await _reloadStories();
+        await _loadBreadcrumbs(existing.username);
+        unawaited(_syncGpsAndBreadcrumbs());
       }());
     } catch (e) {
       _authError = 'Offline login failed ($e).';
@@ -293,6 +343,7 @@ class AppController extends ChangeNotifier {
         settings: _settings,
         isForeground: _isForeground,
       );
+      await _syncGpsAndBreadcrumbs();
     } catch (_) {}
   }
 
@@ -330,6 +381,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    await _stopGpsAndBreadcrumbs();
+    await muteSosAlarm();
+    if (meshEngine.isSelfSosActive) {
+      await meshEngine.stopSos();
+    }
     try {
       await meshEngine.stopMesh().timeout(const Duration(milliseconds: 900));
     } catch (_) {}
@@ -338,6 +394,8 @@ class AppController extends ChangeNotifier {
     _peers = [];
     _groups = [];
     _activeMessages = [];
+    _stories = [];
+    _breadcrumbs = [];
     _selectedPeerUsername = null;
     _selectedGroupId = null;
     _didAutoPromptThisSession = false;
@@ -353,6 +411,7 @@ class AppController extends ChangeNotifier {
       await db.clearUnread(_account!.username, peerUsername);
       await _reloadPeers();
       await _reloadMessages(peerUsername);
+      unawaited(meshEngine.markConversationRead(peerUsername));
       final peer = selectedPeer;
       if (peer != null) {
         unawaited(meshEngine.ensureFriendConnected(peer));
@@ -370,6 +429,7 @@ class AppController extends ChangeNotifier {
       await db.clearGroupUnread(_account!.username, groupId);
       await _reloadGroups();
       await _reloadMessages(convKey);
+      unawaited(meshEngine.markConversationRead(convKey));
     }
   }
 
@@ -406,6 +466,7 @@ class AppController extends ChangeNotifier {
         deviceAddress: peer.deviceAddress ?? prev?.deviceAddress,
         lastMessagePreview: prev?.lastMessagePreview ?? peer.lastMessagePreview,
         lastSeenMs: peer.lastSeenMs,
+        isMuted: prev?.isMuted ?? peer.isMuted,
       ),
     );
     await _reloadPeers();
@@ -533,8 +594,31 @@ class AppController extends ChangeNotifier {
       'windows_minimize_to_tray',
       updated.windowsMinimizeToTray.toString(),
     );
+    await db.setSetting(
+      'offline_gps_enabled',
+      updated.offlineGpsEnabled.toString(),
+    );
+    await db.setSetting(
+      'tactical_radar_enabled',
+      updated.tacticalRadarEnabled.toString(),
+    );
+    await db.setSetting(
+      'breadcrumb_tracker_enabled',
+      updated.breadcrumbTrackerEnabled.toString(),
+    );
+    await db.setSetting(
+      'sos_beacon_enabled',
+      updated.sosBeaconEnabled.toString(),
+    );
 
+    if (!updated.sosBeaconEnabled) {
+      if (meshEngine.isSelfSosActive) {
+        unawaited(meshEngine.stopSos());
+      }
+      unawaited(muteSosAlarm());
+    }
     unawaited(_syncMeshSafely());
+    unawaited(_syncGpsAndBreadcrumbs());
   }
 
   Future<void> _loadSettings() async {
@@ -544,6 +628,10 @@ class AppController extends ChangeNotifier {
     final hopStr = await db.getSetting('hop_limit');
     final bgStr = await db.getSetting('background_running_enabled');
     final trayStr = await db.getSetting('windows_minimize_to_tray');
+    final gpsStr = await db.getSetting('offline_gps_enabled');
+    final radarStr = await db.getSetting('tactical_radar_enabled');
+    final crumbStr = await db.getSetting('breadcrumb_tracker_enabled');
+    final sosStr = await db.getSetting('sos_beacon_enabled');
 
     _settings = UserMeshSettings(
       themeOption: AppThemeOption.values.firstWhere(
@@ -555,8 +643,121 @@ class AppController extends ChangeNotifier {
       hopLimit: int.tryParse(hopStr ?? '5') ?? 5,
       backgroundRunningEnabled: bgStr == null ? true : bgStr == 'true',
       windowsMinimizeToTray: trayStr == null ? true : trayStr == 'true',
+      offlineGpsEnabled: gpsStr == null ? true : gpsStr == 'true',
+      tacticalRadarEnabled: radarStr == null ? true : radarStr == 'true',
+      breadcrumbTrackerEnabled: crumbStr == null ? false : crumbStr == 'true',
+      sosBeaconEnabled: sosStr == null ? true : sosStr == 'true',
     );
   }
+
+  Future<void> togglePeerMute(String peerUsername, bool muted) async {
+    if (_account == null) return;
+    await db.setPeerMuted(_account!.username, peerUsername, muted);
+    await _reloadPeers();
+  }
+
+  Future<void> toggleGroupMute(String groupId, bool muted) async {
+    if (_account == null) return;
+    await db.setGroupMuted(_account!.username, groupId, muted);
+    await _reloadGroups();
+  }
+
+  Future<List<ChatMessage>> getSharedMedia(String conversationKey) async {
+    if (_account == null) return const [];
+    return db.getSharedMediaAndFiles(_account!.username, conversationKey);
+  }
+
+  Future<void> markMediaDownloaded({
+    required String messageId,
+    required String savedPath,
+    required String conversationKey,
+  }) async {
+    final msg = await db.getMessageById(messageId);
+    if (msg == null) return;
+    await db.updateMessage(
+      msg.copyWith(isDownloaded: true, downloadedPath: savedPath),
+    );
+    if (_selectedPeerUsername == conversationKey ||
+        (_selectedGroupId != null &&
+            conversationKey == 'group:$_selectedGroupId')) {
+      await _reloadMessages(conversationKey);
+    }
+  }
+
+  Future<void> sendTyping(String conversationKey, bool isTyping) =>
+      meshEngine.sendTypingSignal(
+        conversationKey: conversationKey,
+        isTyping: isTyping,
+      );
+
+  Future<void> sendReaction(
+    String conversationKey,
+    String messageId,
+    String emoji,
+  ) =>
+      meshEngine.sendReaction(
+        conversationKey: conversationKey,
+        messageId: messageId,
+        emoji: emoji,
+      );
+
+  Future<void> editMessage(
+    String conversationKey,
+    String messageId,
+    String newContent,
+  ) =>
+      meshEngine.editSentMessage(
+        conversationKey: conversationKey,
+        messageId: messageId,
+        newContent: newContent,
+      );
+
+  Future<void> togglePinMessage(
+    String conversationKey,
+    String messageId,
+    bool pinned,
+  ) =>
+      meshEngine.togglePinMessage(
+        conversationKey: conversationKey,
+        messageId: messageId,
+        pinned: pinned,
+      );
+
+  Future<void> votePoll(
+    String conversationKey,
+    String messageId,
+    List<int> selectedIndices,
+  ) =>
+      meshEngine.votePoll(
+        conversationKey: conversationKey,
+        messageId: messageId,
+        selectedIndices: selectedIndices,
+      );
+
+  Future<String?> forwardMessage(
+    ChatMessage source,
+    String targetConversationKey,
+  ) =>
+      meshEngine.forwardMessage(
+        source: source,
+        targetConversationKey: targetConversationKey,
+      );
+
+  Future<void> postStory({
+    required String kind,
+    required String content,
+    int bgColorValue = 0xFF0B6E5C,
+    String? imagePath,
+  }) =>
+      meshEngine.postStory(
+        kind: kind,
+        content: content,
+        bgColorValue: bgColorValue,
+        imagePath: imagePath,
+      );
+
+  Future<void> markStoryViewed(MeshStory story) =>
+      meshEngine.markStoryViewed(story);
 
   Future<void> _reloadPeers() async {
     if (_account == null) return;
@@ -573,6 +774,177 @@ class AppController extends ChangeNotifier {
   Future<void> _reloadMessages(String conversationKey) async {
     if (_account == null) return;
     _activeMessages = await db.getMessages(_account!.username, conversationKey);
+    notifyListeners();
+  }
+
+  Future<void> _reloadStories() async {
+    if (_account == null) return;
+    _stories = await db.getActiveStories(_account!.username);
+    notifyListeners();
+  }
+
+  Future<void> _syncGpsAndBreadcrumbs() async {
+    final self = _account;
+    final shouldPollGps = self != null &&
+        _settings.offlineGpsEnabled &&
+        (_isForeground || _settings.backgroundRunningEnabled);
+
+    if (!shouldPollGps) {
+      await _stopGpsAndBreadcrumbs();
+      return;
+    }
+
+    if (Platform.isAndroid) {
+      if (_gpsSub == null) {
+        _gpsSub = PlatformBridge.gpsLocationStream().listen((fix) {
+          final hadNoFix = meshEngine.latestOwnGps == null;
+          meshEngine.updateOwnGpsFix(fix);
+          if (hadNoFix) {
+            unawaited(meshEngine.syncOwnGpsToMesh(force: true));
+          }
+          notifyListeners();
+        });
+      }
+      if (!_gpsPollingStarted) {
+        _gpsPollingStarted = await PlatformBridge.startGpsPolling();
+        if (meshEngine.latestOwnGps == null) {
+          final quick = await PlatformBridge.getCurrentGpsFix();
+          if (quick != null) {
+            meshEngine.updateOwnGpsFix(quick);
+            unawaited(meshEngine.syncOwnGpsToMesh(force: true));
+          }
+        }
+      }
+    }
+
+    if (_settings.breadcrumbTrackerEnabled) {
+      if (_breadcrumbTimer == null) {
+        _recordBreadcrumbTick();
+        _breadcrumbTimer = Timer.periodic(
+          const Duration(seconds: 10),
+          (_) => _recordBreadcrumbTick(),
+        );
+      }
+    } else {
+      _breadcrumbTimer?.cancel();
+      _breadcrumbTimer = null;
+    }
+  }
+
+  Future<void> _stopGpsAndBreadcrumbs() async {
+    _breadcrumbTimer?.cancel();
+    _breadcrumbTimer = null;
+    await _gpsSub?.cancel();
+    _gpsSub = null;
+    if (_gpsPollingStarted && Platform.isAndroid) {
+      _gpsPollingStarted = false;
+      await PlatformBridge.stopGpsPolling();
+    } else {
+      _gpsPollingStarted = false;
+    }
+  }
+
+  void _recordBreadcrumbTick() {
+    if (!_settings.offlineGpsEnabled || !_settings.breadcrumbTrackerEnabled) {
+      return;
+    }
+    final self = _account;
+    if (self == null) return;
+    final fix = bestAvailableGps;
+    if (fix == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_breadcrumbs.isNotEmpty) {
+      final last = _breadcrumbs.last;
+      final moved = OfflineLocationHelper.distanceMeters(
+        last.lat,
+        last.lng,
+        fix.lat,
+        fix.lng,
+      );
+      if (now - last.timestampMs < 9000 && moved < 2.0) {
+        return;
+      }
+    }
+    _breadcrumbs = [
+      ..._breadcrumbs,
+      BreadcrumbPoint(
+        lat: fix.lat,
+        lng: fix.lng,
+        accuracy: fix.accuracy,
+        timestampMs: now,
+      ),
+    ];
+    if (_breadcrumbs.length > 500) {
+      _breadcrumbs = _breadcrumbs.sublist(_breadcrumbs.length - 500);
+    }
+    unawaited(_saveBreadcrumbs(self.username));
+    notifyListeners();
+  }
+
+  Future<void> _loadBreadcrumbs(String username) async {
+    final raw = await db.getSetting('breadcrumbs_${username.toLowerCase()}');
+    if (raw == null || raw.isEmpty) {
+      _breadcrumbs = [];
+      return;
+    }
+    try {
+      final list = jsonDecode(raw) as List<dynamic>;
+      _breadcrumbs = list
+          .whereType<Map>()
+          .map((m) => BreadcrumbPoint.fromJson(m.cast<String, dynamic>()))
+          .whereType<BreadcrumbPoint>()
+          .toList();
+    } catch (_) {
+      _breadcrumbs = [];
+    }
+    notifyListeners();
+  }
+
+  Future<void> _saveBreadcrumbs(String username) async {
+    try {
+      await db.setSetting(
+        'breadcrumbs_${username.toLowerCase()}',
+        jsonEncode(_breadcrumbs.map((b) => b.toJson()).toList()),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> clearBreadcrumbs() async {
+    _breadcrumbs = [];
+    final self = _account;
+    if (self != null) {
+      await db.setSetting('breadcrumbs_${self.username.toLowerCase()}', '[]');
+    }
+    notifyListeners();
+  }
+
+  Future<void> triggerSos() async {
+    if (!_settings.sosBeaconEnabled) return;
+    final telem = await PlatformBridge.getBatteryTelemetry();
+    final batteryPct = (telem['batteryPercent'] as num?)?.toInt() ?? 100;
+    GpsFix? fix = bestAvailableGps;
+    if (fix == null && _settings.offlineGpsEnabled && Platform.isAndroid) {
+      fix = await PlatformBridge.getCurrentGpsFix();
+      if (fix != null) {
+        meshEngine.updateOwnGpsFix(fix);
+      }
+    }
+    await meshEngine.triggerSos(
+      currentFix: fix,
+      batteryPercent: batteryPct,
+    );
+    notifyListeners();
+  }
+
+  Future<void> stopSos() async {
+    await meshEngine.stopSos();
+    notifyListeners();
+  }
+
+  Future<void> muteSosAlarm() async {
+    meshEngine.muteAllSosAlarms();
+    _isSosAlarmPlaying = false;
+    await PlatformBridge.stopSosAlarm();
     notifyListeners();
   }
 

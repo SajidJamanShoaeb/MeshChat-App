@@ -14,13 +14,32 @@ import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.app.DownloadManager
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.location.GnssStatus
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -28,8 +47,11 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.Image
+import android.media.ImageReader
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
+import android.media.MediaScannerConnection
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.audiofx.AcousticEchoCanceler
@@ -58,14 +80,19 @@ import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.MediaStore
 import android.provider.Settings
+import android.view.Surface
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import com.google.android.gms.common.api.ResolvableApiException
@@ -73,16 +100,20 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.net.Inet6Address
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -139,6 +170,42 @@ class MainActivity : FlutterActivity() {
     private var awareNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var awareSelfUsername: String = ""
     private var awareSelfPort: Int = 45454
+
+    private var compassEventSink: EventChannel.EventSink? = null
+    private var sensorManager: SensorManager? = null
+    private var compassListener: SensorEventListener? = null
+    private val lastGravity = FloatArray(3)
+    private val lastGeomagnetic = FloatArray(3)
+    private var hasGravity = false
+    private var hasGeomagnetic = false
+
+    private var gpsEventSink: EventChannel.EventSink? = null
+    private var gpsLocationManager: LocationManager? = null
+    private var gpsLocationListener: LocationListener? = null
+    private var gpsNetworkListener: LocationListener? = null
+    private var gnssStatusCallback: Any? = null
+    @Volatile private var gnssUsedCount: Int = 0
+    @Volatile private var gnssVisibleCount: Int = 0
+    private val gpsPollingActive = AtomicBoolean(false)
+
+    private var sosVibrator: Vibrator? = null
+    private val sosAlarmRunning = AtomicBoolean(false)
+    private var sosAlarmThread: Thread? = null
+    private var sosAlarmTrack: AudioTrack? = null
+
+    private var videoCameraSink: EventChannel.EventSink? = null
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var cameraCaptureSession: CameraCaptureSession? = null
+    private var cameraImageReader: ImageReader? = null
+    private var cameraSensorOrientation: Int = 0
+    private var cameraLensFront: Boolean = true
+    private var cameraJpegQuality: Int = 44
+    private var cameraTargetWidth: Int = 280
+    private var cameraTargetHeight: Int = 210
+    private val lastCameraFrameMs = AtomicLong(0L)
+    private val cameraActive = AtomicBoolean(false)
 
     private val p2pReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -201,6 +268,41 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     micEventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/compass")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    compassEventSink = events
+                    startCompassSensor()
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    stopCompassSensor()
+                    compassEventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/gps")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    gpsEventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    gpsEventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/video_camera")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    videoCameraSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    videoCameraSink = null
                 }
             })
 
@@ -292,6 +394,58 @@ class MainActivity : FlutterActivity() {
                         stopWifiAware()
                         result.success(true)
                     }
+                    "saveMediaToPublicStorage" -> {
+                        val path = call.argument<String>("path").orEmpty()
+                        val kind = call.argument<String>("kind").orEmpty()
+                        val fileName = call.argument<String>("fileName").orEmpty()
+                        Thread {
+                            val res = saveMediaToPublicStorage(path, kind, fileName)
+                            mainHandler.post { result.success(res) }
+                        }.start()
+                    }
+                    "openSavedFile" -> {
+                        val path = call.argument<String>("path").orEmpty()
+                        val mimeType = call.argument<String>("mimeType").orEmpty()
+                        result.success(openSavedFile(path, mimeType))
+                    }
+                    "getCurrentLocation" -> {
+                        fetchCurrentGpsLocation(result)
+                    }
+                    "startGpsPolling" -> {
+                        result.success(startGpsPolling())
+                    }
+                    "stopGpsPolling" -> {
+                        stopGpsPolling()
+                        result.success(true)
+                    }
+                    "openMapLocation" -> {
+                        val lat = call.argument<Double>("lat") ?: 0.0
+                        val lng = call.argument<Double>("lng") ?: 0.0
+                        val label = call.argument<String>("label").orEmpty()
+                        result.success(openMapLocation(lat, lng, label))
+                    }
+                    "startVideoCamera" -> {
+                        val front = call.argument<Boolean>("front") ?: true
+                        val width = call.argument<Int>("width") ?: 280
+                        val height = call.argument<Int>("height") ?: 210
+                        val quality = call.argument<Int>("quality") ?: 44
+                        result.success(startVideoCamera(front, width, height, quality))
+                    }
+                    "switchVideoCamera" -> {
+                        val front = call.argument<Boolean>("front") ?: !cameraLensFront
+                        result.success(
+                            startVideoCamera(
+                                front = front,
+                                targetWidth = cameraTargetWidth,
+                                targetHeight = cameraTargetHeight,
+                                jpegQuality = cameraJpegQuality
+                            )
+                        )
+                    }
+                    "stopVideoCamera" -> {
+                        stopVideoCamera()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -379,6 +533,14 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopRingAndDialTones" -> {
                         stopRingAndDialTones()
+                        result.success(true)
+                    }
+                    "startSosAlarm" -> {
+                        startSosAlarm()
+                        result.success(true)
+                    }
+                    "stopSosAlarm" -> {
+                        stopSosAlarm()
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -1151,6 +1313,110 @@ class MainActivity : FlutterActivity() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun startSosAlarm() {
+        stopRingAndDialTones()
+        stopSosAlarm()
+        sosAlarmRunning.set(true)
+
+        val sr = 16000
+        val minBuf = AudioTrack.getMinBufferSize(
+            sr,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull()
+
+        if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+            sosAlarmTrack = track
+            track.play()
+            sosAlarmThread = Thread {
+                val chunkSamples = 320
+                val pcm = ShortArray(chunkSamples)
+                var sampleIdx = 0L
+                val cycleSamples = sr * 2
+                val activeSamples = (sr * 1.4).toInt()
+                while (sosAlarmRunning.get()) {
+                    for (i in 0 until chunkSamples) {
+                        val pos = (sampleIdx % cycleSamples).toInt()
+                        val sampleVal = if (pos < activeSamples) {
+                            val t = sampleIdx.toDouble() / sr
+                            // Emergency distress klaxon sweeping 880 Hz <-> 1380 Hz
+                            val sweep = ((pos % (sr / 4)).toDouble() / (sr / 4))
+                            val freq = 880.0 + sweep * 500.0
+                            val wave = sin(2.0 * PI * freq * t)
+                            (wave * 24000).toInt().coerceIn(-32767, 32767)
+                        } else {
+                            0
+                        }
+                        pcm[i] = sampleVal.toShort()
+                        sampleIdx++
+                    }
+                    if (!sosAlarmRunning.get()) break
+                    runCatching { track.write(pcm, 0, pcm.size) }
+                }
+            }.apply {
+                isDaemon = true
+                name = "MeshChatSosAlarmThread"
+                start()
+            }
+        } else {
+            runCatching { track?.release() }
+        }
+
+        runCatching {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            sosVibrator = vib
+            // SOS Morse (... --- ...) repeating vibration pattern
+            val sosPattern = longArrayOf(
+                0,
+                160, 110, 160, 110, 160, 240,
+                420, 110, 420, 110, 420, 240,
+                160, 110, 160, 110, 160, 750
+            )
+            vib?.vibrate(VibrationEffect.createWaveform(sosPattern, 0))
+        }
+    }
+
+    private fun stopSosAlarm() {
+        sosAlarmRunning.set(false)
+        runCatching { sosVibrator?.cancel() }
+        sosVibrator = null
+        runCatching { sosAlarmThread?.join(250) }
+        sosAlarmThread = null
+        runCatching {
+            sosAlarmTrack?.pause()
+            sosAlarmTrack?.flush()
+            sosAlarmTrack?.stop()
+            sosAlarmTrack?.release()
+        }
+        sosAlarmTrack = null
+    }
+
+    @SuppressLint("MissingPermission")
     private fun teardownWifiP2p() {
         if (receiverRegistered) {
             runCatching { unregisterReceiver(p2pReceiver) }
@@ -1500,6 +1766,686 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun saveMediaToPublicStorage(
+        sourcePath: String,
+        kind: String,
+        rawFileName: String
+    ): Map<String, Any> {
+        if (sourcePath.isBlank()) {
+            return mapOf("ok" to false, "error" to "Missing source path")
+        }
+        val srcFile = File(sourcePath)
+        if (!srcFile.exists() || !srcFile.isFile) {
+            return mapOf("ok" to false, "error" to "Source file not found")
+        }
+
+        val safeName = rawFileName.ifBlank { srcFile.name }.replace(Regex("[/\\\\:*?\"<>|]"), "_")
+        val ext = safeName.substringAfterLast('.', "").lowercase()
+        val mimeType = when (kind.lowercase()) {
+            "image" -> if (ext == "png") "image/png" else if (ext == "webp") "image/webp" else "image/jpeg"
+            "video" -> if (ext == "webm") "video/webm" else "video/mp4"
+            "audio" -> if (ext == "mp3") "audio/mpeg" else if (ext == "m4a") "audio/mp4" else "audio/wav"
+            else -> when (ext) {
+                "pdf" -> "application/pdf"
+                "txt" -> "text/plain"
+                "zip" -> "application/zip"
+                "apk" -> "application/vnd.android.package-archive"
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "mp4" -> "video/mp4"
+                "wav" -> "audio/wav"
+                else -> "application/octet-stream"
+            }
+        }
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val (collectionUri, relDir, folderLabel) = when (kind.lowercase()) {
+                    "image" -> Triple(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        "${Environment.DIRECTORY_PICTURES}/MeshChat",
+                        "Pictures/MeshChat"
+                    )
+                    "video" -> Triple(
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        "${Environment.DIRECTORY_MOVIES}/MeshChat",
+                        "Movies/MeshChat"
+                    )
+                    else -> Triple(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        "${Environment.DIRECTORY_DOWNLOADS}/MeshChat",
+                        "Downloads/MeshChat"
+                    )
+                }
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+
+                val resolver = applicationContext.contentResolver
+                val uri = resolver.insert(collectionUri, values)
+                    ?: return mapOf("ok" to false, "error" to "MediaStore insert failed")
+
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(srcFile).use { input ->
+                            input.copyTo(out, 16 * 1024)
+                        }
+                    } ?: throw IllegalStateException("Unable to open output stream")
+
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+
+                mapOf(
+                    "ok" to true,
+                    "uri" to uri.toString(),
+                    "displayPath" to "$folderLabel/$safeName",
+                    "mimeType" to mimeType
+                )
+            } else {
+                val subDir = when (kind.lowercase()) {
+                    "image" -> Environment.DIRECTORY_PICTURES
+                    "video" -> Environment.DIRECTORY_MOVIES
+                    else -> Environment.DIRECTORY_DOWNLOADS
+                }
+                @Suppress("DEPRECATION")
+                val baseDir = Environment.getExternalStoragePublicDirectory(subDir)
+                val targetDir = File(baseDir, "MeshChat").apply { mkdirs() }
+                var dest = File(targetDir, safeName)
+                if (dest.exists()) {
+                    val stem = safeName.substringBeforeLast('.')
+                    val suffix = if (safeName.contains('.')) ".${safeName.substringAfterLast('.')}" else ""
+                    dest = File(targetDir, "${stem}_${System.currentTimeMillis()}$suffix")
+                }
+                srcFile.copyTo(dest, overwrite = true)
+                MediaScannerConnection.scanFile(
+                    applicationContext,
+                    arrayOf(dest.absolutePath),
+                    arrayOf(mimeType),
+                    null
+                )
+                mapOf(
+                    "ok" to true,
+                    "uri" to dest.absolutePath,
+                    "displayPath" to dest.absolutePath,
+                    "mimeType" to mimeType
+                )
+            }
+        } catch (t: Throwable) {
+            mapOf("ok" to false, "error" to (t.message ?: "Save failed"))
+        }
+    }
+
+    private fun openSavedFile(path: String, mimeType: String): Boolean {
+        return runCatching {
+            val intent = if (path.startsWith("content://")) {
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(path), mimeType.ifBlank { "*/*" })
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            startActivity(intent)
+            true
+        }.getOrElse {
+            runCatching {
+                startActivity(
+                    Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchCurrentGpsLocation(result: MethodChannel.Result) {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasFine && !hasCoarse) {
+            result.success(null)
+            return
+        }
+
+        val replied = AtomicBoolean(false)
+        fun complete(loc: Location?) {
+            if (replied.compareAndSet(false, true)) {
+                mainHandler.post {
+                    if (loc == null) {
+                        result.success(null)
+                    } else {
+                        result.success(locationToMap(loc))
+                    }
+                }
+            }
+        }
+
+        fun tryLocationManager(): Location? {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+            val gps = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+            val net = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+            val passive = runCatching { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) }.getOrNull()
+            return listOfNotNull(gps, net, passive).maxByOrNull { it.time }
+        }
+
+        val fused = LocationServices.getFusedLocationProviderClient(this)
+        val cts = CancellationTokenSource()
+
+        mainHandler.postDelayed({
+            if (!replied.get()) {
+                cts.cancel()
+                complete(tryLocationManager())
+            }
+        }, 5500)
+
+        runCatching {
+            fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+                .addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        complete(loc)
+                    } else {
+                        fused.lastLocation
+                            .addOnSuccessListener { last ->
+                                if (last != null) {
+                                    complete(last)
+                                } else {
+                                    requestSingleShotLocationManager { lmLoc ->
+                                        complete(lmLoc ?: tryLocationManager())
+                                    }
+                                }
+                            }
+                            .addOnFailureListener {
+                                complete(tryLocationManager())
+                            }
+                    }
+                }
+                .addOnFailureListener {
+                    complete(tryLocationManager())
+                }
+        }.onFailure {
+            complete(tryLocationManager())
+        }
+    }
+
+    private fun locationToMap(loc: Location): Map<String, Any> {
+        return mapOf(
+            "lat" to loc.latitude,
+            "lng" to loc.longitude,
+            "accuracy" to loc.accuracy.toDouble(),
+            "altitude" to if (loc.hasAltitude()) loc.altitude else 0.0,
+            "satellites" to gnssUsedCount,
+            "visibleSatellites" to gnssVisibleCount,
+            "provider" to (loc.provider ?: "gps"),
+            "timestampMs" to loc.time
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startGpsPolling(): Boolean {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            return false
+        }
+        if (gpsPollingActive.get()) {
+            return true
+        }
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        gpsLocationManager = lm
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && hasFine) {
+            runCatching {
+                val cb = object : GnssStatus.Callback() {
+                    override fun onSatelliteStatusChanged(status: GnssStatus) {
+                        var used = 0
+                        val total = status.satelliteCount
+                        for (i in 0 until total) {
+                            if (status.usedInFix(i)) used++
+                        }
+                        gnssUsedCount = used
+                        gnssVisibleCount = total
+                    }
+                }
+                gnssStatusCallback = cb
+                lm.registerGnssStatusCallback(cb, mainHandler)
+            }
+        }
+
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                val payload = locationToMap(location)
+                mainHandler.post {
+                    gpsEventSink?.success(payload)
+                }
+            }
+
+            @Deprecated("Deprecated in Android API")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            override fun onProviderEnabled(provider: String) = Unit
+            override fun onProviderDisabled(provider: String) = Unit
+        }
+        gpsLocationListener = listener
+
+        var startedAny = false
+        if (hasFine && runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+            runCatching {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1200L, 0f, listener, mainHandler.looper)
+                startedAny = true
+            }
+        }
+        if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+            val netListener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    // Only emit network fallback if no recent accurate GPS fix arrived
+                    val gpsLast = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+                    if (gpsLast == null || System.currentTimeMillis() - gpsLast.time > 15_000L) {
+                        val payload = locationToMap(location)
+                        mainHandler.post {
+                            gpsEventSink?.success(payload)
+                        }
+                    }
+                }
+
+                @Deprecated("Deprecated in Android API")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+                override fun onProviderEnabled(provider: String) = Unit
+                override fun onProviderDisabled(provider: String) = Unit
+            }
+            gpsNetworkListener = netListener
+            runCatching {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3500L, 5f, netListener, mainHandler.looper)
+                startedAny = true
+            }
+        }
+
+        gpsPollingActive.set(startedAny)
+        // Emit best last known fix immediately so UI has instant initial coordinates if cached
+        val gpsLast = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+        val netLast = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+        val initial = listOfNotNull(gpsLast, netLast).maxByOrNull { it.time }
+        if (initial != null) {
+            val payload = locationToMap(initial)
+            mainHandler.post {
+                gpsEventSink?.success(payload)
+            }
+        }
+        return startedAny
+    }
+
+    private fun stopGpsPolling() {
+        gpsPollingActive.set(false)
+        val lm = gpsLocationManager ?: (getSystemService(Context.LOCATION_SERVICE) as? LocationManager)
+        gpsLocationListener?.let { l -> runCatching { lm?.removeUpdates(l) } }
+        gpsNetworkListener?.let { l -> runCatching { lm?.removeUpdates(l) } }
+        gpsLocationListener = null
+        gpsNetworkListener = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            (gnssStatusCallback as? GnssStatus.Callback)?.let { cb ->
+                runCatching { lm?.unregisterGnssStatusCallback(cb) }
+            }
+        }
+        gnssStatusCallback = null
+        gnssUsedCount = 0
+        gnssVisibleCount = 0
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestSingleShotLocationManager(onLocation: (Location?) -> Unit) {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm == null) {
+            onLocation(null)
+            return
+        }
+        val provider = when {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            else -> {
+                onLocation(null)
+                return
+            }
+        }
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                runCatching { lm.removeUpdates(this) }
+                onLocation(location)
+            }
+
+            @Deprecated("Deprecated in Android API")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            override fun onProviderEnabled(provider: String) = Unit
+            override fun onProviderDisabled(provider: String) = Unit
+        }
+        runCatching {
+            lm.requestLocationUpdates(provider, 0L, 0f, listener, mainHandler.looper)
+            mainHandler.postDelayed({
+                runCatching { lm.removeUpdates(listener) }
+            }, 4500)
+        }.onFailure {
+            onLocation(null)
+        }
+    }
+
+    private fun openMapLocation(lat: Double, lng: Double, label: String): Boolean {
+        return runCatching {
+            val encoded = Uri.encode(label.ifBlank { "Shared Location" })
+            val uri = Uri.parse("geo:$lat,$lng?q=$lat,$lng($encoded)")
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun startCompassSensor() {
+        stopCompassSensor()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        sensorManager = sm
+        val rotVector = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val mag = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+        var lastEmit = 0L
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent?) {
+                val ev = event ?: return
+                val now = System.currentTimeMillis()
+                val rotMatrix = FloatArray(9)
+                val orientation = FloatArray(3)
+                var computed = false
+
+                if (ev.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+                    SensorManager.getRotationMatrixFromVector(rotMatrix, ev.values)
+                    SensorManager.getOrientation(rotMatrix, orientation)
+                    computed = true
+                } else if (ev.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+                    System.arraycopy(ev.values, 0, lastGravity, 0, 3)
+                    hasGravity = true
+                } else if (ev.sensor.type == Sensor.TYPE_MAGNETIC_FIELD) {
+                    System.arraycopy(ev.values, 0, lastGeomagnetic, 0, 3)
+                    hasGeomagnetic = true
+                }
+
+                if (!computed && hasGravity && hasGeomagnetic) {
+                    if (SensorManager.getRotationMatrix(rotMatrix, null, lastGravity, lastGeomagnetic)) {
+                        SensorManager.getOrientation(rotMatrix, orientation)
+                        computed = true
+                    }
+                }
+
+                if (computed && now - lastEmit >= 75L) {
+                    lastEmit = now
+                    val deg = ((Math.toDegrees(orientation[0].toDouble()) + 360.0) % 360.0)
+                    mainHandler.post {
+                        compassEventSink?.success(deg)
+                    }
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        compassListener = listener
+        if (rotVector != null) {
+            sm.registerListener(listener, rotVector, SensorManager.SENSOR_DELAY_UI)
+        } else {
+            accel?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+            mag?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        }
+    }
+
+    private fun stopCompassSensor() {
+        compassListener?.let { listener ->
+            runCatching { sensorManager?.unregisterListener(listener) }
+        }
+        compassListener = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startVideoCamera(
+        front: Boolean,
+        targetWidth: Int,
+        targetHeight: Int,
+        jpegQuality: Int
+    ): Boolean {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        stopVideoCamera()
+        cameraLensFront = front
+        cameraTargetWidth = targetWidth.coerceIn(160, 640)
+        cameraTargetHeight = targetHeight.coerceIn(120, 480)
+        cameraJpegQuality = jpegQuality.coerceIn(20, 85)
+
+        val cm = getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
+        val wantedFacing = if (front) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+
+        val camId = cm.cameraIdList.firstOrNull { id ->
+            val chars = cm.getCameraCharacteristics(id)
+            chars.get(CameraCharacteristics.LENS_FACING) == wantedFacing
+        } ?: cm.cameraIdList.firstOrNull() ?: return false
+
+        val chars = cm.getCameraCharacteristics(camId)
+        cameraSensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val outputSizes = streamMap?.getOutputSizes(ImageFormat.YUV_420_888)
+        val chosen = outputSizes
+            ?.filter { it.width in 160..640 && it.height in 120..480 }
+            ?.minByOrNull {
+                kotlin.math.abs(it.width - cameraTargetWidth) + kotlin.math.abs(it.height - cameraTargetHeight)
+            }
+            ?: outputSizes?.minByOrNull { it.width * it.height }
+            ?: android.util.Size(320, 240)
+
+        val thread = HandlerThread("MeshChatCamThread").apply { start() }
+        cameraThread = thread
+        val handler = Handler(thread.looper)
+        cameraHandler = handler
+
+        val reader = ImageReader.newInstance(chosen.width, chosen.height, ImageFormat.YUV_420_888, 2)
+        cameraImageReader = reader
+        cameraActive.set(true)
+
+        reader.setOnImageAvailableListener({ r ->
+            val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            try {
+                if (!cameraActive.get()) return@setOnImageAvailableListener
+                val now = System.currentTimeMillis()
+                if (now - lastCameraFrameMs.get() < 95L) {
+                    return@setOnImageAvailableListener
+                }
+                lastCameraFrameMs.set(now)
+                val jpegBytes = yuvImageToRotatedJpeg(
+                    image = image,
+                    sensorOrientation = cameraSensorOrientation,
+                    mirror = cameraLensFront,
+                    quality = cameraJpegQuality
+                )
+                if (jpegBytes != null && jpegBytes.isNotEmpty() && cameraActive.get()) {
+                    mainHandler.post {
+                        videoCameraSink?.success(jpegBytes)
+                    }
+                }
+            } finally {
+                runCatching { image.close() }
+            }
+        }, handler)
+
+        return runCatching {
+            cm.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    if (!cameraActive.get()) {
+                        device.close()
+                        return
+                    }
+                    cameraDevice = device
+                    val surface: Surface = reader.surface
+                    val reqBuilder = runCatching {
+                        device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(surface)
+                            set(
+                                CaptureRequest.CONTROL_AF_MODE,
+                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                            )
+                        }
+                    }.getOrNull() ?: return
+
+                    @Suppress("DEPRECATION")
+                    device.createCaptureSession(
+                        listOf(surface),
+                        object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                if (!cameraActive.get()) {
+                                    session.close()
+                                    return
+                                }
+                                cameraCaptureSession = session
+                                runCatching {
+                                    session.setRepeatingRequest(reqBuilder.build(), null, handler)
+                                }
+                            }
+
+                            override fun onConfigureFailed(session: CameraCaptureSession) = Unit
+                        },
+                        handler
+                    )
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    runCatching { device.close() }
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    runCatching { device.close() }
+                }
+            }, handler)
+            true
+        }.getOrElse {
+            stopVideoCamera()
+            false
+        }
+    }
+
+    private fun stopVideoCamera() {
+        cameraActive.set(false)
+        runCatching { cameraCaptureSession?.close() }
+        cameraCaptureSession = null
+        runCatching { cameraDevice?.close() }
+        cameraDevice = null
+        runCatching { cameraImageReader?.close() }
+        cameraImageReader = null
+        runCatching { cameraThread?.quitSafely() }
+        cameraThread = null
+        cameraHandler = null
+    }
+
+    private fun yuvImageToRotatedJpeg(
+        image: Image,
+        sensorOrientation: Int,
+        mirror: Boolean,
+        quality: Int
+    ): ByteArray? {
+        val width = image.width
+        val height = image.height
+        if (width <= 0 || height <= 0 || image.planes.size < 3) return null
+
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val ySize = width * height
+        val nv21 = ByteArray(ySize + ySize / 2)
+
+        val yBuf = yPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        var outIdx = 0
+        for (row in 0 until height) {
+            val rowStart = row * yRowStride
+            if (yPixelStride == 1) {
+                yBuf.position(rowStart)
+                yBuf.get(nv21, outIdx, width)
+                outIdx += width
+            } else {
+                for (col in 0 until width) {
+                    nv21[outIdx++] = yBuf.get(rowStart + col * yPixelStride)
+                }
+            }
+        }
+
+        val chromaH = height / 2
+        val chromaW = width / 2
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val uRowStride = uPlane.rowStride
+        val vRowStride = vPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vPixelStride = vPlane.pixelStride
+
+        for (row in 0 until chromaH) {
+            val uRowStart = row * uRowStride
+            val vRowStart = row * vRowStride
+            for (col in 0 until chromaW) {
+                nv21[outIdx++] = vBuf.get(vRowStart + col * vPixelStride)
+                nv21[outIdx++] = uBuf.get(uRowStart + col * uPixelStride)
+            }
+        }
+
+        val yuv = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+        val rawJpegOut = ByteArrayOutputStream()
+        if (!yuv.compressToJpeg(Rect(0, 0, width, height), (quality + 12).coerceAtMost(85), rawJpegOut)) {
+            return null
+        }
+
+        if (sensorOrientation == 0 && !mirror) {
+            return rawJpegOut.toByteArray()
+        }
+
+        val rawBytes = rawJpegOut.toByteArray()
+        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes
+        val matrix = Matrix().apply {
+            if (sensorOrientation != 0) postRotate(sensorOrientation.toFloat())
+            if (mirror) postScale(-1f, 1f)
+        }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+        val out = ByteArrayOutputStream()
+        rotated.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        if (rotated !== bmp) rotated.recycle()
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -1526,6 +2472,10 @@ class MainActivity : FlutterActivity() {
         pendingLocationResult = null
         pendingWifiResult = null
         pendingBluetoothResult = null
+        stopGpsPolling()
+        stopCompassSensor()
+        stopVideoCamera()
+        stopSosAlarm()
         stopRingAndDialTones()
         stopAudioRecord()
         stopAudioTrack()

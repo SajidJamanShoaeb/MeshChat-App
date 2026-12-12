@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import '../../core/location/offline_location_helper.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/mesh_models.dart';
 import '../../state/app_controller.dart';
@@ -6,6 +8,8 @@ import '../widgets/user_avatar.dart';
 import 'chat_screen.dart';
 import 'mesh_monitor_screen.dart';
 import 'settings_screen.dart';
+import 'story_viewer_screen.dart';
+import 'tactical_radar_screen.dart';
 import 'voice_call_overlay.dart';
 
 class HomeShell extends StatefulWidget {
@@ -18,6 +22,9 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
+  double? _radarFocusLat;
+  double? _radarFocusLng;
+  String? _radarFocusLabel;
 
   @override
   void initState() {
@@ -27,11 +34,21 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
+  void _openRadarOnAlert(SosAlertInfo alert) {
+    setState(() {
+      _radarFocusLat = alert.lat;
+      _radarFocusLng = alert.lng;
+      _radarFocusLabel = 'SOS @${alert.senderUsername}';
+      _tabIndex = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final selectedPeer = ctrl.selectedPeer;
     final selectedGroup = ctrl.selectedGroup;
+    final sosAlerts = ctrl.activeSosAlerts;
 
     return Stack(
       children: [
@@ -47,22 +64,64 @@ class _HomeShellState extends State<HomeShell> {
                 },
                 child: Scaffold(
                   body: SafeArea(
-                    child: ChatScreen(
-                      controller: ctrl,
-                      peer: selectedPeer,
-                      group: selectedGroup,
-                      onBack: ctrl.closeChat,
+                    child: Column(
+                      children: [
+                        if (sosAlerts.isNotEmpty)
+                          _SosAlertBanner(
+                            alerts: sosAlerts,
+                            controller: ctrl,
+                            onViewRadar: (alert) {
+                              ctrl.closeChat();
+                              _openRadarOnAlert(alert);
+                            },
+                          ),
+                        Expanded(
+                          child: ChatScreen(
+                            controller: ctrl,
+                            peer: selectedPeer,
+                            group: selectedGroup,
+                            onBack: ctrl.closeChat,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               );
             }
 
-            final mainBody =
-                _buildTabContent(ctrl, isWide, selectedPeer, selectedGroup);
+            final mainBody = Column(
+              children: [
+                if (sosAlerts.isNotEmpty)
+                  _SosAlertBanner(
+                    alerts: sosAlerts,
+                    controller: ctrl,
+                    onViewRadar: _openRadarOnAlert,
+                  ),
+                Expanded(
+                  child: _buildTabContent(
+                    ctrl,
+                    isWide,
+                    selectedPeer,
+                    selectedGroup,
+                  ),
+                ),
+              ],
+            );
+
+            final sosFab = ctrl.settings.sosBeaconEnabled
+                ? _SosHoldButton(
+                    isSosActive: ctrl.isSelfSosActive,
+                    onTriggerSos: ctrl.triggerSos,
+                    onStopSos: ctrl.stopSos,
+                  )
+                : null;
+
+            final radarBadgeCount = sosAlerts.length;
 
             if (isWide) {
               return Scaffold(
+                floatingActionButton: sosFab,
                 body: Row(
                   children: [
                     NavigationRail(
@@ -78,18 +137,31 @@ class _HomeShellState extends State<HomeShell> {
                           radius: 20,
                         ),
                       ),
-                      destinations: const [
-                        NavigationRailDestination(
+                      destinations: [
+                        const NavigationRailDestination(
                           icon: Icon(Icons.chat_bubble_outline),
                           selectedIcon: Icon(Icons.chat_bubble),
                           label: Text('Chats'),
                         ),
                         NavigationRailDestination(
+                          icon: Badge(
+                            isLabelVisible: radarBadgeCount > 0,
+                            label: Text('$radarBadgeCount'),
+                            child: const Icon(Icons.radar_outlined),
+                          ),
+                          selectedIcon: Badge(
+                            isLabelVisible: radarBadgeCount > 0,
+                            label: Text('$radarBadgeCount'),
+                            child: const Icon(Icons.radar),
+                          ),
+                          label: const Text('Radar'),
+                        ),
+                        const NavigationRailDestination(
                           icon: Icon(Icons.hub_outlined),
                           selectedIcon: Icon(Icons.hub),
                           label: Text('Mesh'),
                         ),
-                        NavigationRailDestination(
+                        const NavigationRailDestination(
                           icon: Icon(Icons.settings_outlined),
                           selectedIcon: Icon(Icons.settings),
                           label: Text('Settings'),
@@ -109,33 +181,49 @@ class _HomeShellState extends State<HomeShell> {
                   _tabIndex == 0
                       ? 'MeshChat • @${ctrl.account?.username ?? ""}'
                       : _tabIndex == 1
-                          ? 'Wi-Fi Mesh Network'
-                          : 'Settings',
+                          ? 'Tactical Radar'
+                          : _tabIndex == 2
+                              ? 'Wi-Fi Mesh Network'
+                              : 'Settings',
                 ),
                 actions: [
                   IconButton(
                     tooltip: 'Scan Wi-Fi Direct & mDNS',
-                    icon: const Icon(Icons.radar),
+                    icon: const Icon(Icons.wifi_find),
                     onPressed: ctrl.scanMeshNow,
                   ),
                 ],
               ),
+              floatingActionButton: sosFab,
               body: mainBody,
               bottomNavigationBar: NavigationBar(
                 selectedIndex: _tabIndex,
                 onDestinationSelected: (i) => setState(() => _tabIndex = i),
-                destinations: const [
-                  NavigationDestination(
+                destinations: [
+                  const NavigationDestination(
                     icon: Icon(Icons.chat_bubble_outline),
                     selectedIcon: Icon(Icons.chat_bubble),
                     label: 'Chats',
                   ),
                   NavigationDestination(
+                    icon: Badge(
+                      isLabelVisible: radarBadgeCount > 0,
+                      label: Text('$radarBadgeCount'),
+                      child: const Icon(Icons.radar_outlined),
+                    ),
+                    selectedIcon: Badge(
+                      isLabelVisible: radarBadgeCount > 0,
+                      label: Text('$radarBadgeCount'),
+                      child: const Icon(Icons.radar),
+                    ),
+                    label: 'Radar',
+                  ),
+                  const NavigationDestination(
                     icon: Icon(Icons.hub_outlined),
                     selectedIcon: Icon(Icons.hub),
                     label: 'Mesh',
                   ),
-                  NavigationDestination(
+                  const NavigationDestination(
                     icon: Icon(Icons.settings_outlined),
                     selectedIcon: Icon(Icons.settings),
                     label: 'Settings',
@@ -157,9 +245,18 @@ class _HomeShellState extends State<HomeShell> {
     MeshGroup? selectedGroup,
   ) {
     if (_tabIndex == 1) {
-      return MeshMonitorScreen(controller: ctrl);
+      return TacticalRadarScreen(
+        controller: ctrl,
+        focusLat: _radarFocusLat,
+        focusLng: _radarFocusLng,
+        focusLabel: _radarFocusLabel,
+        embedded: true,
+      );
     }
     if (_tabIndex == 2) {
+      return MeshMonitorScreen(controller: ctrl);
+    }
+    if (_tabIndex == 3) {
       return SettingsScreen(controller: ctrl);
     }
 
@@ -184,6 +281,358 @@ class _HomeShellState extends State<HomeShell> {
                 ),
         ),
       ],
+    );
+  }
+}
+
+class _SosAlertBanner extends StatefulWidget {
+  final List<SosAlertInfo> alerts;
+  final AppController controller;
+  final void Function(SosAlertInfo alert) onViewRadar;
+
+  const _SosAlertBanner({
+    required this.alerts,
+    required this.controller,
+    required this.onViewRadar,
+  });
+
+  @override
+  State<_SosAlertBanner> createState() => _SosAlertBannerState();
+}
+
+class _SosAlertBannerState extends State<_SosAlertBanner>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _flashCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _flashCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 700),
+    )..repeat(reverse: true);
+  }
+
+  @override
+  void dispose() {
+    _flashCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = widget.alerts.first;
+    final hasAnyUnmuted =
+        widget.controller.isSosAlarmPlaying || widget.alerts.any((a) => !a.isMuted);
+    final coordsText = (primary.lat != null && primary.lng != null)
+        ? '${primary.lat!.toStringAsFixed(4)}, ${primary.lng!.toStringAsFixed(4)}'
+        : 'No GPS lock';
+    final batText = primary.batteryPercent != null
+        ? ' • Battery ${primary.batteryPercent}%'
+        : '';
+
+    return AnimatedBuilder(
+      animation: _flashCtrl,
+      builder: (context, child) {
+        final bgColor = Color.lerp(
+          const Color(0xFFB71C1C),
+          const Color(0xFFE53935),
+          _flashCtrl.value,
+        )!;
+        return Material(
+          color: bgColor,
+          elevation: 4,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.warning_amber_rounded,
+                        color: Colors.white, size: 22),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.alerts.length > 1
+                                ? 'SOS DISTRESS (${widget.alerts.length} active): @${primary.senderUsername}'
+                                : 'SOS DISTRESS: ${primary.senderDisplayName} (@${primary.senderUsername})',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          Text(
+                            '${primary.message} • $coordsText$batText • ${OfflineLocationHelper.formatAge(primary.timestampMs)}',
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 11.5,
+                            ),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        foregroundColor: const Color(0xFFB71C1C),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => widget.onViewRadar(primary),
+                      icon: const Icon(Icons.radar, size: 16),
+                      label: const Text('View on Radar'),
+                    ),
+                    if (hasAnyUnmuted)
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: const BorderSide(color: Colors.white70),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: widget.controller.muteSosAlarm,
+                        icon: const Icon(Icons.volume_off, size: 16),
+                        label: const Text('Mute Alarm'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _SosHoldButton extends StatefulWidget {
+  final bool isSosActive;
+  final Future<void> Function() onTriggerSos;
+  final Future<void> Function() onStopSos;
+
+  const _SosHoldButton({
+    required this.isSosActive,
+    required this.onTriggerSos,
+    required this.onStopSos,
+  });
+
+  @override
+  State<_SosHoldButton> createState() => _SosHoldButtonState();
+}
+
+class _SosHoldButtonState extends State<_SosHoldButton>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _holdCtrl;
+  bool _holding = false;
+  bool _firedThisHold = false;
+  DateTime? _downAt;
+
+  @override
+  void initState() {
+    super.initState();
+    _holdCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 3),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && !_firedThisHold) {
+          _firedThisHold = true;
+          _holding = false;
+          widget.onTriggerSos();
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _holdCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _showHoldCountdownDialog() async {
+    var secondsLeft = 3;
+    Timer? timer;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          timer ??= Timer.periodic(const Duration(seconds: 1), (t) {
+            if (!ctx.mounted) {
+              t.cancel();
+              return;
+            }
+            if (secondsLeft <= 1) {
+              t.cancel();
+              if (Navigator.of(ctx).canPop()) {
+                Navigator.of(ctx).pop(true);
+              }
+            } else {
+              setDialogState(() => secondsLeft--);
+            }
+          });
+          return AlertDialog(
+            backgroundColor: const Color(0xFFB71C1C),
+            title: const Row(
+              children: [
+                Icon(Icons.sos, color: Colors.white, size: 28),
+                SizedBox(width: 10),
+                Text(
+                  'Trigger SOS Distress?',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ],
+            ),
+            content: Text(
+              'Broadcasting emergency SOS packet with GPS coordinates & battery level across all mesh hops in $secondsLeft s...\n\nTip: You can also press and hold the SOS button for 3 seconds directly.',
+              style: const TextStyle(color: Colors.white),
+            ),
+            actions: [
+              TextButton(
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                onPressed: () {
+                  timer?.cancel();
+                  Navigator.of(ctx).pop(false);
+                },
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.white,
+                  foregroundColor: const Color(0xFFB71C1C),
+                ),
+                onPressed: () {
+                  timer?.cancel();
+                  Navigator.of(ctx).pop(true);
+                },
+                child: const Text('SEND SOS NOW'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    timer?.cancel();
+    if (confirmed == true) {
+      await widget.onTriggerSos();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.isSosActive) {
+      return FloatingActionButton.extended(
+        heroTag: 'meshchat_sos_stop_fab',
+        backgroundColor: const Color(0xFFB71C1C),
+        foregroundColor: Colors.white,
+        onPressed: widget.onStopSos,
+        icon: const Icon(Icons.stop_circle_outlined),
+        label: const Text(
+          'STOP SOS',
+          style: TextStyle(fontWeight: FontWeight.w800),
+        ),
+      );
+    }
+
+    return Listener(
+      onPointerDown: (_) {
+        _firedThisHold = false;
+        _holding = true;
+        _downAt = DateTime.now();
+        _holdCtrl.forward(from: 0.0);
+        setState(() {});
+      },
+      onPointerUp: (_) {
+        final down = _downAt;
+        final wasQuickTap =
+            down != null && DateTime.now().difference(down).inMilliseconds < 350;
+        if (!_firedThisHold) {
+          _holdCtrl.reset();
+        }
+        _holding = false;
+        setState(() {});
+        if (wasQuickTap && !_firedThisHold) {
+          _showHoldCountdownDialog();
+        }
+      },
+      onPointerCancel: (_) {
+        _holding = false;
+        _holdCtrl.reset();
+        setState(() {});
+      },
+      child: AnimatedBuilder(
+        animation: _holdCtrl,
+        builder: (context, _) {
+          final remaining = (3 - (_holdCtrl.value * 3)).ceil().clamp(1, 3);
+          return Tooltip(
+            message: 'Hold 3 seconds to broadcast SOS distress beacon',
+            child: Material(
+              color: const Color(0xFFD32F2F),
+              elevation: 6,
+              borderRadius: BorderRadius.circular(28),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          CircularProgressIndicator(
+                            value: _holding ? _holdCtrl.value : 0.0,
+                            strokeWidth: 3,
+                            backgroundColor: Colors.white24,
+                            color: Colors.white,
+                          ),
+                          if (_holding)
+                            Text(
+                              '$remaining',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w900,
+                              ),
+                            )
+                          else
+                            const Icon(
+                              Icons.sos,
+                              color: Colors.white,
+                              size: 16,
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      _holding ? 'HOLDING ($remaining s)' : 'HOLD SOS 3s',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 }
@@ -217,6 +666,8 @@ class _ChatsAndFriendsPane extends StatelessWidget {
               ),
             ),
           ),
+        StoriesStrip(controller: controller),
+        const Divider(height: 12),
         if (discovered.isNotEmpty) ...[
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
@@ -519,6 +970,8 @@ class _GroupTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final selected = controller.selectedGroupId == group.groupId;
+    final typingSummary =
+        controller.meshEngine.groupTypingSummary(group.groupId);
 
     return Card(
       color: selected ? theme.colorScheme.secondaryContainer : null,
@@ -538,6 +991,15 @@ class _GroupTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (group.isMuted)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Icon(
+                  Icons.notifications_off_outlined,
+                  size: 14,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
@@ -552,11 +1014,19 @@ class _GroupTile extends StatelessWidget {
           ],
         ),
         subtitle: Text(
-          group.lastMessagePreview.isNotEmpty
-              ? group.lastMessagePreview
-              : '@${group.members.join(", @")}',
+          typingSummary ??
+              (group.lastMessagePreview.isNotEmpty
+                  ? group.lastMessagePreview
+                  : '@${group.members.join(", @")}'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
+          style: typingSummary != null
+              ? const TextStyle(
+                  color: AppTheme.meshAccentMint,
+                  fontStyle: FontStyle.italic,
+                  fontWeight: FontWeight.w600,
+                )
+              : null,
         ),
         trailing: group.unreadCount > 0
             ? Badge(label: Text('${group.unreadCount}'))
@@ -577,6 +1047,7 @@ class _FriendTile extends StatelessWidget {
     final theme = Theme.of(context);
     final selected = controller.selectedPeerUsername == peer.username;
     final isRelay = peer.reachability == PeerReachability.meshRelay;
+    final isTyping = controller.meshEngine.isPeerTyping(peer.username);
     final statusLabel = !peer.isActiveOnline
         ? 'Offline'
         : isRelay
@@ -603,6 +1074,15 @@ class _FriendTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (peer.isMuted)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Icon(
+                  Icons.notifications_off_outlined,
+                  size: 14,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
@@ -638,17 +1118,28 @@ class _FriendTile extends StatelessWidget {
           ],
         ),
         subtitle: Text(
-          peer.lastMessagePreview.isNotEmpty
-              ? (isRelay && peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty
-                  ? '${peer.lastMessagePreview} • via ${peer.viaPeerName}'
-                  : peer.lastMessagePreview)
-              : (isRelay
-                  ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
-                  : peer.isActiveOnline
-                      ? '@${peer.username} • Online (Wi-Fi)'
-                      : '@${peer.username} • Offline (Queued on send)'),
+          isTyping
+              ? 'typing...'
+              : peer.lastMessagePreview.isNotEmpty
+                  ? (isRelay &&
+                          peer.viaPeerName != null &&
+                          peer.viaPeerName!.isNotEmpty
+                      ? '${peer.lastMessagePreview} • via ${peer.viaPeerName}'
+                      : peer.lastMessagePreview)
+                  : (isRelay
+                      ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
+                      : peer.isActiveOnline
+                          ? '@${peer.username} • Online (Wi-Fi)'
+                          : '@${peer.username} • Offline (Queued on send)'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
+          style: isTyping
+              ? const TextStyle(
+                  color: AppTheme.meshAccentMint,
+                  fontStyle: FontStyle.italic,
+                  fontWeight: FontWeight.w600,
+                )
+              : null,
         ),
         trailing: peer.unreadCount > 0
             ? Badge(label: Text('${peer.unreadCount}'))

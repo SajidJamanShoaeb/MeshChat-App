@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/services.dart';
 
+import '../models/mesh_models.dart';
 import '../services/permission_service.dart';
 import 'desktop_audio_bridge.dart';
 
@@ -11,6 +13,13 @@ class PlatformBridge {
   static const _serviceChannel = MethodChannel('meshchat/service');
   static const _audioChannel = MethodChannel('meshchat/audio_player');
   static const _micEvents = EventChannel('meshchat/audio_mic');
+  static const _compassEvents = EventChannel('meshchat/compass');
+  static const _gpsEvents = EventChannel('meshchat/gps');
+  static const _videoCameraEvents = EventChannel('meshchat/video_camera');
+
+  static Timer? _desktopSosTimer;
+  static int _desktopSosSampleIdx = 0;
+  static bool _desktopSosActive = false;
 
   static Stream<Map<dynamic, dynamic>> wifiEventsStream() {
     if (!Platform.isAndroid) return const Stream.empty();
@@ -332,6 +341,54 @@ class PlatformBridge {
     await _safeInvoke(_audioChannel, 'stopRingAndDialTones');
   }
 
+  static Future<void> startSosAlarm() async {
+    if (Platform.isAndroid) {
+      await _safeInvoke(_audioChannel, 'startSosAlarm');
+      return;
+    }
+    if (Platform.isLinux || Platform.isWindows) {
+      await stopSosAlarm();
+      _desktopSosActive = true;
+      _desktopSosSampleIdx = 0;
+      await DesktopAudioBridge.startAudioPlayer(sampleRate: 16000);
+      if (!_desktopSosActive) return;
+      const chunkSamples = 320; // 20ms @ 16kHz
+      const cycleSamples = 32000; // 2.0s cycle
+      const activeSamples = 22400; // 1.4s active
+      _desktopSosTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
+        if (!_desktopSosActive) return;
+        final buf = ByteData(chunkSamples * 2);
+        for (var i = 0; i < chunkSamples; i++) {
+          final pos = _desktopSosSampleIdx % cycleSamples;
+          var sample = 0;
+          if (pos < activeSamples) {
+            final t = _desktopSosSampleIdx / 16000.0;
+            final sweep = (pos % 4000) / 4000.0;
+            final freq = 880.0 + sweep * 500.0;
+            final wave = math.sin(2.0 * math.pi * freq * t);
+            sample = (wave * 20000).round().clamp(-32767, 32767);
+          }
+          buf.setInt16(i * 2, sample, Endian.little);
+          _desktopSosSampleIdx++;
+        }
+        unawaited(DesktopAudioBridge.writeAudioPcm(buf.buffer.asUint8List()));
+      });
+    }
+  }
+
+  static Future<void> stopSosAlarm() async {
+    if (Platform.isAndroid) {
+      await _safeInvoke(_audioChannel, 'stopSosAlarm');
+      return;
+    }
+    _desktopSosActive = false;
+    _desktopSosTimer?.cancel();
+    _desktopSosTimer = null;
+    if (Platform.isLinux || Platform.isWindows) {
+      await DesktopAudioBridge.stopAudioPlayer();
+    }
+  }
+
   static Future<Uint8List?> getVideoThumbnail(String videoPath) async {
     if (videoPath.isEmpty) return null;
     if (Platform.isAndroid) {
@@ -366,5 +423,197 @@ class PlatformBridge {
       } catch (_) {}
     }
     return null;
+  }
+
+  static Future<Map<String, dynamic>> saveMediaToPublicStorage({
+    required String sourcePath,
+    required String kind,
+    required String fileName,
+  }) async {
+    if (!Platform.isAndroid) return const {'ok': false, 'error': 'Desktop handled in Dart'};
+    try {
+      final res = await _wifiChannel
+          .invokeMethod<Map>('saveMediaToPublicStorage', {
+            'path': sourcePath,
+            'kind': kind,
+            'fileName': fileName,
+          })
+          .timeout(const Duration(seconds: 12));
+      return res?.cast<String, dynamic>() ?? const {'ok': false, 'error': 'Empty response'};
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    }
+  }
+
+  static Future<bool> openSavedFile({
+    required String path,
+    String mimeType = '*/*',
+  }) async {
+    if (path.isEmpty) return false;
+    if (Platform.isAndroid) {
+      try {
+        final ok = await _wifiChannel
+            .invokeMethod<bool>('openSavedFile', {
+              'path': path,
+              'mimeType': mimeType,
+            })
+            .timeout(const Duration(seconds: 4));
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (Platform.isLinux) {
+      try {
+        await Process.start('xdg-open', [path], mode: ProcessStartMode.detached);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (Platform.isWindows) {
+      try {
+        await Process.start('explorer', [path], mode: ProcessStartMode.detached);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  static Future<Map<String, double>?> getCurrentGpsLocation() async {
+    final fix = await getCurrentGpsFix();
+    return fix?.toSimpleMap();
+  }
+
+  static Future<GpsFix?> getCurrentGpsFix() async {
+    if (Platform.isAndroid) {
+      try {
+        final res = await _wifiChannel
+            .invokeMethod<Map>('getCurrentLocation')
+            .timeout(const Duration(seconds: 7));
+        return GpsFix.fromMap(res);
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  static Future<bool> startGpsPolling() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('startGpsPolling')
+          .timeout(const Duration(seconds: 3));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> stopGpsPolling() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'stopGpsPolling');
+  }
+
+  static Stream<GpsFix> gpsLocationStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return _gpsEvents
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .map((event) => GpsFix.fromMap(event as Map))
+        .where((fix) => fix != null)
+        .cast<GpsFix>();
+  }
+
+  static Future<bool> openMapLocation({
+    required double lat,
+    required double lng,
+    String label = 'Shared Location',
+  }) async {
+    if (Platform.isAndroid) {
+      try {
+        final ok = await _wifiChannel
+            .invokeMethod<bool>('openMapLocation', {
+              'lat': lat,
+              'lng': lng,
+              'label': label,
+            })
+            .timeout(const Duration(seconds: 4));
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    final url = 'https://www.openstreetmap.org/?mlat=$lat&mlon=$lng#map=16/$lat/$lng';
+    if (Platform.isLinux) {
+      try {
+        await Process.start('xdg-open', [url], mode: ProcessStartMode.detached);
+        return true;
+      } catch (_) {}
+    } else if (Platform.isWindows) {
+      try {
+        await Process.start('cmd', ['/c', 'start', '', url], mode: ProcessStartMode.detached);
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  static Stream<double> compassHeadingStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return _compassEvents
+        .receiveBroadcastStream()
+        .where((event) => event is num)
+        .map((event) => (event as num).toDouble());
+  }
+
+  static Stream<Uint8List> videoCameraFramesStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return _videoCameraEvents
+        .receiveBroadcastStream()
+        .where((event) => event is Uint8List)
+        .cast<Uint8List>();
+  }
+
+  static Future<bool> startVideoCamera({
+    bool front = true,
+    int width = 280,
+    int height = 210,
+    int quality = 44,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('startVideoCamera', {
+            'front': front,
+            'width': width,
+            'height': height,
+            'quality': quality,
+          })
+          .timeout(const Duration(seconds: 4));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> switchVideoCamera({required bool front}) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('switchVideoCamera', {'front': front})
+          .timeout(const Duration(seconds: 4));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> stopVideoCamera() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'stopVideoCamera');
   }
 }

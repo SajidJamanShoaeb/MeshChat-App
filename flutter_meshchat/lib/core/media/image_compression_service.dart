@@ -126,4 +126,37 @@ class ImageCompressionService {
   }
 
   static String thumbnailPathForVideo(String videoPath) => '$videoPath.thumb.jpg';
+
+  static Future<String> copyFileToChatMedia({
+    required String sourcePath,
+    required String messageId,
+    String? preferredFileName,
+  }) async {
+    final dest = await fileDestinationPath(
+      messageId: messageId,
+      fileName: preferredFileName ?? p.basename(sourcePath),
+    );
+    await File(sourcePath).copy(dest);
+    return dest;
+  }
+
+  static Future<String> fileDestinationPath({
+    required String messageId,
+    required String fileName,
+  }) async {
+    final mediaDir = await ensureChatMediaDir();
+    final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    final ext = p.extension(fileName);
+    final base = p.basenameWithoutExtension(fileName)
+        .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final safeBase = base.isEmpty ? 'file' : base;
+    final safeExt = ext.length <= 10 ? ext : '';
+    return p.join(mediaDir.path, 'doc_${sanitizedId}_$safeBase$safeExt');
+  }
+
+  static Future<String> voiceNotePath({required String messageId}) async {
+    final mediaDir = await ensureChatMediaDir();
+    final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    return p.join(mediaDir.path, 'voice_$sanitizedId.wav');
+  }
 }
