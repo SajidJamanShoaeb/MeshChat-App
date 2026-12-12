@@ -1617,7 +1617,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (type == 'del_msg') {
       final msgId = json['id'] as String? ?? '';
       if (msgId.isNotEmpty) {
-        final existing = await db.getMessageById(msgId);
+        final existing = await db.getMessageById(self.username, msgId);
         if (existing != null) {
           await db.updateMessage(
             existing.copyWith(
@@ -2738,7 +2738,7 @@ class WifiMeshEngine extends ChangeNotifier {
       final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
       final emoji = (meta['emoji'] as String?) ?? '';
       if (msgId.isNotEmpty) {
-        final msg = await db.getMessageById(msgId);
+        final msg = await db.getMessageById(self.username, msgId);
         if (msg != null) {
           final updated = Map<String, String>.from(msg.reactions);
           final sender = packet.senderId.trim().toLowerCase();
@@ -2759,7 +2759,7 @@ class WifiMeshEngine extends ChangeNotifier {
       final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
       final newContent = (meta['newContent'] as String?) ?? '';
       if (msgId.isNotEmpty && newContent.isNotEmpty) {
-        final msg = await db.getMessageById(msgId);
+        final msg = await db.getMessageById(self.username, msgId);
         if (msg != null &&
             msg.senderId.toLowerCase() == packet.senderId.toLowerCase() &&
             !msg.isDeleted) {
@@ -2778,7 +2778,7 @@ class WifiMeshEngine extends ChangeNotifier {
       final msgId = (meta['messageId'] as String?) ?? packet.ackForPacketId;
       final pinned = (meta['pinned'] as bool?) ?? true;
       if (msgId.isNotEmpty) {
-        final msg = await db.getMessageById(msgId);
+        final msg = await db.getMessageById(self.username, msgId);
         if (msg != null) {
           await db.updateMessage(msg.copyWith(isPinned: pinned));
           onMessagesUpdated?.call(msg.peerUsername);
@@ -2796,7 +2796,7 @@ class WifiMeshEngine extends ChangeNotifier {
               .toList() ??
           const <int>[];
       if (msgId.isNotEmpty) {
-        final msg = await db.getMessageById(msgId);
+        final msg = await db.getMessageById(self.username, msgId);
         if (msg != null && msg.kind == MessageKind.poll) {
           final pollData = Map<String, dynamic>.from(msg.metadataMap);
           final votesRaw = pollData['votes'];
@@ -2843,7 +2843,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (packet.type == MeshPacketType.deleteMsg) {
       final msgId = packet.ackForPacketId;
       if (msgId.isNotEmpty) {
-        final existing = await db.getMessageById(msgId);
+        final existing = await db.getMessageById(self.username, msgId);
         if (existing != null) {
           await db.updateMessage(
             existing.copyWith(
@@ -4174,7 +4174,7 @@ class WifiMeshEngine extends ChangeNotifier {
     final self = _account;
     if (self == null) return;
     if (forEveryone) {
-      final existing = await db.getMessageById(messageId);
+      final existing = await db.getMessageById(self.username, messageId);
       if (existing != null) {
         await db.updateMessage(
           existing.copyWith(
@@ -5224,7 +5224,7 @@ class WifiMeshEngine extends ChangeNotifier {
   }) async {
     final self = _account;
     if (self == null) return;
-    final msg = await db.getMessageById(messageId);
+    final msg = await db.getMessageById(self.username, messageId);
     if (msg == null) return;
     final updated = Map<String, String>.from(msg.reactions);
     final me = self.username.toLowerCase();
@@ -5248,9 +5248,10 @@ class WifiMeshEngine extends ChangeNotifier {
     required String messageId,
     required String newContent,
   }) async {
+    final self = _account;
     final clean = newContent.trim();
-    if (clean.isEmpty) return;
-    final msg = await db.getMessageById(messageId);
+    if (self == null || clean.isEmpty) return;
+    final msg = await db.getMessageById(self.username, messageId);
     if (msg == null || msg.isDeleted) return;
     await db.updateMessage(msg.copyWith(content: clean, isEdited: true));
     onMessagesUpdated?.call(conversationKey);
@@ -5268,7 +5269,9 @@ class WifiMeshEngine extends ChangeNotifier {
     required String messageId,
     required bool pinned,
   }) async {
-    final msg = await db.getMessageById(messageId);
+    final self = _account;
+    if (self == null) return;
+    final msg = await db.getMessageById(self.username, messageId);
     if (msg == null || msg.isDeleted) return;
     await db.updateMessage(msg.copyWith(isPinned: pinned));
     onMessagesUpdated?.call(conversationKey);
@@ -5287,7 +5290,7 @@ class WifiMeshEngine extends ChangeNotifier {
   }) async {
     final self = _account;
     if (self == null) return;
-    final msg = await db.getMessageById(messageId);
+    final msg = await db.getMessageById(self.username, messageId);
     if (msg == null || msg.kind != MessageKind.poll) return;
 
     final pollData = Map<String, dynamic>.from(msg.metadataMap);

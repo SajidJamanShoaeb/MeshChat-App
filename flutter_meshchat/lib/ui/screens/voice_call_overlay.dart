@@ -293,7 +293,7 @@ class _VideoCallView extends StatelessWidget {
                         vertical: 12,
                       ),
                       decoration: BoxDecoration(
-                        color: Colors.black65,
+                        color: Colors.black.withValues(alpha: 0.65),
                         borderRadius: BorderRadius.circular(28),
                       ),
                       child: Row(

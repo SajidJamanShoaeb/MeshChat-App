@@ -324,12 +324,10 @@ class _SosAlertBannerState extends State<_SosAlertBanner>
     final primary = widget.alerts.first;
     final hasAnyUnmuted =
         widget.controller.isSosAlarmPlaying || widget.alerts.any((a) => !a.isMuted);
-    final coordsText = (primary.lat != null && primary.lng != null)
-        ? '${primary.lat!.toStringAsFixed(4)}, ${primary.lng!.toStringAsFixed(4)}'
+    final coordsText = primary.hasValidCoordinates
+        ? '${primary.lat.toStringAsFixed(4)}, ${primary.lng.toStringAsFixed(4)}'
         : 'No GPS lock';
-    final batText = primary.batteryPercent != null
-        ? ' • Battery ${primary.batteryPercent}%'
-        : '';
+    final batText = ' • Battery ${primary.batteryPercent}%';
 
     return AnimatedBuilder(
       animation: _flashCtrl,

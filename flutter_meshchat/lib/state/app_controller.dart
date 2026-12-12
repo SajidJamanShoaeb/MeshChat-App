@@ -672,7 +672,9 @@ class AppController extends ChangeNotifier {
     required String savedPath,
     required String conversationKey,
   }) async {
-    final msg = await db.getMessageById(messageId);
+    final account = _account;
+    if (account == null) return;
+    final msg = await db.getMessageById(account.username, messageId);
     if (msg == null) return;
     await db.updateMessage(
       msg.copyWith(isDownloaded: true, downloadedPath: savedPath),

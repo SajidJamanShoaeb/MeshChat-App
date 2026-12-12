@@ -1368,6 +1368,7 @@ class SosAlertInfo {
   final String senderUsername;
   final String senderDisplayName;
   final String senderAvatarBase64;
+  final String message;
   final double lat;
   final double lng;
   final double accuracy;
@@ -1384,6 +1385,7 @@ class SosAlertInfo {
     required this.senderUsername,
     required this.senderDisplayName,
     this.senderAvatarBase64 = '',
+    this.message = 'Emergency SOS Alert!',
     required this.lat,
     required this.lng,
     this.accuracy = 0.0,
@@ -1399,6 +1401,7 @@ class SosAlertInfo {
   bool get hasValidCoordinates => lat != 0.0 || lng != 0.0;
 
   SosAlertInfo copyWith({
+    String? message,
     double? lat,
     double? lng,
     double? accuracy,
@@ -1414,6 +1417,7 @@ class SosAlertInfo {
       senderUsername: senderUsername,
       senderDisplayName: senderDisplayName,
       senderAvatarBase64: senderAvatarBase64,
+      message: message ?? this.message,
       lat: lat ?? this.lat,
       lng: lng ?? this.lng,
       accuracy: accuracy ?? this.accuracy,
