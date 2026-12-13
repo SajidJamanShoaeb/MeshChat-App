@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -1227,7 +1228,7 @@ class _TacticalMiniCompassDialPainter extends CustomPainter {
             fontWeight: lbl == 'N' ? FontWeight.w900 : FontWeight.w700,
           ),
         ),
-        textDirection: TextDirection.ltr,
+        textDirection: ui.TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(pt.dx - tp.width / 2, pt.dy - tp.height / 2));
     }
