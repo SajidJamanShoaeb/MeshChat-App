@@ -132,9 +132,33 @@ jobs:
           channel: 'stable'
       - name: Clean broken linux folder and regenerate
         run: |
+          mkdir -p /tmp/meshchat_linux
+          cp linux/runner/app_icon.png /tmp/meshchat_linux/app_icon.png || cp assets/icon/app_icon.png /tmp/meshchat_linux/app_icon.png || true
+          cp linux/runner/meshchat.desktop /tmp/meshchat_linux/meshchat.desktop || true
+          cp linux/runner/my_application.cc /tmp/meshchat_linux/my_application.cc || true
           rm -rf linux
           flutter create --platforms=linux .
+          cp /tmp/meshchat_linux/app_icon.png linux/runner/app_icon.png || true
+          cp /tmp/meshchat_linux/meshchat.desktop linux/runner/meshchat.desktop || true
+          if [ -f /tmp/meshchat_linux/my_application.cc ]; then
+            cp /tmp/meshchat_linux/my_application.cc linux/runner/my_application.cc
+          fi
           sed -i 's/-Werror/-Wno-error/g' linux/CMakeLists.txt
+          cat << 'EOF' >> linux/CMakeLists.txt
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runner/app_icon.png")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/app_icon.png"
+              DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/app_icon.png"
+              DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/app_icon.png"
+              DESTINATION "${CMAKE_INSTALL_PREFIX}" RENAME "meshchat.png" COMPONENT Runtime)
+          endif()
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runner/meshchat.desktop")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/meshchat.desktop"
+              DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
+          endif()
+          EOF
       - run: flutter pub get
       - run: flutter build linux --release
       - uses: actions/upload-artifact@v4

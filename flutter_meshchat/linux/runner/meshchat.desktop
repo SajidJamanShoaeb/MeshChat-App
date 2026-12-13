@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MeshChat
+GenericName=Offline Mesh Communicator
+Comment=Offline Wi-Fi Direct, Bluetooth Mesh & Disaster Rescue Communicator
+Exec=meshchat
+Icon=meshchat
+Terminal=false
+Categories=Network;InstantMessaging;Utility;
+StartupNotify=true
+StartupWMClass=meshchat

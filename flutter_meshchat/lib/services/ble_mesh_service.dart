@@ -66,6 +66,11 @@ class BleMeshService {
   bool _advertising = false;
   bool _scanning = false;
   bool _linuxBtPrompted = false;
+  int _linuxBleAdvBackoffUntilMs = 0;
+  int _linuxBleScanBackoffUntilMs = 0;
+  bool _linuxBleAdvErrorLogged = false;
+  bool _linuxBleScanErrorLogged = false;
+  static const int _linuxBleErrorBackoffMs = 60000;
   String _selfUsername = '';
   String _selfDisplayName = '';
   String _selfPublicKey = '';
@@ -224,7 +229,20 @@ class BleMeshService {
     }
 
     if (Platform.isLinux) {
-      await ensureLinuxBluetoothServiceActive(force: forceLinuxBtEnable);
+      unawaited(_startLinuxBleBackground(forceLinuxBtEnable: forceLinuxBtEnable));
+      return;
+    }
+    await startAdvertising();
+    if (!_scanning) {
+      await startScan();
+    }
+  }
+
+  Future<void> _startLinuxBleBackground({bool forceLinuxBtEnable = false}) async {
+    if (forceLinuxBtEnable) {
+      _linuxBleAdvBackoffUntilMs = 0;
+      _linuxBleScanBackoffUntilMs = 0;
+      await ensureLinuxBluetoothServiceActive(force: true);
     }
     await startAdvertising();
     if (!_scanning) {
@@ -234,10 +252,13 @@ class BleMeshService {
 
   Future<void> ensureScanningAlive() async {
     if (_selfUsername.isEmpty) return;
-    if (!_advertising) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!_advertising &&
+        (!Platform.isLinux || nowMs >= _linuxBleAdvBackoffUntilMs)) {
       unawaited(startAdvertising());
     }
-    if (!_scanning) {
+    if (!_scanning &&
+        (!Platform.isLinux || nowMs >= _linuxBleScanBackoffUntilMs)) {
       unawaited(startScan());
     }
   }
@@ -324,15 +345,26 @@ class BleMeshService {
     if (!Platform.isLinux) return;
     try {
       final check = await Process.run('systemctl', ['is-active', 'bluetooth'])
-          .timeout(const Duration(seconds: 3));
+          .timeout(const Duration(seconds: 2));
       final status = check.stdout.toString().trim();
       if (check.exitCode == 0 && status == 'active') {
         return;
       }
-      if (_linuxBtPrompted && !force) return;
+      if (!force) {
+        if (!_linuxBtPrompted) {
+          _linuxBtPrompted = true;
+          _linuxBleAdvBackoffUntilMs =
+              DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+          _linuxBleScanBackoffUntilMs = _linuxBleAdvBackoffUntilMs;
+          onTelemetry?.call(
+            'BLE Linux: bluetooth service is "$status" — continuing at full speed on Wi-Fi mesh',
+          );
+        }
+        return;
+      }
       _linuxBtPrompted = true;
 
-      onTelemetry?.call('BLE Linux: bluetooth service is "$status", starting automatically...');
+      onTelemetry?.call('BLE Linux: enabling bluetooth service...');
       var startRes = await Process.run(
         'pkexec',
         ['systemctl', 'enable', '--now', 'bluetooth'],
@@ -346,12 +378,14 @@ class BleMeshService {
       if (startRes.exitCode == 0) {
         onTelemetry?.call('BLE Linux: bluetooth daemon enabled & running');
       } else {
-        onTelemetry?.call(
-          'BLE Linux: could not start bluetooth (${startRes.stderr.toString().trim()})',
-        );
+        _linuxBleAdvBackoffUntilMs =
+            DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+        _linuxBleScanBackoffUntilMs = _linuxBleAdvBackoffUntilMs;
       }
-    } catch (e) {
-      onTelemetry?.call('BLE Linux service check skipped: $e');
+    } catch (_) {
+      _linuxBleAdvBackoffUntilMs =
+          DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+      _linuxBleScanBackoffUntilMs = _linuxBleAdvBackoffUntilMs;
     }
   }
 
@@ -468,7 +502,20 @@ class BleMeshService {
     } catch (_) {}
   }
 
+  bool _isLinuxBluezBlockedMessage(String msg) {
+    final low = msg.toLowerCase();
+    return low.contains('notpermitted') ||
+        low.contains('not permitted') ||
+        low.contains('org.bluez.error') ||
+        low.contains('failed to register') ||
+        low.contains('accessdenied') ||
+        low.contains('no default controller') ||
+        low.contains('connection refused');
+  }
+
   Future<void> _startLinuxBluetoothCtlAdvertise(String localName) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs < _linuxBleAdvBackoffUntilMs) return;
     try {
       await Process.run('bluetoothctl', ['power', 'on'])
           .timeout(const Duration(seconds: 2));
@@ -478,25 +525,65 @@ class BleMeshService {
           .timeout(const Duration(seconds: 2));
       final res = await Process.run('bluetoothctl', ['advertise', 'on'])
           .timeout(const Duration(seconds: 2));
-      _advertising = res.exitCode == 0;
-      onTelemetry?.call(
-        'BLE Linux Advertise ($localName): exit=${res.exitCode} ${res.stdout.toString().trim()}',
-      );
+      final combined = '${res.stdout}\n${res.stderr}'.trim();
+      final failed = res.exitCode != 0 || _isLinuxBluezBlockedMessage(combined);
+      if (failed) {
+        _advertising = false;
+        _linuxBleAdvBackoffUntilMs =
+            DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+        if (!_linuxBleAdvErrorLogged) {
+          _linuxBleAdvErrorLogged = true;
+          onTelemetry?.call(
+            'BLE Linux advertise unavailable (BlueZ permission/controller) — backing off silently for 60s; Wi-Fi mesh active',
+          );
+        }
+        return;
+      }
+      _advertising = true;
+      _linuxBleAdvBackoffUntilMs = 0;
+      _linuxBleAdvErrorLogged = false;
+      onTelemetry?.call('BLE Linux Advertise active ($localName)');
     } catch (e) {
-      onTelemetry?.call('BLE Linux Advertise skipped: $e');
+      _advertising = false;
+      _linuxBleAdvBackoffUntilMs =
+          DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+      if (!_linuxBleAdvErrorLogged) {
+        _linuxBleAdvErrorLogged = true;
+        onTelemetry?.call(
+          'BLE Linux advertise unavailable ($e) — backing off silently for 60s; Wi-Fi mesh active',
+        );
+      }
     }
   }
 
   Future<void> startScan() async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (Platform.isLinux && nowMs < _linuxBleScanBackoffUntilMs) {
+      return;
+    }
     try {
       if (Platform.isLinux) {
         await ensureLinuxBluetoothServiceActive();
+        if (DateTime.now().millisecondsSinceEpoch < _linuxBleScanBackoffUntilMs) {
+          return;
+        }
       }
       final state = await UniversalBle.getBluetoothAvailabilityState()
           .timeout(const Duration(seconds: 3));
       if (state != AvailabilityState.poweredOn) {
         _scanning = false;
-        onTelemetry?.call('BLE Scan waiting: Bluetooth adapter is ${state.name}');
+        if (Platform.isLinux) {
+          _linuxBleScanBackoffUntilMs =
+              DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+          if (!_linuxBleScanErrorLogged) {
+            _linuxBleScanErrorLogged = true;
+            onTelemetry?.call(
+              'BLE Scan paused (${state.name}) — retrying quietly in 60s; Wi-Fi mesh active',
+            );
+          }
+        } else {
+          onTelemetry?.call('BLE Scan waiting: Bluetooth adapter is ${state.name}');
+        }
         return;
       }
 
@@ -504,7 +591,13 @@ class BleMeshService {
       _scanSub = UniversalBle.scanStream.listen(
         _handleScanResult,
         onError: (Object e) {
-          onTelemetry?.call('BLE Scan stream error: $e');
+          if (Platform.isLinux) {
+            _scanning = false;
+            _linuxBleScanBackoffUntilMs =
+                DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+          } else {
+            onTelemetry?.call('BLE Scan stream error: $e');
+          }
         },
       );
 
@@ -512,10 +605,23 @@ class BleMeshService {
       // all spot MeshChat Service UUIDs, MC_* names, and manufacturer tags reliably.
       await UniversalBle.startScan();
       _scanning = true;
+      _linuxBleScanBackoffUntilMs = 0;
+      _linuxBleScanErrorLogged = false;
       onTelemetry?.call('BLE Scan started ($bleServiceUuid)');
     } catch (e) {
       _scanning = false;
-      onTelemetry?.call('BLE Scan unavailable: $e');
+      if (Platform.isLinux) {
+        _linuxBleScanBackoffUntilMs =
+            DateTime.now().millisecondsSinceEpoch + _linuxBleErrorBackoffMs;
+        if (!_linuxBleScanErrorLogged) {
+          _linuxBleScanErrorLogged = true;
+          onTelemetry?.call(
+            'BLE Linux scan unavailable — backing off silently for 60s; Wi-Fi mesh active',
+          );
+        }
+      } else {
+        onTelemetry?.call('BLE Scan unavailable: $e');
+      }
     }
   }
 

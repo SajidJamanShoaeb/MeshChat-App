@@ -1,10 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
+import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:zxing2/qrcode.dart';
 
 import '../../models/mesh_models.dart';
 import '../../services/permission_service.dart';
@@ -99,6 +105,52 @@ MeshQrInvite? parseMeshInvitePayload(String raw) {
   return null;
 }
 
+String? _decodeQrFromImageBytesIsolate(Uint8List bytes) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) return null;
+
+  var working = decoded;
+  const maxDim = 1400;
+  if (working.width > maxDim || working.height > maxDim) {
+    working = working.width >= working.height
+        ? img.copyResize(working, width: maxDim)
+        : img.copyResize(working, height: maxDim);
+  }
+
+  final w = working.width;
+  final h = working.height;
+  final pixels = Int32List(w * h);
+  var idx = 0;
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      final p = working.getPixel(x, y);
+      final a = p.a.toInt().clamp(0, 255);
+      final r = p.r.toInt().clamp(0, 255);
+      final g = p.g.toInt().clamp(0, 255);
+      final b = p.b.toInt().clamp(0, 255);
+      pixels[idx++] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+
+  final source = RGBLuminanceSource(w, h, pixels);
+  final reader = QRCodeReader();
+
+  try {
+    final result = reader.decode(BinaryBitmap(HybridBinarizer(source)));
+    if (result.text.trim().isNotEmpty) {
+      return result.text.trim();
+    }
+  } catch (_) {}
+
+  try {
+    final result = reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)));
+    if (result.text.trim().isNotEmpty) {
+      return result.text.trim();
+    }
+  } catch (_) {}
+  return null;
+}
+
 class QrFriendScreen extends StatefulWidget {
   final AppController controller;
   final int initialTab;
@@ -114,53 +166,110 @@ class QrFriendScreen extends StatefulWidget {
 }
 
 class _QrFriendScreenState extends State<QrFriendScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final TabController _tabCtrl;
   final TextEditingController _pasteCtrl = TextEditingController();
+  final ImagePicker _imagePicker = ImagePicker();
   MobileScannerController? _scannerCtrl;
+
   bool _cameraGranted = !Platform.isAndroid;
+  bool _permanentlyDenied = false;
   bool _checkingPermission = false;
-  bool _processingCode = false;
+  bool _isProcessingScan = false;
+  bool _isDecodingImage = false;
+  bool _torchEnabled = false;
   String? _statusError;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _tabCtrl = TabController(
       length: 2,
       vsync: this,
       initialIndex: widget.initialTab.clamp(0, 1),
     )..addListener(_handleTabChanged);
-    if (_tabCtrl.index == 1 && Platform.isAndroid) {
-      _initAndroidCamera();
+
+    if (Platform.isAndroid) {
+      _scannerCtrl = MobileScannerController(
+        detectionSpeed: DetectionSpeed.normal,
+        facing: CameraFacing.back,
+        autoStart: true,
+        formats: const [BarcodeFormat.qrCode],
+      );
+      if (_tabCtrl.index == 1) {
+        _checkAndRequestCameraPermission();
+      } else {
+        _syncCameraPermissionStatusOnly();
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        Platform.isAndroid &&
+        _tabCtrl.index == 1) {
+      _syncCameraPermissionStatusOnly();
     }
   }
 
   void _handleTabChanged() {
-    if (_tabCtrl.index == 1 && Platform.isAndroid && _scannerCtrl == null) {
-      _initAndroidCamera();
+    if (_tabCtrl.index == 1 && Platform.isAndroid && !_cameraGranted) {
+      _checkAndRequestCameraPermission();
     }
   }
 
-  Future<void> _initAndroidCamera() async {
+  Future<void> _syncCameraPermissionStatusOnly() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final status = await Permission.camera.status;
+      if (!mounted) return;
+      setState(() {
+        _cameraGranted = status.isGranted;
+        _permanentlyDenied = status.isPermanentlyDenied;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _checkAndRequestCameraPermission() async {
     if (_checkingPermission || !Platform.isAndroid) return;
     setState(() {
       _checkingPermission = true;
       _statusError = null;
     });
-    final granted = await PermissionService.requestCameraPermission();
-    if (!mounted) return;
-    if (granted) {
-      _scannerCtrl ??= MobileScannerController();
+
+    try {
+      var status = await Permission.camera.status;
+      if (!status.isGranted) {
+        status = await Permission.camera.request();
+      }
+      if (!mounted) return;
+      final granted = status.isGranted;
+      final permDenied = status.isPermanentlyDenied;
+      setState(() {
+        _cameraGranted = granted;
+        _permanentlyDenied = permDenied;
+        _checkingPermission = false;
+      });
+      if (granted) {
+        try {
+          await _scannerCtrl?.start();
+        } catch (_) {}
+      }
+    } catch (_) {
+      final fallback = await PermissionService.requestCameraPermission();
+      if (!mounted) return;
+      setState(() {
+        _cameraGranted = fallback;
+        _checkingPermission = false;
+      });
     }
-    setState(() {
-      _cameraGranted = granted;
-      _checkingPermission = false;
-    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _tabCtrl.removeListener(_handleTabChanged);
     _tabCtrl.dispose();
     _pasteCtrl.dispose();
@@ -168,8 +277,102 @@ class _QrFriendScreenState extends State<QrFriendScreen>
     super.dispose();
   }
 
+  Future<void> _pickAndDecodeQrImage() async {
+    if (_isDecodingImage || _isProcessingScan) return;
+    setState(() {
+      _isDecodingImage = true;
+      _statusError = null;
+    });
+
+    try {
+      String? filePath;
+      if (Platform.isAndroid) {
+        final XFile? picked = await _imagePicker.pickImage(
+          source: ImageSource.gallery,
+        );
+        filePath = picked?.path;
+      } else {
+        final res = await FilePicker.platform.pickFiles(
+          type: FileType.image,
+          allowMultiple: false,
+        );
+        filePath = res?.files.single.path;
+      }
+
+      if (!mounted) return;
+      if (filePath == null || filePath.isEmpty) {
+        setState(() => _isDecodingImage = false);
+        return;
+      }
+
+      String? decodedRaw;
+      if (Platform.isAndroid && _scannerCtrl != null) {
+        try {
+          final capture = await _scannerCtrl!.analyzeImage(filePath);
+          if (capture != null && capture.barcodes.isNotEmpty) {
+            for (final b in capture.barcodes) {
+              if (b.rawValue != null && b.rawValue!.trim().isNotEmpty) {
+                decodedRaw = b.rawValue!.trim();
+                break;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (decodedRaw == null || decodedRaw.isEmpty) {
+        final bytes = await File(filePath).readAsBytes();
+        decodedRaw = await compute(_decodeQrFromImageBytesIsolate, bytes);
+      }
+
+      if (!mounted) return;
+      setState(() => _isDecodingImage = false);
+
+      if (decodedRaw == null || decodedRaw.isEmpty) {
+        setState(() {
+          _statusError =
+              'No QR code found in the selected image. Try a clearer crop of the QR card.';
+        });
+        return;
+      }
+
+      await _handlePayload(decodedRaw);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isDecodingImage = false;
+        _statusError = 'Could not read selected QR image: $e';
+      });
+    }
+  }
+
+  Future<void> _copyMyInviteLink() async {
+    final account = widget.controller.account;
+    if (account == null) return;
+    final inviteUri = buildMeshInviteUri(account);
+    await Clipboard.setData(ClipboardData(text: inviteUri));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Invite link copied to clipboard!')),
+    );
+  }
+
+  Future<void> _pasteAndAddFromClipboard() async {
+    final data = await Clipboard.getData('text/plain');
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _statusError = 'Clipboard is empty — copy a friend invite link first.';
+      });
+      return;
+    }
+    _pasteCtrl.text = text;
+    await _handlePayload(text);
+  }
+
   Future<void> _handlePayload(String raw) async {
-    if (_processingCode) return;
+    if (_isProcessingScan) return;
     final invite = parseMeshInvitePayload(raw);
     if (invite == null) {
       setState(() {
@@ -180,7 +383,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
     }
 
     setState(() {
-      _processingCode = true;
+      _isProcessingScan = true;
       _statusError = null;
     });
 
@@ -194,7 +397,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
     if (!mounted) return;
     if (error != null) {
       setState(() {
-        _processingCode = false;
+        _isProcessingScan = false;
         _statusError = error;
       });
       return;
@@ -319,25 +522,16 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                       ),
                     ),
                     const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
                       children: [
                         FilledButton.icon(
-                          onPressed: () async {
-                            await Clipboard.setData(
-                              ClipboardData(text: inviteUri),
-                            );
-                            if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Offline QR invite copied!'),
-                              ),
-                            );
-                          },
+                          onPressed: _copyMyInviteLink,
                           icon: const Icon(Icons.copy),
-                          label: const Text('Copy Invite Code'),
+                          label: const Text('Copy Invite Link'),
                         ),
-                        const SizedBox(width: 10),
                         OutlinedButton.icon(
                           onPressed: () => _tabCtrl.animateTo(1),
                           icon: const Icon(Icons.qr_code_scanner),
@@ -365,7 +559,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
             child: Column(
               children: [
                 SizedBox(
-                  height: 270,
+                  height: 290,
                   width: double.infinity,
                   child: _checkingPermission
                       ? const Center(child: CircularProgressIndicator())
@@ -376,21 +570,39 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    const Icon(
+                                    Icon(
                                       Icons.camera_alt_outlined,
-                                      size: 42,
+                                      size: 46,
+                                      color: theme.colorScheme.primary,
                                     ),
-                                    const SizedBox(height: 8),
-                                    const Text(
-                                      'Camera permission lets you scan friend QR cards directly.',
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      _permanentlyDenied
+                                          ? 'Camera permission is permanently denied in Android Settings. Grant it to scan friend QR cards.'
+                                          : 'Camera permission is required to scan friend QR cards live.',
                                       textAlign: TextAlign.center,
                                     ),
-                                    const SizedBox(height: 12),
-                                    FilledButton.icon(
-                                      onPressed: _initAndroidCamera,
-                                      icon: const Icon(Icons.qr_code_scanner),
-                                      label:
-                                          const Text('Enable Camera Scanner'),
+                                    const SizedBox(height: 14),
+                                    Wrap(
+                                      spacing: 10,
+                                      runSpacing: 8,
+                                      alignment: WrapAlignment.center,
+                                      children: [
+                                        FilledButton.icon(
+                                          onPressed:
+                                              _checkAndRequestCameraPermission,
+                                          icon: const Icon(Icons.videocam),
+                                          label: const Text(
+                                            'Grant Camera Permission',
+                                          ),
+                                        ),
+                                        if (_permanentlyDenied)
+                                          OutlinedButton.icon(
+                                            onPressed: openAppSettings,
+                                            icon: const Icon(Icons.settings),
+                                            label: const Text('Open Settings'),
+                                          ),
+                                      ],
                                     ),
                                   ],
                                 ),
@@ -402,6 +614,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                 MobileScanner(
                                   controller: _scannerCtrl!,
                                   onDetect: (capture) {
+                                    if (_isProcessingScan) return;
                                     for (final barcode in capture.barcodes) {
                                       final raw = barcode.rawValue;
                                       if (raw != null && raw.trim().isNotEmpty) {
@@ -410,15 +623,47 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                       }
                                     }
                                   },
+                                  errorBuilder: (ctx, error) {
+                                    return Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(16),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.videocam_off_outlined,
+                                              size: 40,
+                                              color: theme.colorScheme.error,
+                                            ),
+                                            const SizedBox(height: 8),
+                                            Text(
+                                              'Camera preview unavailable (${error.errorCode.name}). You can retry or pick a QR image from Gallery.',
+                                              textAlign: TextAlign.center,
+                                            ),
+                                            const SizedBox(height: 10),
+                                            FilledButton.tonalIcon(
+                                              onPressed: () async {
+                                                await _checkAndRequestCameraPermission();
+                                              },
+                                              icon: const Icon(Icons.refresh),
+                                              label: const Text('Retry Camera'),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
                                 ),
                                 IgnorePointer(
                                   child: Center(
                                     child: Container(
-                                      width: 190,
-                                      height: 190,
+                                      width: 196,
+                                      height: 196,
                                       decoration: BoxDecoration(
                                         border: Border.all(
-                                          color: Colors.white70,
+                                          color: Colors.white.withValues(
+                                            alpha: 0.85,
+                                          ),
                                           width: 2.5,
                                         ),
                                         borderRadius: BorderRadius.circular(18),
@@ -429,11 +674,36 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                 Positioned(
                                   right: 10,
                                   bottom: 10,
-                                  child: IconButton.filledTonal(
-                                    tooltip: 'Toggle Scanner Flash',
-                                    onPressed: () =>
-                                        _scannerCtrl?.toggleTorch(),
-                                    icon: const Icon(Icons.flashlight_on),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton.filledTonal(
+                                        tooltip: 'Flip Camera',
+                                        onPressed: () =>
+                                            _scannerCtrl?.switchCamera(),
+                                        icon: const Icon(
+                                          Icons.cameraswitch_rounded,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      IconButton.filledTonal(
+                                        tooltip: _torchEnabled
+                                            ? 'Turn Flash Off'
+                                            : 'Turn Flash On',
+                                        onPressed: () async {
+                                          await _scannerCtrl?.toggleTorch();
+                                          if (!mounted) return;
+                                          setState(
+                                            () => _torchEnabled = !_torchEnabled,
+                                          );
+                                        },
+                                        icon: Icon(
+                                          _torchEnabled
+                                              ? Icons.flashlight_off_rounded
+                                              : Icons.flashlight_on_rounded,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ],
@@ -448,7 +718,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          'Point camera at a MeshChat QR card to add & open chat immediately.',
+                          'Point camera at a MeshChat QR card or pick a saved QR screenshot below.',
                           style: theme.textTheme.bodySmall,
                         ),
                       ),
@@ -467,21 +737,55 @@ class _QrFriendScreenState extends State<QrFriendScreen>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  Platform.isAndroid
-                      ? 'Or Paste QR / Invite Code'
-                      : 'Paste Friend QR / Invite Code (Desktop)',
+                  'Scan QR from Image or Invite Link',
                   style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Paste a meshchat://add?id=... invite string or @username to save them permanently offline.',
+                  Platform.isAndroid
+                      ? 'Pick a QR screenshot from Gallery, or paste a meshchat://add?id=... invite link.'
+                      : 'Pick a QR PNG/JPG image from disk, or paste a meshchat://add?id=... invite link.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: (_isDecodingImage || _isProcessingScan)
+                          ? null
+                          : _pickAndDecodeQrImage,
+                      icon: _isDecodingImage
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.add_photo_alternate_outlined),
+                      label: Text(
+                        _isDecodingImage ? 'Decoding QR...' : 'Pick QR Image',
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _copyMyInviteLink,
+                      icon: const Icon(Icons.copy_rounded, size: 18),
+                      label: const Text('Copy My Invite Link'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _isProcessingScan
+                          ? null
+                          : _pasteAndAddFromClipboard,
+                      icon: const Icon(Icons.content_paste_go_rounded, size: 18),
+                      label: const Text('Paste & Add Link'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
                 TextField(
                   controller: _pasteCtrl,
                   minLines: 1,
@@ -516,10 +820,10 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     FilledButton.icon(
-                      onPressed: _processingCode
+                      onPressed: _isProcessingScan
                           ? null
                           : () => _handlePayload(_pasteCtrl.text),
-                      icon: _processingCode
+                      icon: _isProcessingScan
                           ? const SizedBox(
                               width: 16,
                               height: 16,

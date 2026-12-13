@@ -124,6 +124,9 @@ class WifiMeshEngine extends ChangeNotifier {
   final Map<String, String> _peerElectionIds = {};
   final Map<String, int> _fullClusterGoExpiryMs = {};
   final Map<String, int> _lastPeerDbWriteMs = {};
+  final Set<String> _inFlightTcpConnects = {};
+  final Map<String, int> _lastTcpAttemptMs = {};
+  final Map<String, int> _lastUdpReplyMs = {};
 
   final Map<String, _SocketSession> _activeSockets = {};
 
@@ -776,7 +779,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (!_isRunning || self == null) return;
     await _refreshLocalIps();
     await _ensurePersistentListenersAlive();
-    await _bleService.ensureScanningAlive();
+    unawaited(_bleService.ensureScanningAlive());
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
 
@@ -1160,8 +1163,13 @@ class WifiMeshEngine extends ChangeNotifier {
     final peerHasWifiRoute = wifiTarget != null ||
         tcpOk ||
         (targetUser != null && _hasWifiRouteForPeer(targetUser));
-    if (!peerHasWifiRoute && bleId != null && bleId.isNotEmpty) {
-      await _bleService.connectAndHandshake(bleId, force: force);
+    if (tcpOk && targetUser != null && targetUser.isNotEmpty) {
+      unawaited(_bleService.disconnectPeerBleGatt(targetUser));
+    } else if (!peerHasWifiRoute &&
+        Platform.isAndroid &&
+        bleId != null &&
+        bleId.isNotEmpty) {
+      unawaited(_bleService.connectAndHandshake(bleId, force: force));
     }
 
     if (!tcpOk &&
@@ -1196,7 +1204,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (self == null || !_isRunning) return;
     await _refreshLocalIps();
     await _ensurePersistentListenersAlive();
-    await _bleService.ensureScanningAlive();
+    unawaited(_bleService.ensureScanningAlive());
     await _sendUdpPresenceBeacon();
     unawaited(_probeSubnetGatewaysTcp());
     if (Platform.isAndroid) {
@@ -2489,12 +2497,20 @@ class WifiMeshEngine extends ChangeNotifier {
                     transportTag: 'Wi-Fi',
                     tcpPort: meshTcpPort,
                   );
+                  final hasTcp = _activeSockets.values
+                      .any((s) => !s.closed && s.remoteIp == effectiveIp);
+                  final nowReplyMs = DateTime.now().millisecondsSinceEpoch;
+                  final lastReply = _lastUdpReplyMs[effectiveIp] ?? 0;
                   if (firstWifi) {
                     _appendEvent(
                       'Wi-Fi Peer spotted & locked: $displayName (@$username) @ $effectiveIp:$meshTcpPort',
                     );
+                  }
+                  if (firstWifi || (!hasTcp && nowReplyMs - lastReply > 1500)) {
+                    _lastUdpReplyMs[effectiveIp] = nowReplyMs;
                     unawaited(_sendUdpBeaconToHost(effectiveIp));
                   }
+                  unawaited(_bleService.disconnectPeerBleGatt(username));
                   unawaited(
                     _upsertPeerReachability(
                       username: username,
@@ -2507,7 +2523,9 @@ class WifiMeshEngine extends ChangeNotifier {
                     ),
                   );
                   notifyListeners();
-                  unawaited(_connectTcp(effectiveIp, meshTcpPort));
+                  if (!hasTcp) {
+                    unawaited(_connectTcp(effectiveIp, meshTcpPort));
+                  }
                 }
               }
             }
@@ -2613,6 +2631,8 @@ class WifiMeshEngine extends ChangeNotifier {
       '192.168.49.255',
       '192.168.137.1',
       '192.168.137.255',
+      '192.168.0.255',
+      '192.168.1.255',
       '255.255.255.255',
     };
     for (final locked in _lockedWifiPeers.values) {
@@ -2651,7 +2671,11 @@ class WifiMeshEngine extends ChangeNotifier {
       if (!ip.contains('.')) continue;
       final prefix = ip.substring(0, ip.lastIndexOf('.'));
       final gw = '$prefix.1';
-      if (gw != ip && (prefix == '10.42.0' || prefix.startsWith('192.168.'))) {
+      if (gw != ip &&
+          (prefix == '10.42.0' ||
+              prefix.startsWith('192.168.') ||
+              prefix.startsWith('10.') ||
+              prefix.startsWith('172.'))) {
         unawaited(_connectTcp(gw, meshTcpPort));
       }
     }
@@ -2673,8 +2697,11 @@ class WifiMeshEngine extends ChangeNotifier {
       for (final line in lines.skip(1)) {
         final cols = line.trim().split(RegExp(r'\s+'));
         if (cols.length >= 3 &&
-            cols[0].startsWith('10.42.0.') &&
-            cols[2] != '0x0') {
+            cols[2] != '0x0' &&
+            _isValidIpv4(cols[0]) &&
+            (cols[0].startsWith('10.') ||
+                cols[0].startsWith('192.168.') ||
+                cols[0].startsWith('172.'))) {
           ips.add(cols[0]);
         }
       }
@@ -2702,16 +2729,25 @@ class WifiMeshEngine extends ChangeNotifier {
     if (_activeSockets.values.any((s) => !s.closed && s.remoteIp == host)) {
       return true;
     }
+    final key = '$host:$port';
+    if (_inFlightTcpConnects.contains(key)) return false;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final lastAttempt = _lastTcpAttemptMs[key] ?? 0;
+    if (nowMs - lastAttempt < 2000) return false;
+    _lastTcpAttemptMs[key] = nowMs;
+    _inFlightTcpConnects.add(key);
     try {
       final socket = await Socket.connect(
         host,
         port,
-        timeout: const Duration(seconds: 4),
+        timeout: const Duration(seconds: 3),
       );
       _handleSocket(socket);
       return true;
     } catch (_) {
       return false;
+    } finally {
+      _inFlightTcpConnects.remove(key);
     }
   }
 
