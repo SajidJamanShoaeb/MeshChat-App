@@ -38,7 +38,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
   StreamSubscription<double>? _compassSub;
   double _compassHeading = 0.0;
   double _rangeMeters = 1000.0;
-  bool _headingUp = true;
+  bool _headingUp = Platform.isAndroid;
   bool _controlsExpanded = false;
   int _viewMode = 0;
   String? _selectedPeerUsername;
@@ -51,10 +51,15 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
       duration: const Duration(milliseconds: 1600),
     )..repeat();
     if (Platform.isAndroid) {
-      _compassSub = PlatformBridge.compassHeadingStream().listen((deg) {
+      _compassSub = PlatformBridge.compassHeadingStream().listen((rawDeg) {
         if (!mounted) return;
-        if ((deg - _compassHeading).abs() >= 1.5) {
-          setState(() => _compassHeading = deg);
+        final smoothed = OfflineLocationHelper.smoothAngleDegrees(
+          _compassHeading,
+          rawDeg,
+          alpha: 0.24,
+        );
+        if (OfflineLocationHelper.angularDiffDegrees(smoothed, _compassHeading) >= 0.8) {
+          setState(() => _compassHeading = smoothed);
         }
       });
     }
@@ -106,10 +111,16 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
     final ctrl = widget.controller;
     final settings = ctrl.settings;
     final theme = Theme.of(context);
-    final ownGps = ctrl.bestAvailableGps;
-    final pins = List<RadarPeerPin>.from(ctrl.radarPeerPins);
+    final rawOwnGps = ctrl.bestAvailableGps;
+    final ownGps = (rawOwnGps != null &&
+            OfflineLocationHelper.isValidCoordinate(rawOwnGps.lat, rawOwnGps.lng))
+        ? rawOwnGps
+        : null;
+    final pins = List<RadarPeerPin>.from(ctrl.radarPeerPins)
+        .where((p) => OfflineLocationHelper.isValidCoordinate(p.lat, p.lng))
+        .toList();
 
-    if (widget.focusLat != null && widget.focusLng != null) {
+    if (OfflineLocationHelper.isValidCoordinate(widget.focusLat, widget.focusLng)) {
       pins.insert(
         0,
         RadarPeerPin(
@@ -125,8 +136,10 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
       );
     }
 
-    final double? centerLat = ownGps?.lat ?? widget.focusLat;
-    final double? centerLng = ownGps?.lng ?? widget.focusLng;
+    final validFocus =
+        OfflineLocationHelper.isValidCoordinate(widget.focusLat, widget.focusLng);
+    final double? centerLat = ownGps?.lat ?? (validFocus ? widget.focusLat : null);
+    final double? centerLng = ownGps?.lng ?? (validFocus ? widget.focusLng : null);
 
     final bodyContent = Column(
       children: [
@@ -404,7 +417,9 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
                           ),
                         ),
                         Text(
-                          'Hdg ${_compassHeading.round()}° ${OfflineLocationHelper.cardinalDirection(_compassHeading)}',
+                          Platform.isAndroid
+                              ? 'Hdg ${_compassHeading.round()}° ${OfflineLocationHelper.cardinalDirectionBilingual(_compassHeading)}'
+                              : 'North-Up Tactical Dial',
                           style: theme.textTheme.labelSmall,
                         ),
                         if (ctrl.breadcrumbs.isNotEmpty)
@@ -524,7 +539,9 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
         final isSelected = _selectedPeerUsername == pin.username;
         String distText = '--';
         String bearingText = '';
-        if (ownGps != null) {
+        if (ownGps != null &&
+            OfflineLocationHelper.isValidCoordinate(ownGps.lat, ownGps.lng) &&
+            OfflineLocationHelper.isValidCoordinate(pin.lat, pin.lng)) {
           final dist = OfflineLocationHelper.distanceMeters(
             ownGps.lat,
             ownGps.lng,
@@ -539,7 +556,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
           );
           distText = OfflineLocationHelper.formatDistance(dist);
           bearingText =
-              '${deg.round()}° ${OfflineLocationHelper.cardinalDirection(deg)}';
+              '${deg.round()}° ${OfflineLocationHelper.cardinalDirectionBilingual(deg)}';
         }
 
         return Card(

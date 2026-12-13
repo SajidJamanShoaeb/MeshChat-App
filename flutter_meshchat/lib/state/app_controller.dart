@@ -162,6 +162,7 @@ class AppController extends ChangeNotifier {
         await _reloadStories();
         await _loadBreadcrumbs(_account!.username);
         unawaited(_syncGpsAndBreadcrumbs());
+        unawaited(_syncMeshSafely());
       }
     } catch (_) {
       // Proceed cleanly to Auth screen if local startup checks fail
@@ -208,6 +209,7 @@ class AppController extends ChangeNotifier {
       await _syncMeshSafely();
       if (_account != null && hasPermissions) {
         await meshEngine.manualScanBurst();
+        unawaited(meshEngine.reconnectSavedFriendsBurst());
       }
     } catch (_) {
     } finally {
@@ -310,6 +312,7 @@ class AppController extends ChangeNotifier {
       unawaited(_reloadStories());
       unawaited(_loadBreadcrumbs(account.username));
       unawaited(_syncGpsAndBreadcrumbs());
+      unawaited(_syncMeshSafely());
     } catch (e) {
       _authError = 'Could not create offline account ($e). Please try again.';
     } finally {
@@ -356,6 +359,7 @@ class AppController extends ChangeNotifier {
         await _reloadStories();
         await _loadBreadcrumbs(existing.username);
         unawaited(_syncGpsAndBreadcrumbs());
+        unawaited(_syncMeshSafely());
       }());
     } catch (e) {
       _authError = 'Offline login failed ($e).';
@@ -446,6 +450,9 @@ class AppController extends ChangeNotifier {
       await _reloadPeers();
       await _reloadMessages(peerUsername);
       unawaited(meshEngine.markConversationRead(peerUsername));
+      if (!meshEngine.isRunning && _settings.meshEnabled) {
+        unawaited(_syncMeshSafely());
+      }
       final peer = selectedPeer;
       if (peer != null) {
         unawaited(meshEngine.ensureFriendConnected(peer));

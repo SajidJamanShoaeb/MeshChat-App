@@ -385,6 +385,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
     await _sendUdpPresenceBeacon();
     unawaited(_probeSubnetGatewaysTcp());
+    unawaited(reconnectSavedFriendsBurst());
     unawaited(_flushPendingRelayQueue());
 
     _appendEvent(
@@ -527,19 +528,24 @@ class WifiMeshEngine extends ChangeNotifier {
     await _ensurePersistentListenersAlive();
     await _bleService.ensureScanningAlive();
 
-    // Auto-reconnect saved friends silently whenever they are detected nearby
+    // Auto-reconnect saved friends silently whenever they are detected nearby or have known endpoints
     final savedFriends = (await db.getPeers(self.username))
         .where((p) => p.isFriend)
         .toList();
     for (final friend in savedFriends) {
       if (!friend.isActiveOnline) {
         final disc = _discoveredPeers[friend.username.toLowerCase()];
-        final bleId = _bleService.deviceIdForUsername(friend.username);
-        if (disc != null || bleId != null) {
-          unawaited(ensureFriendConnected(friend));
-        } else if (friend.effectiveWifiIp != null &&
-            _isValidIpv4(friend.effectiveWifiIp)) {
-          unawaited(_sendUdpBeaconToHost(friend.effectiveWifiIp!));
+        final bleId = _bleService.deviceIdForUsername(friend.username) ??
+            friend.effectiveBleDeviceId;
+        final hasCachedIp = friend.effectiveWifiIp != null &&
+            _isValidIpv4(friend.effectiveWifiIp);
+        if (disc != null || bleId != null || hasCachedIp) {
+          unawaited(
+            ensureFriendConnected(
+              friend,
+              triggerDiscoveryIfUnreachable: false,
+            ),
+          );
         }
       }
     }
@@ -889,23 +895,84 @@ class WifiMeshEngine extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> ensureFriendConnected(PeerContact peer) async {
+  Future<void> reconnectSavedFriendsBurst() async {
+    final self = _account;
+    if (self == null || !_isRunning) return;
+    await _refreshLocalIps();
+    await _ensurePersistentListenersAlive();
+    await _bleService.ensureScanningAlive();
+    await _sendUdpPresenceBeacon();
+    unawaited(_probeSubnetGatewaysTcp());
+    if (Platform.isAndroid) {
+      unawaited(PlatformBridge.discoverDnsSd());
+    }
+
+    final savedFriends = (await db.getPeers(self.username))
+        .where((p) => p.isFriend)
+        .toList();
+    for (final friend in savedFriends) {
+      if (!friend.isActiveOnline) {
+        unawaited(
+          ensureFriendConnected(
+            friend,
+            triggerDiscoveryIfUnreachable: false,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> ensureFriendConnected(
+    PeerContact peer, {
+    bool triggerDiscoveryIfUnreachable = true,
+  }) async {
+    if (_account == null) return;
+    await _ensurePersistentListenersAlive();
+
     final targetIp =
         _resolveLockedWifiIp(peer.username) ?? peer.effectiveWifiIp;
+    var tcpOk = false;
     if (targetIp != null && _isValidIpv4(targetIp)) {
-      _lockWifiPeer(peer.username, targetIp, port: meshTcpPort);
       await _sendUdpBeaconToHost(targetIp);
-      await _connectTcp(targetIp, meshTcpPort);
-      return;
+      tcpOk = await _connectTcp(targetIp, meshTcpPort);
+      if (tcpOk) {
+        _lockWifiPeer(peer.username, targetIp, port: meshTcpPort);
+        return;
+      }
     }
+
     final disc = _discoveredPeers[peer.username.toLowerCase()];
     if (disc != null) {
       await connectToDiscoveredPeer(
         disc.preferredAddress,
         port: disc.tcpPort,
         username: disc.username,
-        force: false,
+        force: triggerDiscoveryIfUnreachable,
       );
+      if (_hasWifiRouteForPeer(peer.username)) return;
+    }
+
+    final bleId = _bleService.deviceIdForUsername(peer.username) ??
+        peer.effectiveBleDeviceId;
+    if (!_hasWifiRouteForPeer(peer.username) &&
+        bleId != null &&
+        bleId.isNotEmpty) {
+      unawaited(
+        _bleService.connectAndHandshake(
+          bleId,
+          force: triggerDiscoveryIfUnreachable,
+        ),
+      );
+    }
+
+    if (triggerDiscoveryIfUnreachable) {
+      await _refreshLocalIps();
+      await _bleService.ensureScanningAlive();
+      await _sendUdpPresenceBeacon();
+      unawaited(_probeSubnetGatewaysTcp());
+      if (Platform.isAndroid) {
+        unawaited(PlatformBridge.discoverDnsSd());
+      }
     }
   }
 

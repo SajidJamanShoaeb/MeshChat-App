@@ -2033,6 +2033,15 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun isValidGpsLocation(loc: Location?): Boolean {
+        if (loc == null) return false
+        val lat = loc.latitude
+        val lng = loc.longitude
+        if (!lat.isFinite() || !lng.isFinite()) return false
+        if (kotlin.math.abs(lat) > 90.0 || kotlin.math.abs(lng) > 180.0) return false
+        return kotlin.math.abs(lat) >= 0.0001 || kotlin.math.abs(lng) >= 0.0001
+    }
+
     @SuppressLint("MissingPermission")
     private fun fetchCurrentGpsLocation(result: MethodChannel.Result) {
         val hasFine = ContextCompat.checkSelfPermission(
@@ -2051,12 +2060,13 @@ class MainActivity : FlutterFragmentActivity() {
 
         val replied = AtomicBoolean(false)
         fun complete(loc: Location?) {
+            val validLoc = if (isValidGpsLocation(loc)) loc else null
             if (replied.compareAndSet(false, true)) {
                 mainHandler.post {
-                    if (loc == null) {
+                    if (validLoc == null) {
                         result.success(null)
                     } else {
-                        result.success(locationToMap(loc))
+                        result.success(locationToMap(validLoc))
                     }
                 }
             }
@@ -2065,8 +2075,11 @@ class MainActivity : FlutterFragmentActivity() {
         fun tryLocationManager(): Location? {
             val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
             val gps = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+                ?.takeIf { isValidGpsLocation(it) }
             val net = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+                ?.takeIf { isValidGpsLocation(it) }
             val passive = runCatching { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) }.getOrNull()
+                ?.takeIf { isValidGpsLocation(it) }
             return listOfNotNull(gps, net, passive).maxByOrNull { it.time }
         }
 
@@ -2083,16 +2096,16 @@ class MainActivity : FlutterFragmentActivity() {
         runCatching {
             fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
                 .addOnSuccessListener { loc ->
-                    if (loc != null) {
+                    if (isValidGpsLocation(loc)) {
                         complete(loc)
                     } else {
                         fused.lastLocation
                             .addOnSuccessListener { last ->
-                                if (last != null) {
+                                if (isValidGpsLocation(last)) {
                                     complete(last)
                                 } else {
                                     requestSingleShotLocationManager { lmLoc ->
-                                        complete(lmLoc ?: tryLocationManager())
+                                        complete(lmLoc?.takeIf { isValidGpsLocation(it) } ?: tryLocationManager())
                                     }
                                 }
                             }
@@ -2161,6 +2174,7 @@ class MainActivity : FlutterFragmentActivity() {
 
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
+                if (!isValidGpsLocation(location)) return
                 val payload = locationToMap(location)
                 mainHandler.post {
                     gpsEventSink?.success(payload)
@@ -2184,9 +2198,10 @@ class MainActivity : FlutterFragmentActivity() {
         if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
             val netListener = object : LocationListener {
                 override fun onLocationChanged(location: Location) {
+                    if (!isValidGpsLocation(location)) return
                     // Only emit network fallback if no recent accurate GPS fix arrived
                     val gpsLast = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
-                    if (gpsLast == null || System.currentTimeMillis() - gpsLast.time > 15_000L) {
+                    if (gpsLast == null || !isValidGpsLocation(gpsLast) || System.currentTimeMillis() - gpsLast.time > 15_000L) {
                         val payload = locationToMap(location)
                         mainHandler.post {
                             gpsEventSink?.success(payload)
@@ -2209,7 +2224,9 @@ class MainActivity : FlutterFragmentActivity() {
         gpsPollingActive.set(startedAny)
         // Emit best last known fix immediately so UI has instant initial coordinates if cached
         val gpsLast = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+            ?.takeIf { isValidGpsLocation(it) }
         val netLast = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+            ?.takeIf { isValidGpsLocation(it) }
         val initial = listOfNotNull(gpsLast, netLast).maxByOrNull { it.time }
         if (initial != null) {
             val payload = locationToMap(initial)

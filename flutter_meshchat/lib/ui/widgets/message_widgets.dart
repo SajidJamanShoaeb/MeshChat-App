@@ -1021,10 +1021,11 @@ class _LocationBubble extends StatelessWidget {
     if (myLocation != null) {
       final myLat = myLocation!['lat'];
       final myLng = myLocation!['lng'];
-      if (myLat != null && myLng != null) {
+      if (OfflineLocationHelper.isValidCoordinate(myLat, myLng) &&
+          OfflineLocationHelper.isValidCoordinate(loc.lat, loc.lng)) {
         final dist = OfflineLocationHelper.distanceMeters(
-          myLat,
-          myLng,
+          myLat!,
+          myLng!,
           loc.lat,
           loc.lng,
         );
@@ -1038,12 +1039,15 @@ class _LocationBubble extends StatelessWidget {
       }
     }
 
-    final arrowRad = bearingDeg != null
-        ? ((bearingDeg - (compassHeading ?? 0.0)) * math.pi / 180.0)
-        : 0.0;
+    final hasLiveCompass = Platform.isAndroid && compassHeading != null;
+    final relativeAngleDeg = bearingDeg != null
+        ? (hasLiveCompass
+            ? ((bearingDeg - compassHeading! + 360.0) % 360.0)
+            : bearingDeg)
+        : null;
 
     return Container(
-      width: 262,
+      width: 274,
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: fg.withValues(alpha: 0.11),
@@ -1057,25 +1061,25 @@ class _LocationBubble extends StatelessWidget {
             onTap: onOpenRadar,
             child: Row(
               children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: fg.withValues(alpha: 0.16),
-                    border: Border.all(color: fg.withValues(alpha: 0.35)),
-                  ),
-                  child: Center(
-                    child: Transform.rotate(
-                      angle: arrowRad,
-                      child: Icon(
-                        bearingDeg != null
-                            ? Icons.navigation_rounded
-                            : Icons.location_on,
-                        color: fg,
-                        size: 24,
-                      ),
+                SizedBox(
+                  width: 56,
+                  height: 56,
+                  child: CustomPaint(
+                    painter: _TacticalMiniCompassDialPainter(
+                      fg: fg,
+                      targetRelativeDeg: relativeAngleDeg,
+                      northAngleDeg: hasLiveCompass ? -compassHeading! : 0.0,
+                      hasTarget: bearingDeg != null,
                     ),
+                    child: bearingDeg == null
+                        ? Center(
+                            child: Icon(
+                              Icons.location_on,
+                              color: fg,
+                              size: 22,
+                            ),
+                          )
+                        : null,
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -1098,13 +1102,25 @@ class _LocationBubble extends StatelessWidget {
                           fontSize: 11.5,
                         ),
                       ),
+                      const SizedBox(height: 2),
                       if (distanceText != null && bearingDeg != null)
                         Text(
-                          '$distanceText away • ${OfflineLocationHelper.cardinalDirection(bearingDeg)}',
+                          '${OfflineLocationHelper.cardinalDirectionBilingual(bearingDeg)} • ${bearingDeg.round()}° • $distanceText away',
                           style: TextStyle(
                             color: fg,
                             fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        )
+                      else
+                        Text(
+                          Platform.isAndroid
+                              ? 'Acquiring GPS to measure distance...'
+                              : 'Waiting for phone GPS relay...',
+                          style: TextStyle(
+                            color: fg.withValues(alpha: 0.72),
+                            fontSize: 11,
+                            fontStyle: FontStyle.italic,
                           ),
                         ),
                     ],
@@ -1152,6 +1168,104 @@ class _LocationBubble extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+class _TacticalMiniCompassDialPainter extends CustomPainter {
+  final Color fg;
+  final double? targetRelativeDeg;
+  final double northAngleDeg;
+  final bool hasTarget;
+
+  const _TacticalMiniCompassDialPainter({
+    required this.fg,
+    required this.targetRelativeDeg,
+    required this.northAngleDeg,
+    required this.hasTarget,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = math.min(size.width, size.height) / 2 - 1;
+
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()..color = fg.withValues(alpha: 0.14),
+    );
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..color = fg.withValues(alpha: 0.36)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+
+    // Draw N / E / S / W cardinal letters around bezel
+    const cardinals = [('N', 0.0), ('E', 90.0), ('S', 180.0), ('W', 270.0)];
+    final labelRadius = radius - 6.5;
+    for (final (lbl, deg) in cardinals) {
+      final rad = ((deg + northAngleDeg) - 90.0) * math.pi / 180.0;
+      final pt = Offset(
+        center.dx + labelRadius * math.cos(rad),
+        center.dy + labelRadius * math.sin(rad),
+      );
+      final tp = TextPainter(
+        text: TextSpan(
+          text: lbl,
+          style: TextStyle(
+            color: lbl == 'N'
+                ? const Color(0xFFFF5252)
+                : fg.withValues(alpha: 0.72),
+            fontSize: lbl == 'N' ? 8.5 : 7.2,
+            fontWeight: lbl == 'N' ? FontWeight.w900 : FontWeight.w700,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(pt.dx - tp.width / 2, pt.dy - tp.height / 2));
+    }
+
+    if (hasTarget && targetRelativeDeg != null) {
+      final rad = (targetRelativeDeg! - 90.0) * math.pi / 180.0;
+      final arrowLen = radius - 11.5;
+      final tip = Offset(
+        center.dx + arrowLen * math.cos(rad),
+        center.dy + arrowLen * math.sin(rad),
+      );
+      final leftWing = Offset(
+        center.dx + (arrowLen * 0.48) * math.cos(rad + 2.45),
+        center.dy + (arrowLen * 0.48) * math.sin(rad + 2.45),
+      );
+      final rightWing = Offset(
+        center.dx + (arrowLen * 0.48) * math.cos(rad - 2.45),
+        center.dy + (arrowLen * 0.48) * math.sin(rad - 2.45),
+      );
+      final tail = Offset(
+        center.dx - (arrowLen * 0.22) * math.cos(rad),
+        center.dy - (arrowLen * 0.22) * math.sin(rad),
+      );
+
+      final path = Path()
+        ..moveTo(tip.dx, tip.dy)
+        ..lineTo(leftWing.dx, leftWing.dy)
+        ..lineTo(tail.dx, tail.dy)
+        ..lineTo(rightWing.dx, rightWing.dy)
+        ..close();
+
+      canvas.drawPath(path, Paint()..color = fg);
+      canvas.drawCircle(center, 2.0, Paint()..color = fg.withValues(alpha: 0.7));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TacticalMiniCompassDialPainter oldDelegate) {
+    return oldDelegate.targetRelativeDeg != targetRelativeDeg ||
+        oldDelegate.northAngleDeg != northAngleDeg ||
+        oldDelegate.hasTarget != hasTarget ||
+        oldDelegate.fg != fg;
   }
 }
 

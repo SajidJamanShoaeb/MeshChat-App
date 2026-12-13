@@ -1333,7 +1333,17 @@ class GpsFix {
     if (map == null) return null;
     final lat = (map['lat'] as num?)?.toDouble();
     final lng = (map['lng'] as num?)?.toDouble();
-    if (lat == null || lng == null) return null;
+    if (lat == null ||
+        lng == null ||
+        lat.isNaN ||
+        lng.isNaN ||
+        lat.isInfinite ||
+        lng.isInfinite ||
+        lat.abs() > 90.0 ||
+        lng.abs() > 180.0 ||
+        (lat.abs() < 0.0001 && lng.abs() < 0.0001)) {
+      return null;
+    }
     return GpsFix(
       lat: lat,
       lng: lng,

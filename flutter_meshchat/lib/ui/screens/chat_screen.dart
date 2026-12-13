@@ -58,6 +58,7 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _dragCancellingVoice = false;
 
   StreamSubscription<double>? _compassSub;
+  StreamSubscription<GpsFix>? _gpsSub;
   double? _compassHeading;
   Map<String, double>? _myLocation;
   bool _locationLoaded = false;
@@ -70,6 +71,9 @@ class _ChatScreenState extends State<ChatScreen> {
   void initState() {
     super.initState();
     _msgCtrl.addListener(_handleComposerChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureCompassAndLocationIfNeeded();
+    });
   }
 
   @override
@@ -83,6 +87,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _searchQuery = '';
       _searchCtrl.clear();
       _msgKeys.clear();
+      _locationLoaded = false;
     }
     _ensureCompassAndLocationIfNeeded();
   }
@@ -91,6 +96,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _typingIdleTimer?.cancel();
     _compassSub?.cancel();
+    _gpsSub?.cancel();
     _msgCtrl.removeListener(_handleComposerChanged);
     _msgCtrl.dispose();
     _searchCtrl.dispose();
@@ -104,26 +110,63 @@ class _ChatScreenState extends State<ChatScreen> {
         .any((m) => m.kind == MessageKind.location && !m.isDeleted);
     if (!hasLoc) return;
 
-    if (!_locationLoaded) {
-      _locationLoaded = true;
-      final cached = widget.controller.bestAvailableGps;
-      if (cached != null) {
+    final cached = widget.controller.bestAvailableGps;
+    if (cached != null &&
+        OfflineLocationHelper.isValidCoordinate(cached.lat, cached.lng)) {
+      final prevLat = _myLocation?['lat'];
+      final prevLng = _myLocation?['lng'];
+      if (prevLat == null ||
+          prevLng == null ||
+          (prevLat - cached.lat).abs() > 1e-6 ||
+          (prevLng - cached.lng).abs() > 1e-6) {
         _myLocation = cached.toSimpleMap();
       }
-      if (widget.controller.settings.offlineGpsEnabled) {
+    }
+
+    if (!_locationLoaded) {
+      _locationLoaded = true;
+      if (widget.controller.settings.offlineGpsEnabled && Platform.isAndroid) {
         unawaited(() async {
+          await PlatformBridge.startGpsPolling();
           final loc = await PlatformBridge.getCurrentGpsLocation();
-          if (mounted && loc != null) {
+          if (mounted &&
+              loc != null &&
+              OfflineLocationHelper.isValidCoordinate(loc['lat'], loc['lng'])) {
             setState(() => _myLocation = loc);
           }
         }());
       }
     }
+
+    if (_gpsSub == null &&
+        Platform.isAndroid &&
+        widget.controller.settings.offlineGpsEnabled) {
+      _gpsSub = PlatformBridge.gpsLocationStream().listen((fix) {
+        if (!mounted ||
+            !OfflineLocationHelper.isValidCoordinate(fix.lat, fix.lng)) {
+          return;
+        }
+        setState(() {
+          _myLocation = fix.toSimpleMap();
+        });
+      });
+    }
+
     if (_compassSub == null && Platform.isAndroid) {
-      _compassSub = PlatformBridge.compassHeadingStream().listen((deg) {
+      _compassSub = PlatformBridge.compassHeadingStream().listen((rawDeg) {
         if (!mounted) return;
-        if (_compassHeading == null || (deg - _compassHeading!).abs() >= 3.0) {
-          setState(() => _compassHeading = deg);
+        final smoothed = OfflineLocationHelper.smoothAngleDegrees(
+          _compassHeading,
+          rawDeg,
+          alpha: 0.24,
+        );
+        if (_compassHeading == null ||
+            OfflineLocationHelper.angularDiffDegrees(
+                  smoothed,
+                  _compassHeading!,
+                ) >=
+                0.8) {
+          setState(() => _compassHeading = smoothed);
         }
       });
     }

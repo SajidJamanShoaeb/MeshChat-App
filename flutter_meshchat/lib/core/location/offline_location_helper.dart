@@ -21,6 +21,16 @@ class OfflineLocationHelper {
   static double _degToRad(double deg) => deg * (math.pi / 180.0);
   static double _radToDeg(double rad) => rad * (180.0 / math.pi);
 
+  static bool isValidCoordinate(double? lat, double? lng) {
+    if (lat == null || lng == null) return false;
+    if (lat.isNaN || lng.isNaN || lat.isInfinite || lng.isInfinite) {
+      return false;
+    }
+    if (lat.abs() > 90.0 || lng.abs() > 180.0) return false;
+    if (lat.abs() < 0.0001 && lng.abs() < 0.0001) return false;
+    return true;
+  }
+
   /// Exact great-circle Haversine distance in meters between two coordinates.
   static double distanceMeters(
     double lat1,
@@ -28,14 +38,18 @@ class OfflineLocationHelper {
     double lat2,
     double lng2,
   ) {
+    if ((lat1 - lat2).abs() < 1e-8 && (lng1 - lng2).abs() < 1e-8) {
+      return 0.0;
+    }
     final dLat = _degToRad(lat2 - lat1);
     final dLng = _degToRad(lng2 - lng1);
-    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
-        math.cos(_degToRad(lat1)) *
-            math.cos(_degToRad(lat2)) *
-            math.sin(dLng / 2) *
-            math.sin(dLng / 2);
-    final c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+    final a = (math.sin(dLat / 2) * math.sin(dLat / 2) +
+            math.cos(_degToRad(lat1)) *
+                math.cos(_degToRad(lat2)) *
+                math.sin(dLng / 2) *
+                math.sin(dLng / 2))
+        .clamp(0.0, 1.0);
+    final c = 2 * math.atan2(math.sqrt(a), math.sqrt((1.0 - a).clamp(0.0, 1.0)));
     return _earthRadiusMeters * c;
   }
 
@@ -73,6 +87,40 @@ class OfflineLocationHelper {
     return dirs[idx];
   }
 
+  static String cardinalDirectionBilingual(double bearingDegrees) {
+    const dirs = [
+      'North (উত্তর)',
+      'North-East (উত্তর-পূর্ব)',
+      'East (পূর্ব)',
+      'South-East (দক্ষিণ-পূর্ব)',
+      'South (দক্ষিণ)',
+      'South-West (দক্ষিণ-পশ্চিম)',
+      'West (পশ্চিম)',
+      'North-West (উত্তর-পশ্চিম)',
+    ];
+    final idx = (((bearingDegrees % 360) + 360) % 360 / 45.0).round() % 8;
+    return dirs[idx];
+  }
+
+  /// Shortest angular distance between two headings in degrees [0, 180].
+  static double angularDiffDegrees(double a, double b) {
+    return (((a - b + 540.0) % 360.0) - 180.0).abs();
+  }
+
+  /// Circular low-pass filter handling 0°/360° wrap-around cleanly.
+  static double smoothAngleDegrees(
+    double? previous,
+    double next, {
+    double alpha = 0.24,
+  }) {
+    final normNext = ((next % 360.0) + 360.0) % 360.0;
+    if (previous == null || previous.isNaN || previous.isInfinite) {
+      return normNext;
+    }
+    final delta = ((normNext - previous + 540.0) % 360.0) - 180.0;
+    return (((previous + alpha * delta) % 360.0) + 360.0) % 360.0;
+  }
+
   static String encodeMetadata({
     required double lat,
     required double lng,
@@ -94,10 +142,10 @@ class OfflineLocationHelper {
         if (map is Map) {
           final lat = (map['lat'] as num?)?.toDouble();
           final lng = (map['lng'] as num?)?.toDouble();
-          if (lat != null && lng != null) {
+          if (isValidCoordinate(lat, lng)) {
             return SharedLocationData(
-              lat: lat,
-              lng: lng,
+              lat: lat!,
+              lng: lng!,
               accuracy: (map['accuracy'] as num?)?.toDouble() ?? 0.0,
               label: (map['label'] as String?) ?? '',
             );
@@ -110,8 +158,8 @@ class OfflineLocationHelper {
       if (m != null) {
         final lat = double.tryParse(m.group(1)!);
         final lng = double.tryParse(m.group(2)!);
-        if (lat != null && lng != null) {
-          return SharedLocationData(lat: lat, lng: lng);
+        if (isValidCoordinate(lat, lng)) {
+          return SharedLocationData(lat: lat!, lng: lng!);
         }
       }
     }

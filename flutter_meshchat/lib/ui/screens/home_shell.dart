@@ -455,8 +455,7 @@ class _DraggableSosHoldOverlay extends StatefulWidget {
 
 class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
     with SingleTickerProviderStateMixin {
-  static const double _pillWidth = 142.0;
-  static const double _pillHeight = 44.0;
+  static const double _btnSize = 46.0;
   static const double _edgeMargin = 10.0;
 
   late final AnimationController _holdCtrl;
@@ -542,7 +541,7 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
               ],
             ),
             content: Text(
-              'Broadcasting emergency SOS packet with GPS coordinates & battery level across all mesh hops in $secondsLeft s...\n\nTip: Drag the SOS button to any side edge so it never blocks your chat input.',
+              'Broadcasting emergency SOS packet with GPS coordinates & battery level across all mesh hops in $secondsLeft s...\n\nTip: Drag the circular SOS button anywhere on screen so it stays out of your way.',
               style: const TextStyle(color: Colors.white),
             ),
             actions: [
@@ -584,11 +583,11 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
         final screenW = constraints.maxWidth;
         final screenH = constraints.maxHeight;
         final minLeft = _edgeMargin;
-        final maxLeft = math.max(minLeft, screenW - _pillWidth - _edgeMargin);
-        final minTop = media.padding.top + 60.0;
+        final maxLeft = math.max(minLeft, screenW - _btnSize - _edgeMargin);
+        final minTop = media.padding.top + 56.0;
         final maxTop = math.max(
           minTop + 12.0,
-          screenH - media.padding.bottom - _pillHeight - 92.0,
+          screenH - media.padding.bottom - _btnSize - 76.0,
         );
         final usableH = math.max(1.0, maxTop - minTop);
 
@@ -610,8 +609,8 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
               curve: Curves.easeOutCubic,
               left: currentLeft,
               top: currentTop,
-              width: _pillWidth,
-              height: _pillHeight,
+              width: _btnSize,
+              height: _btnSize,
               child: Listener(
                 onPointerDown: (e) {
                   _downGlobal = e.position;
@@ -635,12 +634,10 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
                     _holdCtrl.reset();
                   }
                   if (_isDragging) {
-                    _dragLeft =
-                        ((_dragLeft ?? dockedLeft) + e.delta.dx)
-                            .clamp(minLeft, maxLeft);
-                    _dragTop =
-                        ((_dragTop ?? dockedTop) + e.delta.dy)
-                            .clamp(minTop, maxTop);
+                    _dragLeft = ((_dragLeft ?? dockedLeft) + e.delta.dx)
+                        .clamp(minLeft, maxLeft);
+                    _dragTop = ((_dragTop ?? dockedTop) + e.delta.dy)
+                        .clamp(minTop, maxTop);
                     setState(() {});
                   }
                 },
@@ -648,7 +645,7 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
                   if (_isDragging) {
                     final dropLeft = _dragLeft ?? dockedLeft;
                     final dropTop = _dragTop ?? dockedTop;
-                    final centerX = dropLeft + (_pillWidth / 2);
+                    final centerX = dropLeft + (_btnSize / 2);
                     final nextSnapRight = centerX >= (screenW / 2);
                     final nextYFraction =
                         ((dropTop - minTop) / usableH).clamp(0.0, 1.0);
@@ -695,108 +692,64 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
                   setState(() {});
                 },
                 child: widget.isSosActive
-                    ? Material(
-                        color: const Color(0xFFB71C1C),
-                        elevation: _isDragging ? 10 : 6,
-                        borderRadius: BorderRadius.circular(24),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.stop_circle_outlined,
-                              color: Colors.white,
-                              size: 18,
-                            ),
-                            SizedBox(width: 6),
-                            Text(
-                              'STOP SOS',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w800,
-                                fontSize: 12.5,
+                    ? Tooltip(
+                        message: 'SOS Active — tap to stop or drag to move',
+                        child: Material(
+                          color: const Color(0xFFB71C1C).withValues(alpha: 0.94),
+                          shape: const CircleBorder(),
+                          elevation: _isDragging ? 10 : 6,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              const SizedBox.expand(
+                                child: CircularProgressIndicator(
+                                  value: 1.0,
+                                  strokeWidth: 3.2,
+                                  color: Colors.white,
+                                ),
                               ),
-                            ),
-                          ],
+                              const Icon(
+                                Icons.stop_rounded,
+                                color: Colors.white,
+                                size: 24,
+                              ),
+                            ],
+                          ),
                         ),
                       )
                     : AnimatedBuilder(
                         animation: _holdCtrl,
                         builder: (context, _) {
-                          final remaining =
-                              (3 - (_holdCtrl.value * 3)).ceil().clamp(1, 3);
+                          final circleColor = _holding || _isDragging
+                              ? const Color(0xFFB71C1C).withValues(alpha: 0.94)
+                              : const Color(0xFFD32F2F).withValues(alpha: 0.84);
                           return Tooltip(
                             message:
-                                'Hold 3s for SOS, or drag to snap to any screen edge',
+                                'Hold 3s for SOS, or drag to move anywhere',
                             child: Material(
-                              color: _isDragging
-                                  ? const Color(0xFFB71C1C)
-                                  : const Color(0xFFD32F2F),
-                              elevation: _isDragging ? 10 : 6,
-                              borderRadius: BorderRadius.circular(24),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 8,
-                                ),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Icon(
-                                      Icons.drag_indicator,
-                                      size: 14,
-                                      color: Colors.white.withValues(alpha: 0.72),
+                              color: circleColor,
+                              shape: const CircleBorder(),
+                              elevation: _isDragging ? 10 : 5,
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  SizedBox.expand(
+                                    child: CircularProgressIndicator(
+                                      value: _holding ? _holdCtrl.value : 0.0,
+                                      strokeWidth: 3.2,
+                                      backgroundColor:
+                                          Colors.white.withValues(alpha: 0.28),
+                                      color: Colors.white,
                                     ),
-                                    const SizedBox(width: 4),
-                                    SizedBox(
-                                      width: 22,
-                                      height: 22,
-                                      child: Stack(
-                                        alignment: Alignment.center,
-                                        children: [
-                                          CircularProgressIndicator(
-                                            value: _holding
-                                                ? _holdCtrl.value
-                                                : 0.0,
-                                            strokeWidth: 2.8,
-                                            backgroundColor: Colors.white24,
-                                            color: Colors.white,
-                                          ),
-                                          if (_holding)
-                                            Text(
-                                              '$remaining',
-                                              style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.w900,
-                                              ),
-                                            )
-                                          else
-                                            const Icon(
-                                              Icons.sos,
-                                              color: Colors.white,
-                                              size: 14,
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Flexible(
-                                      child: Text(
-                                        _isDragging
-                                            ? 'MOVE SOS'
-                                            : (_holding
-                                                ? 'HOLD ($remaining s)'
-                                                : 'HOLD SOS 3s'),
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.w800,
-                                          fontSize: 11.5,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                                  ),
+                                  Icon(
+                                    _holding
+                                        ? Icons.emergency_share
+                                        : Icons.sos,
+                                    color: Colors.white,
+                                    size: _holding ? 22 : 21,
+                                  ),
+                                ],
                               ),
                             ),
                           );
