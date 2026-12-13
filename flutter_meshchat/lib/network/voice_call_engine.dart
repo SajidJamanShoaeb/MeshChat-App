@@ -17,6 +17,7 @@ class VoiceCallEngine extends ChangeNotifier {
 
   VoiceCallState _state = const VoiceCallState();
   VoiceCallState get state => _state;
+  bool get isAudioUdpActive => _udpSocket != null;
 
   final ValueNotifier<Uint8List?> localVideoFrame = ValueNotifier<Uint8List?>(null);
   final ValueNotifier<Uint8List?> remoteVideoFrame = ValueNotifier<Uint8List?>(null);

@@ -182,6 +182,95 @@ class PermissionService {
     }
   }
 
+  /// Requests notification permission on Android 13+.
+  static Future<bool> hasNotificationPermission() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      return await Permission.notification.isGranted
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<bool> requestNotificationPermission() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      if (await Permission.notification.isGranted) return true;
+      final status = await Permission.notification.request();
+      if (status.isGranted) return true;
+      if (status.isPermanentlyDenied) {
+        await openAppSettings();
+        return await Permission.notification.isGranted;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> hasBluetoothPermissions() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      final scan = await Permission.bluetoothScan.status
+          .timeout(const Duration(seconds: 2));
+      final conn = await Permission.bluetoothConnect.status
+          .timeout(const Duration(seconds: 2));
+      final scanOk = scan.isGranted || scan.isRestricted;
+      final connOk = conn.isGranted || conn.isRestricted;
+      return scanOk && connOk;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> requestBluetoothPermissions() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      final statuses = await [
+        Permission.bluetoothScan,
+        Permission.bluetoothConnect,
+        Permission.bluetoothAdvertise,
+      ].request();
+      final scanOk = statuses[Permission.bluetoothScan]?.isGranted ?? true;
+      final connOk = statuses[Permission.bluetoothConnect]?.isGranted ?? true;
+      if (scanOk && connOk) return true;
+      if ((statuses[Permission.bluetoothScan]?.isPermanentlyDenied ?? false) ||
+          (statuses[Permission.bluetoothConnect]?.isPermanentlyDenied ??
+              false)) {
+        await openAppSettings();
+      }
+      return await hasBluetoothPermissions();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> hasWifiDiscoveryPermissions() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      final nearby = await Permission.nearbyWifiDevices.isGranted
+          .timeout(const Duration(seconds: 2));
+      final loc = await Permission.location.isGranted
+          .timeout(const Duration(seconds: 2));
+      return nearby || loc;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> hasLocationPermission() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      return await Permission.locationWhenInUse.isGranted
+              .timeout(const Duration(seconds: 2)) ||
+          await Permission.location.isGranted
+              .timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> _saveGrantedFlag(bool value) async {
     try {
       final prefs = await SharedPreferences.getInstance()

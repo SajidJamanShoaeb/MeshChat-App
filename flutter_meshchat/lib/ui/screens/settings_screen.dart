@@ -5,8 +5,10 @@ import 'package:image_picker/image_picker.dart';
 import '../../models/mesh_models.dart';
 import '../../network/platform_bridge.dart';
 import '../../services/app_lock_service.dart';
+import '../../services/storage_manager_service.dart';
 import '../../state/app_controller.dart';
 import '../widgets/identity_badge.dart';
+import '../widgets/network_health_card.dart';
 import '../widgets/user_avatar.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -21,6 +23,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _nameCtrl;
   final _picker = ImagePicker();
   bool _biometricAvailable = false;
+  bool _batteryExempt = false;
+  bool _sharingApk = false;
+  bool _loadingStorage = false;
+  StorageBreakdown _storage = const StorageBreakdown();
 
   @override
   void initState() {
@@ -29,12 +35,84 @@ class _SettingsScreenState extends State<SettingsScreen> {
       text: widget.controller.account?.displayName ?? '',
     );
     _checkBiometrics();
+    _refreshBatteryStatus();
+    _refreshStorage();
   }
 
   Future<void> _checkBiometrics() async {
     final ok = await AppLockService.isBiometricAvailable();
     if (!mounted) return;
     setState(() => _biometricAvailable = ok);
+  }
+
+  Future<void> _refreshBatteryStatus() async {
+    final ok = await PlatformBridge.isIgnoringBatteryOptimizations();
+    if (!mounted) return;
+    setState(() => _batteryExempt = ok);
+  }
+
+  Future<void> _refreshStorage() async {
+    if (_loadingStorage) return;
+    setState(() => _loadingStorage = true);
+    final breakdown = await widget.controller.getStorageBreakdown();
+    if (!mounted) return;
+    setState(() {
+      _storage = breakdown;
+      _loadingStorage = false;
+    });
+  }
+
+  Future<void> _handleShareOfflineApp() async {
+    if (_sharingApk) return;
+    setState(() => _sharingApk = true);
+    final res = await widget.controller.shareOfflineInstaller();
+    if (!mounted) return;
+    setState(() => _sharingApk = false);
+    final ok = res['ok'] == true;
+    final msg = ok
+        ? (res['mode'] == 'desktop_folder_opened'
+            ? 'Opened installer folder: ${res['path'] ?? ''}'
+            : 'APK ready to share offline!')
+        : 'Could not export installer: ${res['error'] ?? 'Unknown error'}';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    await _refreshStorage();
+  }
+
+  Future<void> _confirmClearMediaCache() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear Offline Media Cache?'),
+        content: Text(
+          'This frees ${_storage.formattedTotal} by removing cached photos, videos, voice notes, stories, and temporary share APKs from disk. Text messages and contacts stay untouched.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Clear Cache'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final result = await widget.controller.clearMediaCache();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Cleared ${result.deletedFiles} files (${StorageManagerService.formatBytes(result.freedBytes)} freed).',
+        ),
+      ),
+    );
+    await _refreshStorage();
   }
 
   @override
@@ -305,6 +383,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
+        const SizedBox(height: 12),
+        NetworkHealthCard(controller: ctrl),
         const SizedBox(height: 12),
         Card(
           child: Padding(
@@ -597,7 +677,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Background Foreground Service'),
                     subtitle: const Text(
-                      'When OFF, all Wi-Fi Direct/mDNS sockets and relay listeners stop when minimized.',
+                      'Keeps discovery & incoming SOS listeners alive via "MeshChat Offline Mesh Active" notification when locked.',
                     ),
                     value: settings.backgroundRunningEnabled,
                     onChanged: (v) => ctrl.updateSettings(
@@ -605,10 +685,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: PlatformBridge.requestIgnoreBatteryOptimizations,
-                    icon: const Icon(Icons.battery_saver),
-                    label: const Text('Allow Unrestricted Background Battery'),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            await PlatformBridge.requestIgnoreBatteryOptimizations();
+                            await Future<void>.delayed(
+                              const Duration(milliseconds: 600),
+                            );
+                            await _refreshBatteryStatus();
+                          },
+                          icon: const Icon(Icons.battery_saver),
+                          label: const Text('Allow Unrestricted Background Battery'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: Icon(
+                          _batteryExempt ? Icons.check_circle : Icons.warning_amber,
+                          size: 16,
+                          color: _batteryExempt ? Colors.green : Colors.orange,
+                        ),
+                        label: Text(
+                          _batteryExempt ? 'Granted' : 'Restricted',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ],
                   ),
                 ] else ...[
                   SwitchListTile(
@@ -623,6 +727,215 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.verified_user_outlined,
+                      color: theme.colorScheme.primary,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Cryptographic Integrity & Blocked Nodes',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.green.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: const Text(
+                        'Ed25519 Signed',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.green,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'All outgoing messages, group chats, GPS pins, and SOS alerts are cryptographically signed with your device Ed25519 key to prevent identity spoofing.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                if (ctrl.blockedPeers.isEmpty)
+                  Text(
+                    'No blocked nodes. You can block abusive users from any chat menu or Mesh Radar.',
+                    style: theme.textTheme.bodySmall,
+                  )
+                else
+                  ...ctrl.blockedPeers.map(
+                    (b) => ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: const Icon(Icons.block, color: Colors.red),
+                      title: Text(b.displayName),
+                      subtitle: Text('@${b.blockedUsername}'),
+                      trailing: OutlinedButton(
+                        onPressed: () => ctrl.unblockUser(b.blockedUsername),
+                        child: const Text('Unblock'),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.ios_share_rounded,
+                      color: theme.colorScheme.primary,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Offline App Sharing',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  Platform.isAndroid
+                      ? 'Extract the installed MeshChat APK and share it directly over Bluetooth, Nearby Share, or Wi-Fi without internet.'
+                      : 'Open the local MeshChat executable directory so you can copy the installer to a USB drive or transfer it offline.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.tonalIcon(
+                  onPressed: _sharingApk ? null : _handleShareOfflineApp,
+                  icon: _sharingApk
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.share_rounded),
+                  label: Text(
+                    Platform.isAndroid
+                        ? 'Share App Offline (APK)'
+                        : 'Share App Offline (Open Binary Folder)',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.storage_rounded,
+                      color: theme.colorScheme.primary,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Storage Manager & Media Cache',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      _storage.formattedTotal,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Recalculate storage',
+                      onPressed: _loadingStorage ? null : _refreshStorage,
+                      icon: const Icon(Icons.refresh, size: 18),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                _StorageBreakdownRow(
+                  icon: Icons.photo_outlined,
+                  label: 'Photos (${_storage.photosCount})',
+                  size: StorageManagerService.formatBytes(_storage.photosBytes),
+                ),
+                _StorageBreakdownRow(
+                  icon: Icons.videocam_outlined,
+                  label: 'Videos & Thumbs (${_storage.videosCount})',
+                  size: StorageManagerService.formatBytes(_storage.videosBytes),
+                ),
+                _StorageBreakdownRow(
+                  icon: Icons.mic_none_rounded,
+                  label: 'Voice Notes (${_storage.voiceCount})',
+                  size: StorageManagerService.formatBytes(_storage.voiceBytes),
+                ),
+                _StorageBreakdownRow(
+                  icon: Icons.folder_copy_outlined,
+                  label: 'Stories & Files (${_storage.storiesAndDocsCount})',
+                  size: StorageManagerService.formatBytes(
+                    _storage.storiesAndDocsBytes,
+                  ),
+                ),
+                if (_storage.cacheApkCount > 0)
+                  _StorageBreakdownRow(
+                    icon: Icons.android_outlined,
+                    label: 'Temp Share APKs (${_storage.cacheApkCount})',
+                    size: StorageManagerService.formatBytes(
+                      _storage.cacheApkBytes,
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: theme.colorScheme.error,
+                  ),
+                  onPressed: _storage.totalFiles == 0
+                      ? null
+                      : _confirmClearMediaCache,
+                  icon: const Icon(Icons.cleaning_services_outlined),
+                  label: const Text('Clear Media Cache'),
+                ),
               ],
             ),
           ),
@@ -678,6 +991,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
           label: const Text('Log Out & Disconnect Wi-Fi Mesh'),
         ),
       ],
+    );
+  }
+}
+
+class _StorageBreakdownRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String size;
+
+  const _StorageBreakdownRow({
+    required this.icon,
+    required this.label,
+    required this.size,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Icon(icon, size: 16, color: theme.colorScheme.onSurfaceVariant),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(label, style: theme.textTheme.bodySmall),
+          ),
+          Text(
+            size,
+            style: theme.textTheme.bodySmall?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

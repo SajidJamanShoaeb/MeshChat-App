@@ -14,6 +14,7 @@ import '../network/platform_bridge.dart';
 import '../network/voice_call_engine.dart';
 import '../network/wifi_mesh_engine.dart';
 import '../services/app_lock_service.dart';
+import '../services/storage_manager_service.dart';
 import '../services/survival_tools_service.dart';
 
 class AppController extends ChangeNotifier {
@@ -88,6 +89,7 @@ class AppController extends ChangeNotifier {
   int _totalActiveMessagesCount = 0;
   final Map<String, PeerContact> _peersByUsername = {};
   final Set<String> _verifiedFriendUsernames = {};
+  List<BlockedPeer> _blockedPeers = [];
 
   LocalAccount? get account => _account;
   UserMeshSettings get settings => _settings;
@@ -118,6 +120,13 @@ class AppController extends ChangeNotifier {
   bool get sosBtnSnapRight => _sosBtnSnapRight;
   double get sosBtnYFraction => _sosBtnYFraction;
   bool get isAppLocked => _isAppLocked;
+  List<BlockedPeer> get blockedPeers => List.unmodifiable(_blockedPeers);
+
+  bool isPeerBlocked(String username) =>
+      meshEngine.isPeerBlocked(username) ||
+      _blockedPeers.any(
+        (b) => b.blockedUsername == username.trim().toLowerCase(),
+      );
 
   bool isVerifiedPeer(String username) =>
       _verifiedFriendUsernames.contains(username.trim().toLowerCase());
@@ -180,6 +189,20 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<LocalAccount> _ensureAccountSigningKeys(LocalAccount acc) async {
+    if (acc.signingPublicKeyBase64.isNotEmpty &&
+        acc.signingPrivateKeyJson.isNotEmpty) {
+      return acc;
+    }
+    final sigKeys = await CryptoService.generateSigningKeyPair();
+    final updated = acc.copyWith(
+      signingPublicKeyBase64: sigKeys.publicKeyBase64,
+      signingPrivateKeyJson: sigKeys.privateKeyJson,
+    );
+    await db.saveAccount(updated);
+    return updated;
+  }
+
   Future<void> initialize() async {
     try {
       await _loadSettings().timeout(const Duration(seconds: 3));
@@ -187,17 +210,22 @@ class AppController extends ChangeNotifier {
           .getSetting('active_username')
           .timeout(const Duration(seconds: 3));
       if (activeUsername != null && activeUsername.isNotEmpty) {
-        _account = await db
+        final loaded = await db
             .getAccount(activeUsername)
             .timeout(const Duration(seconds: 3));
+        if (loaded != null) {
+          _account = await _ensureAccountSigningKeys(loaded);
+        }
       }
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
+      unawaited(StorageManagerService.autoCleanExpiredCache());
       if (_account != null) {
         if (_settings.appLockEnabled &&
             (_settings.hasAppPin || _settings.biometricLockEnabled)) {
           _isAppLocked = true;
         }
         await db.markAllPeersOffline(_account!.username);
+        await _reloadBlockedPeers(_account!.username);
         await _reloadPeers();
         await _reloadGroups();
         await _reloadStories();
@@ -322,10 +350,12 @@ class AppController extends ChangeNotifier {
       final results = await Future.wait<Object>([
         CryptoService.hashPassword(password, salt),
         CryptoService.generateEcKeyPair(),
-      ]).timeout(const Duration(seconds: 3));
+        CryptoService.generateSigningKeyPair(),
+      ]).timeout(const Duration(seconds: 4));
 
       final hash = results[0] as String;
       final keys = results[1] as EcKeyPairBundle;
+      final sigKeys = results[2] as EcKeyPairBundle;
 
       final account = LocalAccount(
         username: cleanUser,
@@ -334,6 +364,8 @@ class AppController extends ChangeNotifier {
         passwordSalt: salt,
         publicKeyBase64: keys.publicKeyBase64,
         privateKeyJson: keys.privateKeyJson,
+        signingPublicKeyBase64: sigKeys.publicKeyBase64,
+        signingPrivateKeyJson: sigKeys.privateKeyJson,
         avatarBase64: avatarBase64,
         createdAt: DateTime.now().millisecondsSinceEpoch,
       );
@@ -348,6 +380,7 @@ class AppController extends ChangeNotifier {
       _isBusy = false;
       notifyListeners();
 
+      unawaited(_reloadBlockedPeers(account.username));
       unawaited(_reloadPeers());
       unawaited(_reloadGroups());
       unawaited(_reloadStories());
@@ -385,20 +418,22 @@ class AppController extends ChangeNotifier {
         return;
       }
 
-      await db.setSetting('active_username', existing.username);
+      final readyAccount = await _ensureAccountSigningKeys(existing);
+      await db.setSetting('active_username', readyAccount.username);
 
-      _account = existing;
+      _account = readyAccount;
       _isAppLocked = false;
       _backgroundedAt = null;
       _isBusy = false;
       notifyListeners();
 
       unawaited(() async {
-        await db.markAllPeersOffline(existing.username);
+        await db.markAllPeersOffline(readyAccount.username);
+        await _reloadBlockedPeers(readyAccount.username);
         await _reloadPeers();
         await _reloadGroups();
         await _reloadStories();
-        await _loadBreadcrumbs(existing.username);
+        await _loadBreadcrumbs(readyAccount.username);
         unawaited(_syncGpsAndBreadcrumbs());
         unawaited(_syncMeshSafely());
       }());
@@ -473,6 +508,7 @@ class AppController extends ChangeNotifier {
     _peers = [];
     _peersByUsername.clear();
     _verifiedFriendUsernames.clear();
+    _blockedPeers = [];
     _totalFriendsCount = 0;
     _friendsPageLimit = 50;
     _peerSearchQuery = '';
@@ -637,6 +673,45 @@ class AppController extends ChangeNotifier {
     }
     await _reloadPeers();
   }
+
+  Future<void> _reloadBlockedPeers(String ownerUsername) async {
+    _blockedPeers = await db.getBlockedPeers(ownerUsername);
+    await meshEngine.loadBlockedPeers(ownerUsername);
+    notifyListeners();
+  }
+
+  Future<void> blockUser(
+    String username, {
+    String displayName = '',
+  }) async {
+    final self = _account;
+    if (self == null) return;
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty || norm == self.username.toLowerCase()) return;
+    await meshEngine.blockPeer(norm, displayName: displayName);
+    if (_selectedPeerUsername?.trim().toLowerCase() == norm) {
+      closeChat();
+    }
+    await _reloadBlockedPeers(self.username);
+    await _reloadPeers();
+  }
+
+  Future<void> unblockUser(String username) async {
+    final self = _account;
+    if (self == null) return;
+    await meshEngine.unblockPeer(username);
+    await _reloadBlockedPeers(self.username);
+    await _reloadPeers();
+  }
+
+  Future<StorageBreakdown> getStorageBreakdown() =>
+      StorageManagerService.getStorageBreakdown();
+
+  Future<StorageClearResult> clearMediaCache() =>
+      StorageManagerService.clearMediaCache();
+
+  Future<Map<String, dynamic>> shareOfflineInstaller() =>
+      PlatformBridge.shareOfflineAppInstaller();
 
   Future<void> createGroup({
     required String groupName,
@@ -1098,17 +1173,23 @@ class AppController extends ChangeNotifier {
       offset: 0,
       friendsOnly: true,
     );
+    final blockedSet = _blockedPeers.map((e) => e.blockedUsername).toSet();
+    final filteredPage = page
+        .where((p) => !blockedSet.contains(p.username.trim().toLowerCase()))
+        .toList();
     _verifiedFriendUsernames
       ..clear()
       ..addAll(allFriendsForLookup.map((p) => p.username.trim().toLowerCase()));
     _peersByUsername.clear();
     for (final p in allFriendsForLookup) {
+      if (!blockedSet.contains(p.username.trim().toLowerCase())) {
+        _peersByUsername[p.username.trim().toLowerCase()] = p;
+      }
+    }
+    for (final p in filteredPage) {
       _peersByUsername[p.username.trim().toLowerCase()] = p;
     }
-    for (final p in page) {
-      _peersByUsername[p.username.trim().toLowerCase()] = p;
-    }
-    _peers = page;
+    _peers = filteredPage;
     notifyListeners();
   }
 

@@ -213,14 +213,72 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                     subtitle: Text(
                       '@${d.username} • ${d.transportBadge} • ${d.detailSubtitle}',
                     ),
-                    trailing: FilledButton.tonal(
-                      onPressed: () => engine.connectToDiscoveredPeer(
-                        d.preferredAddress,
-                        port: d.tcpPort,
-                        username: d.username,
-                        force: true,
-                      ),
-                      child: const Text('Connect'),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        FilledButton.tonal(
+                          onPressed: () => engine.connectToDiscoveredPeer(
+                            d.preferredAddress,
+                            port: d.tcpPort,
+                            username: d.username,
+                            force: true,
+                          ),
+                          child: const Text('Connect'),
+                        ),
+                        PopupMenuButton<String>(
+                          tooltip: 'Node Options',
+                          onSelected: (val) async {
+                            if (val == 'block') {
+                              final ok = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('Block & Ignore Node?'),
+                                  content: Text(
+                                    'Silently drop all packets and beacons from ${d.displayName} (@${d.username})?',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.of(ctx).pop(false),
+                                      child: const Text('Cancel'),
+                                    ),
+                                    FilledButton(
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor:
+                                            Theme.of(ctx).colorScheme.error,
+                                        foregroundColor:
+                                            Theme.of(ctx).colorScheme.onError,
+                                      ),
+                                      onPressed: () =>
+                                          Navigator.of(ctx).pop(true),
+                                      child: const Text('Block Node'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (ok == true) {
+                                await controller.blockUser(
+                                  d.username,
+                                  displayName: d.displayName,
+                                );
+                              }
+                            }
+                          },
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                              value: 'block',
+                              child: ListTile(
+                                dense: true,
+                                leading: Icon(Icons.block, color: Colors.red),
+                                title: Text(
+                                  'Block / Ignore Node',
+                                  style: TextStyle(color: Colors.red),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 );

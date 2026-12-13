@@ -141,6 +141,7 @@ class WifiMeshEngine extends ChangeNotifier {
   final Map<String, double> _transferProgress = {};
   final Map<String, _IncomingVideoTransfer> _incomingVideoTransfers = {};
   final Set<String> _removedFriendIds = {};
+  final Set<String> _blockedUsernames = {};
   final List<String> _events = [];
   final Map<String, int> _typingExpiryMs = {};
   final Map<String, int> _lastTypingSentMs = {};
@@ -188,6 +189,11 @@ class WifiMeshEngine extends ChangeNotifier {
   }
 
   bool get isRunning => _isRunning;
+  bool get hasTcpServerBound => _serverSocket != null;
+  bool get hasUdpSocketBound => _udpSocket != null;
+  Set<String> get blockedUsernames => Set.unmodifiable(_blockedUsernames);
+  bool isPeerBlocked(String username) =>
+      _blockedUsernames.contains(username.trim().toLowerCase());
   int get packetsRelayed => _packetsRelayed;
   String? get localIp => _localIp;
   String get localDeviceId => _localDeviceId;
@@ -244,7 +250,12 @@ class WifiMeshEngine extends ChangeNotifier {
     final now = DateTime.now();
     final expiry = adaptivePeerExpirySec;
     return _discoveredPeers.values
-        .where((p) => p.isOnline && now.difference(p.lastSeen).inSeconds <= expiry)
+        .where(
+          (p) =>
+              p.isOnline &&
+              !isPeerBlocked(p.username) &&
+              now.difference(p.lastSeen).inSeconds <= expiry,
+        )
         .toList()
       ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
   }
@@ -276,6 +287,188 @@ class WifiMeshEngine extends ChangeNotifier {
     _activeChatPeerId = username;
   }
 
+  Future<void> loadBlockedPeers(String ownerUsername) async {
+    final blocked = await db.getBlockedPeers(ownerUsername);
+    _blockedUsernames
+      ..clear()
+      ..addAll(blocked.map((e) => e.blockedUsername.trim().toLowerCase()));
+  }
+
+  Future<void> blockPeer(
+    String username, {
+    String displayName = '',
+  }) async {
+    final self = _account;
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    _blockedUsernames.add(norm);
+    _discoveredPeers.remove(norm);
+    _lockedWifiPeers.remove(norm);
+    _peerLastSeen.remove(norm);
+    _activeSosAlerts.remove(norm);
+    _radarPeerPins.remove(norm);
+    final removedLinks = _router.unregisterPeer(norm);
+    for (final linkId in removedLinks) {
+      final session = _activeSockets.remove(linkId);
+      if (session != null) {
+        session.closed = true;
+        try {
+          session.socket.destroy();
+        } catch (_) {}
+      }
+    }
+    if (self != null) {
+      await db.blockPeer(
+        ownerUsername: self.username,
+        blockedUsername: norm,
+        displayName: displayName,
+      );
+    }
+    _appendEvent('Blocked node @$norm — ignoring all packets & beacons');
+    onPeersUpdated?.call();
+    notifyListeners();
+  }
+
+  Future<void> unblockPeer(String username) async {
+    final self = _account;
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    _blockedUsernames.remove(norm);
+    if (self != null) {
+      await db.unblockPeer(
+        ownerUsername: self.username,
+        blockedUsername: norm,
+      );
+    }
+    _appendEvent('Unblocked node @$norm');
+    onPeersUpdated?.call();
+    notifyListeners();
+  }
+
+  Future<MeshPacket> _signPacket(LocalAccount self, MeshPacket packet) async {
+    if (self.signingPrivateKeyJson.isEmpty ||
+        self.signingPublicKeyBase64.isEmpty) {
+      return packet;
+    }
+    final payload = CryptoService.canonicalPacketSigningPayload(
+      packetId: packet.packetId,
+      typeName: packet.type.name,
+      senderId: packet.senderId,
+      senderName: packet.senderName,
+      receiverId: packet.receiverId,
+      groupId: packet.groupId,
+      timestamp: packet.timestamp,
+      encryptedPayload: packet.encryptedPayload,
+      ackForPacketId: packet.ackForPacketId,
+      metadataJson: packet.metadataJson,
+    );
+    final sig = await CryptoService.signEd25519(
+      payload: payload,
+      privateKeyJson: self.signingPrivateKeyJson,
+    );
+    if (sig.isEmpty) return packet;
+    return packet.copyWith(
+      senderSigningKey: self.signingPublicKeyBase64,
+      signatureBase64: sig,
+    );
+  }
+
+  static bool _isStrictSignedType(MeshPacketType type) {
+    return type == MeshPacketType.text ||
+        type == MeshPacketType.image ||
+        type == MeshPacketType.voiceNote ||
+        type == MeshPacketType.pollCreate ||
+        type == MeshPacketType.pollVote ||
+        type == MeshPacketType.groupMsg ||
+        type == MeshPacketType.groupCreate ||
+        type == MeshPacketType.sosAlert ||
+        type == MeshPacketType.sosStop ||
+        type == MeshPacketType.deleteMsg ||
+        type == MeshPacketType.msgEdit ||
+        type == MeshPacketType.msgReact ||
+        type == MeshPacketType.msgPin ||
+        type == MeshPacketType.storyPost;
+  }
+
+  Future<bool> _verifyIncomingPacketSignature(
+    LocalAccount self,
+    MeshPacket packet,
+  ) async {
+    final senderNorm = packet.senderId.trim().toLowerCase();
+    if (senderNorm.isEmpty || senderNorm == self.username.toLowerCase()) {
+      return false;
+    }
+    if (packet.type == MeshPacketType.heartbeat ||
+        packet.type == MeshPacketType.voicePcm ||
+        packet.type == MeshPacketType.videoFrame) {
+      return true;
+    }
+
+    final existingPeer = await db.getPeer(self.username, packet.senderId);
+    final pinnedKey = existingPeer?.signingPublicKeyBase64 ?? '';
+
+    if (pinnedKey.isNotEmpty &&
+        packet.senderSigningKey.isNotEmpty &&
+        packet.senderSigningKey != pinnedKey) {
+      _appendEvent(
+        '🛑 Spoof attempt blocked from @$senderNorm (${packet.type.name} key mismatch)',
+      );
+      return false;
+    }
+
+    if (packet.signatureBase64.isEmpty) {
+      if (pinnedKey.isNotEmpty && _isStrictSignedType(packet.type)) {
+        _appendEvent(
+          '🛑 Rejected unsigned ${packet.type.name} from pinned peer @$senderNorm',
+        );
+        return false;
+      }
+      return true;
+    }
+
+    final verifyKey =
+        packet.senderSigningKey.isNotEmpty ? packet.senderSigningKey : pinnedKey;
+    if (verifyKey.isEmpty) {
+      _appendEvent(
+        '🛑 Rejected signed ${packet.type.name} from @$senderNorm (missing signing public key)',
+      );
+      return false;
+    }
+
+    final payload = CryptoService.canonicalPacketSigningPayload(
+      packetId: packet.packetId,
+      typeName: packet.type.name,
+      senderId: packet.senderId,
+      senderName: packet.senderName,
+      receiverId: packet.receiverId,
+      groupId: packet.groupId,
+      timestamp: packet.timestamp,
+      encryptedPayload: packet.encryptedPayload,
+      ackForPacketId: packet.ackForPacketId,
+      metadataJson: packet.metadataJson,
+    );
+    final valid = await CryptoService.verifyEd25519(
+      payload: payload,
+      signatureBase64: packet.signatureBase64,
+      publicKeyBase64: verifyKey,
+    );
+    if (!valid) {
+      _appendEvent(
+        '🛑 Tampered or forged ${packet.type.name} signature from @$senderNorm dropped',
+      );
+      return false;
+    }
+
+    if (existingPeer != null &&
+        existingPeer.signingPublicKeyBase64.isEmpty &&
+        verifyKey.isNotEmpty) {
+      await db.upsertPeer(
+        existingPeer.copyWith(signingPublicKeyBase64: verifyKey),
+      );
+    }
+    return true;
+  }
+
   Future<void> syncState({
     required LocalAccount? account,
     required UserMeshSettings settings,
@@ -289,6 +482,10 @@ class WifiMeshEngine extends ChangeNotifier {
     if (account == null || !settings.meshEnabled) {
       await stopMesh();
       return;
+    }
+
+    if (prevAccount?.username != account.username) {
+      await loadBlockedPeers(account.username);
     }
 
     if (!_isAppForeground && !settings.backgroundRunningEnabled) {
@@ -343,6 +540,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _startMesh(LocalAccount account) async {
     _isRunning = true;
+    await loadBlockedPeers(account.username);
     await _ensureLocalDeviceId();
     await _refreshLocalIps();
     _statusBanner = Platform.isAndroid
@@ -651,19 +849,22 @@ class WifiMeshEngine extends ChangeNotifier {
         )
         .toList();
 
-    final presence = MeshPacket(
-      type: MeshPacketType.presence,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: activeMeshPeerCount > 30 ? '' : self.avatarBase64,
-      receiverId: MeshPacket.broadcastTarget,
-      hopCount: 0,
-      maxHops: _settings.hopLimit,
-      visitedNodes: [self.username],
-      senderIp: _localIp,
-      senderDeviceId: _localDeviceId,
-      routes: advRoutes,
+    final presence = await _signPacket(
+      self,
+      MeshPacket(
+        type: MeshPacketType.presence,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: activeMeshPeerCount > 30 ? '' : self.avatarBase64,
+        receiverId: MeshPacket.broadcastTarget,
+        hopCount: 0,
+        maxHops: _settings.hopLimit,
+        visitedNodes: [self.username],
+        senderIp: _localIp,
+        senderDeviceId: _localDeviceId,
+        routes: advRoutes,
+      ),
     );
     _router.markPacketSeenLocally(presence.packetId);
     final tcpBytes = presence.toJsonBytes();
@@ -1536,7 +1737,11 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _onBlePeerDiscovered(BleDiscoveredPeer peer) async {
     final self = _account;
-    if (self == null || peer.username == self.username) return;
+    if (self == null ||
+        peer.username == self.username ||
+        isPeerBlocked(peer.username)) {
+      return;
+    }
     _mergeDiscoveredPeer(
       username: peer.username,
       displayName: peer.displayName,
@@ -1583,10 +1788,14 @@ class WifiMeshEngine extends ChangeNotifier {
       if (rawPkt is! Map) return;
       final pkt = MeshPacket.fromJson(rawPkt.cast<String, dynamic>());
       if (pkt == null) return;
+      if (isPeerBlocked(pkt.senderId)) return;
       if (_router.hasSeenRecently(pkt.packetId)) return;
       _router.markPacketSeenLocally(pkt.packetId);
       if (pkt.senderId == self.username ||
           pkt.visitedNodes.contains(self.username)) {
+        return;
+      }
+      if (!await _verifyIncomingPacketSignature(self, pkt)) {
         return;
       }
 
@@ -1670,7 +1879,11 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     final senderId = (json['u'] as String? ?? '').trim().toLowerCase();
-    if (senderId.isEmpty || senderId == self.username) return;
+    if (senderId.isEmpty ||
+        senderId == self.username ||
+        isPeerBlocked(senderId)) {
+      return;
+    }
 
     if (type == 'peer_offline') {
       await _markPeerOffline(
@@ -1962,7 +2175,11 @@ class WifiMeshEngine extends ChangeNotifier {
       final displayName = event['displayName'] as String? ?? username;
       final fp = event['fingerprint'] as String? ?? '';
       final port = event['port'] as int? ?? meshTcpPort;
-      if (username.isEmpty || username == self.username) return;
+      if (username.isEmpty ||
+          username == self.username ||
+          isPeerBlocked(username)) {
+        return;
+      }
 
       _mergeDiscoveredPeer(
         username: username,
@@ -2044,6 +2261,7 @@ class WifiMeshEngine extends ChangeNotifier {
     } else if (kind == 'bleCodedPeer') {
       final devId = event['deviceId'] as String? ?? '';
       final peerUser = event['username'] as String? ?? '';
+      if (isPeerBlocked(peerUser)) return;
       final rssi = event['rssi'] as int? ?? -65;
       final phy = event['phy'] as String? ?? 'LE_CODED';
       _bleService.injectExternalBlePeer(
@@ -2056,7 +2274,11 @@ class WifiMeshEngine extends ChangeNotifier {
       final peerUser = (event['username'] as String? ?? '').trim().toLowerCase();
       final ip = (event['ip'] as String? ?? '').trim();
       final port = event['port'] as int? ?? meshTcpPort;
-      if (peerUser.isEmpty || peerUser == self.username) return;
+      if (peerUser.isEmpty ||
+          peerUser == self.username ||
+          isPeerBlocked(peerUser)) {
+        return;
+      }
       _mergeDiscoveredPeer(
         username: peerUser,
         displayName: peerUser,
@@ -2110,7 +2332,8 @@ class WifiMeshEngine extends ChangeNotifier {
               final displayName = attrs['n'] ?? username;
               if (host != null &&
                   username.isNotEmpty &&
-                  username != account.username) {
+                  username != account.username &&
+                  !isPeerBlocked(username)) {
                 final port = resolved?.port ?? meshTcpPort;
                 _mergeDiscoveredPeer(
                   username: username,
@@ -2163,7 +2386,9 @@ class WifiMeshEngine extends ChangeNotifier {
               final parts = msg.split('|');
               if (parts.length >= 2) {
                 final sender = parts[1].trim().toLowerCase();
-                if (sender.isNotEmpty && sender != self.username.toLowerCase()) {
+                if (sender.isNotEmpty &&
+                    sender != self.username.toLowerCase() &&
+                    !isPeerBlocked(sender)) {
                   _handleIncomingSosStop(sender);
                 }
               }
@@ -2184,7 +2409,9 @@ class WifiMeshEngine extends ChangeNotifier {
                 final ts = parts.length >= 10
                     ? (int.tryParse(parts[9]) ?? DateTime.now().millisecondsSinceEpoch)
                     : DateTime.now().millisecondsSinceEpoch;
-                if (sender.isNotEmpty && sender != self.username.toLowerCase()) {
+                if (sender.isNotEmpty &&
+                    sender != self.username.toLowerCase() &&
+                    !isPeerBlocked(sender)) {
                   unawaited(
                     _handleIncomingSosAlert(
                       self: self,
@@ -2250,6 +2477,7 @@ class WifiMeshEngine extends ChangeNotifier {
                     : (_isValidIpv4(announcedIp) ? announcedIp : '');
                 if (username.isNotEmpty &&
                     username != self.username &&
+                    !isPeerBlocked(username) &&
                     effectiveIp.isNotEmpty) {
                   final prevWifi = _lockedWifiPeers[username]?.ip;
                   final firstWifi = prevWifi == null || prevWifi != effectiveIp;
@@ -2308,7 +2536,11 @@ class WifiMeshEngine extends ChangeNotifier {
       final type = map['type'] as String? ?? '';
       final senderId = (map['senderId'] as String? ?? '').trim().toLowerCase();
       final receiverId = (map['receiverId'] as String? ?? '').trim().toLowerCase();
-      if (senderId.isEmpty || senderId == self.username) return;
+      if (senderId.isEmpty ||
+          senderId == self.username ||
+          isPeerBlocked(senderId)) {
+        return;
+      }
       _recordPeerHeartbeat(senderId, wifiIp: senderIp);
       if (receiverId.isNotEmpty && receiverId != self.username) return;
 
@@ -2584,7 +2816,7 @@ class WifiMeshEngine extends ChangeNotifier {
       localIp: _localIp,
       hopLimit: _settings.hopLimit,
     );
-    final enriched = hello.copyWith(
+    var enriched = hello.copyWith(
       metadataJson: jsonEncode({
         'clusterHost': isWifiClusterHost,
         'clusterFull': isWifiClusterFull,
@@ -2593,6 +2825,7 @@ class WifiMeshEngine extends ChangeNotifier {
         'ssid': _wifiDirectSsid ?? '',
       }),
     );
+    enriched = await _signPacket(self, enriched);
     _sendFrame(linkId, enriched.toJsonBytes());
   }
 
@@ -2664,6 +2897,9 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> _processIncomingPacket(String fromLinkId, MeshPacket packet) async {
     final self = _account;
     if (self == null) return;
+    if (packet.senderId.isNotEmpty && isPeerBlocked(packet.senderId)) {
+      return;
+    }
 
     final socketRemoteIp = _activeSockets[fromLinkId]?.remoteIp;
     if (packet.type == MeshPacketType.peerOffline) {
@@ -2673,6 +2909,11 @@ class WifiMeshEngine extends ChangeNotifier {
           reason: 'PEER_OFFLINE TCP packet',
         );
       }
+      return;
+    }
+
+    if (packet.type != MeshPacketType.heartbeat &&
+        !await _verifyIncomingPacketSignature(self, packet)) {
       return;
     }
 
@@ -3228,10 +3469,14 @@ class WifiMeshEngine extends ChangeNotifier {
           username: packet.senderId,
           displayName: packet.senderName,
           publicKeyBase64: packet.senderPublicKey,
+          signingPublicKeyBase64: packet.senderSigningKey.isNotEmpty
+              ? packet.senderSigningKey
+              : (existingPeer?.signingPublicKeyBase64 ?? ''),
           avatarBase64: packet.senderAvatarBase64.isNotEmpty
               ? packet.senderAvatarBase64
               : (existingPeer?.avatarBase64 ?? ''),
           isFriend: true,
+          isBlocked: existingPeer?.isBlocked ?? false,
           reachability: packet.hopsTraversed > 1
               ? PeerReachability.meshRelay
               : PeerReachability.directWifi,
@@ -3432,6 +3677,7 @@ class WifiMeshEngine extends ChangeNotifier {
         username: sender,
         displayName: packet.senderName.isNotEmpty ? packet.senderName : sender,
         publicKey: packet.senderPublicKey,
+        signingPublicKeyBase64: packet.senderSigningKey,
         avatarBase64: packet.senderAvatarBase64,
         reachability: hops > 1
             ? PeerReachability.meshRelay
@@ -4576,8 +4822,10 @@ class WifiMeshEngine extends ChangeNotifier {
         username: targetPeerId,
         displayName: peer?.displayName ?? route?.displayName ?? targetPeerId,
         publicKeyBase64: targetPubKey,
+        signingPublicKeyBase64: peer?.signingPublicKeyBase64 ?? '',
         avatarBase64: peer?.avatarBase64 ?? route?.avatarBase64 ?? '',
         isFriend: true,
+        isBlocked: peer?.isBlocked ?? false,
         reachability: peer?.reachability ?? PeerReachability.offline,
         hopCount: route?.hopCount ?? 0,
         viaPeerName: route?.viaNodeName,
@@ -4698,27 +4946,30 @@ class WifiMeshEngine extends ChangeNotifier {
         senderPrivateKeyJson: self.privateKeyJson,
         receiverPublicKeyBase64: targetPubKey,
       );
-      final packet = MeshPacket(
-        packetId: id,
-        type: pktType,
-        senderId: self.username,
-        senderName: self.displayName,
-        senderPublicKey: self.publicKeyBase64,
-        senderAvatarBase64: self.avatarBase64,
-        receiverId: targetPeerId,
-        hopCount: 0,
-        maxHops: _settings.hopLimit,
-        visitedNodes: [self.username],
-        encryptedPayload: encrypted.cipherTextBase64,
-        iv: encrypted.ivBase64,
-        senderIp: _localIp,
-        fileSizeBytes: fileSizeBytes,
-        messageKind: kind.name,
-        replyToId: replyToId,
-        replyToSender: replyToSender,
-        replyToPreview: replyToPreview,
-        metadataJson: metadataJson,
-        timestamp: now,
+      final packet = await _signPacket(
+        self,
+        MeshPacket(
+          packetId: id,
+          type: pktType,
+          senderId: self.username,
+          senderName: self.displayName,
+          senderPublicKey: self.publicKeyBase64,
+          senderAvatarBase64: self.avatarBase64,
+          receiverId: targetPeerId,
+          hopCount: 0,
+          maxHops: _settings.hopLimit,
+          visitedNodes: [self.username],
+          encryptedPayload: encrypted.cipherTextBase64,
+          iv: encrypted.ivBase64,
+          senderIp: _localIp,
+          fileSizeBytes: fileSizeBytes,
+          messageKind: kind.name,
+          replyToId: replyToId,
+          replyToSender: replyToSender,
+          replyToPreview: replyToPreview,
+          metadataJson: metadataJson,
+          timestamp: now,
+        ),
       );
       if (_bleService.hasOpenBleOnlyLink &&
           (kind == MessageKind.text ||
@@ -4770,27 +5021,30 @@ class WifiMeshEngine extends ChangeNotifier {
       senderPrivateKeyJson: self.privateKeyJson,
       receiverPublicKeyBase64: targetPubKey,
     );
-    final packet = MeshPacket(
-      packetId: messageId,
-      type: type,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
-      receiverId: targetPeerId,
-      hopCount: 0,
-      maxHops: _settings.hopLimit,
-      visitedNodes: [self.username],
-      encryptedPayload: encrypted.cipherTextBase64,
-      iv: encrypted.ivBase64,
-      senderIp: _localIp,
-      fileSizeBytes: fileSizeBytes,
-      messageKind: messageKind,
-      replyToId: replyToId,
-      replyToSender: replyToSender,
-      replyToPreview: replyToPreview,
-      metadataJson: metadataJson,
-      timestamp: timestamp,
+    final packet = await _signPacket(
+      self,
+      MeshPacket(
+        packetId: messageId,
+        type: type,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: self.avatarBase64,
+        receiverId: targetPeerId,
+        hopCount: 0,
+        maxHops: _settings.hopLimit,
+        visitedNodes: [self.username],
+        encryptedPayload: encrypted.cipherTextBase64,
+        iv: encrypted.ivBase64,
+        senderIp: _localIp,
+        fileSizeBytes: fileSizeBytes,
+        messageKind: messageKind,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+        metadataJson: metadataJson,
+        timestamp: timestamp,
+      ),
     );
     _router.markPacketSeenLocally(packet.packetId);
     final bytes = packet.toJsonBytes();
@@ -4886,22 +5140,25 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> sendGroupCreate(MeshGroup group) async {
     final self = _account;
     if (self == null) return;
-    final pkt = MeshPacket(
-      packetId: 'grp_${group.groupId}_${DateTime.now().millisecondsSinceEpoch}',
-      type: MeshPacketType.groupCreate,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
-      receiverId: 'ALL',
-      hopCount: 0,
-      maxHops: _settings.hopLimit,
-      visitedNodes: [self.username],
-      groupId: group.groupId,
-      groupName: group.groupName,
-      groupMembers: group.members,
-      senderIp: _localIp,
-      timestamp: group.lastActivityMs,
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        packetId: 'grp_${group.groupId}_${DateTime.now().millisecondsSinceEpoch}',
+        type: MeshPacketType.groupCreate,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: self.avatarBase64,
+        receiverId: 'ALL',
+        hopCount: 0,
+        maxHops: _settings.hopLimit,
+        visitedNodes: [self.username],
+        groupId: group.groupId,
+        groupName: group.groupName,
+        groupMembers: group.members,
+        senderIp: _localIp,
+        timestamp: group.lastActivityMs,
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
     final tcpBytes = pkt.toJsonBytes();
@@ -5307,29 +5564,32 @@ class WifiMeshEngine extends ChangeNotifier {
       };
     }
 
-    final pkt = MeshPacket(
-      packetId: id,
-      type: MeshPacketType.groupMsg,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
-      receiverId: group.groupId,
-      hopCount: 0,
-      maxHops: _settings.hopLimit,
-      visitedNodes: [self.username],
-      groupId: group.groupId,
-      groupName: group.groupName,
-      groupMembers: group.members,
-      messageKind: kind.name,
-      memberEnvelopes: envelopes,
-      fileSizeBytes: fileSizeBytes,
-      replyToId: replyToId,
-      replyToSender: replyToSender,
-      replyToPreview: replyToPreview,
-      metadataJson: metadataJson,
-      senderIp: _localIp,
-      timestamp: now,
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        packetId: id,
+        type: MeshPacketType.groupMsg,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: self.avatarBase64,
+        receiverId: group.groupId,
+        hopCount: 0,
+        maxHops: _settings.hopLimit,
+        visitedNodes: [self.username],
+        groupId: group.groupId,
+        groupName: group.groupName,
+        groupMembers: group.members,
+        messageKind: kind.name,
+        memberEnvelopes: envelopes,
+        fileSizeBytes: fileSizeBytes,
+        replyToId: replyToId,
+        replyToSender: replyToSender,
+        replyToPreview: replyToPreview,
+        metadataJson: metadataJson,
+        senderIp: _localIp,
+        timestamp: now,
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
 
@@ -5397,21 +5657,24 @@ class WifiMeshEngine extends ChangeNotifier {
       for (final member in members) {
         final norm = member.trim().toLowerCase();
         if (norm.isEmpty || norm == self.username.toLowerCase()) continue;
-        final pkt = MeshPacket(
-          type: type,
-          senderId: self.username,
-          senderName: self.displayName,
-          senderPublicKey: self.publicKeyBase64,
-          receiverId: norm,
-          hopCount: 0,
-          maxHops: _settings.hopLimit,
-          visitedNodes: [self.username],
-          groupId: groupId,
-          ackForPacketId: ackForPacketId,
-          encryptedPayload: encryptedPayload,
-          metadataJson: metadataJson,
-          senderIp: _localIp,
-          timestamp: now,
+        final pkt = await _signPacket(
+          self,
+          MeshPacket(
+            type: type,
+            senderId: self.username,
+            senderName: self.displayName,
+            senderPublicKey: self.publicKeyBase64,
+            receiverId: norm,
+            hopCount: 0,
+            maxHops: _settings.hopLimit,
+            visitedNodes: [self.username],
+            groupId: groupId,
+            ackForPacketId: ackForPacketId,
+            encryptedPayload: encryptedPayload,
+            metadataJson: metadataJson,
+            senderIp: _localIp,
+            timestamp: now,
+          ),
         );
         _router.markPacketSeenLocally(pkt.packetId);
         final bytes = pkt.toJsonBytes();
@@ -5435,20 +5698,23 @@ class WifiMeshEngine extends ChangeNotifier {
 
     final targetPeer = conversationKey.trim().toLowerCase();
     if (targetPeer.isEmpty || targetPeer == self.username.toLowerCase()) return;
-    final pkt = MeshPacket(
-      type: type,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      receiverId: targetPeer,
-      hopCount: 0,
-      maxHops: _settings.hopLimit,
-      visitedNodes: [self.username],
-      ackForPacketId: ackForPacketId,
-      encryptedPayload: encryptedPayload,
-      metadataJson: metadataJson,
-      senderIp: _localIp,
-      timestamp: now,
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        type: type,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        receiverId: targetPeer,
+        hopCount: 0,
+        maxHops: _settings.hopLimit,
+        visitedNodes: [self.username],
+        ackForPacketId: ackForPacketId,
+        encryptedPayload: encryptedPayload,
+        metadataJson: metadataJson,
+        senderIp: _localIp,
+        timestamp: now,
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
     final bytes = pkt.toJsonBytes();
@@ -5773,27 +6039,30 @@ class WifiMeshEngine extends ChangeNotifier {
     await db.upsertStory(story);
     onStoriesUpdated?.call();
 
-    final pkt = MeshPacket(
-      packetId: id,
-      type: MeshPacketType.storyPost,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
-      receiverId: MeshPacket.broadcastTarget,
-      hopCount: 0,
-      maxHops: _settings.hopLimit,
-      visitedNodes: [self.username],
-      encryptedPayload: payloadB64,
-      metadataJson: jsonEncode({
-        'kind': kind,
-        'content': content,
-        'bgColorValue': bgColorValue,
-        'createdAtMs': now,
-        'expiresAtMs': expires,
-      }),
-      senderIp: _localIp,
-      timestamp: now,
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        packetId: id,
+        type: MeshPacketType.storyPost,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: self.avatarBase64,
+        receiverId: MeshPacket.broadcastTarget,
+        hopCount: 0,
+        maxHops: _settings.hopLimit,
+        visitedNodes: [self.username],
+        encryptedPayload: payloadB64,
+        metadataJson: jsonEncode({
+          'kind': kind,
+          'content': content,
+          'bgColorValue': bgColorValue,
+          'createdAtMs': now,
+          'expiresAtMs': expires,
+        }),
+        senderIp: _localIp,
+        timestamp: now,
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
     final bytes = pkt.toJsonBytes();
@@ -6149,16 +6418,19 @@ class WifiMeshEngine extends ChangeNotifier {
           (markDirectAsFriends &&
               route.isDirect &&
               !_removedFriendIds.contains(route.peerId));
+      if (isPeerBlocked(route.peerId)) continue;
       await db.upsertPeer(
         PeerContact(
           ownerUsername: self.username,
           username: route.peerId,
           displayName: route.displayName,
           publicKeyBase64: route.publicKeyBase64,
+          signingPublicKeyBase64: prev?.signingPublicKeyBase64 ?? '',
           avatarBase64: route.avatarBase64.isNotEmpty
               ? route.avatarBase64
               : (prev?.avatarBase64 ?? ''),
           isFriend: shouldFriend,
+          isBlocked: prev?.isBlocked ?? false,
           reachability: route.isDirect
               ? PeerReachability.directWifi
               : PeerReachability.meshRelay,
@@ -6182,6 +6454,7 @@ class WifiMeshEngine extends ChangeNotifier {
     required String username,
     required String displayName,
     required String publicKey,
+    String signingPublicKeyBase64 = '',
     String avatarBase64 = '',
     required PeerReachability reachability,
     required int hopCount,
@@ -6196,6 +6469,7 @@ class WifiMeshEngine extends ChangeNotifier {
     final self = _account;
     if (self == null) return false;
     final normKey = username.trim().toLowerCase();
+    if (isPeerBlocked(normKey)) return false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final prev = await db.getPeer(self.username, username);
     final betterName = (displayName.trim().isNotEmpty &&
@@ -6210,6 +6484,9 @@ class WifiMeshEngine extends ChangeNotifier {
         (markAsFriend && !_removedFriendIds.contains(normKey));
     final resolvedPubKey =
         publicKey.isEmpty ? (prev?.publicKeyBase64 ?? '') : publicKey;
+    final resolvedSigningKey = signingPublicKeyBase64.isEmpty
+        ? (prev?.signingPublicKeyBase64 ?? '')
+        : signingPublicKeyBase64;
     final resolvedAvatar =
         avatarBase64.isNotEmpty ? avatarBase64 : (prev?.avatarBase64 ?? '');
 
@@ -6222,6 +6499,7 @@ class WifiMeshEngine extends ChangeNotifier {
         prev.effectiveBleDeviceId == resolvedBle &&
         prev.isFriend == shouldFriend &&
         prev.publicKeyBase64 == resolvedPubKey &&
+        prev.signingPublicKeyBase64 == resolvedSigningKey &&
         prev.avatarBase64 == resolvedAvatar;
     if (unchanged && nowMs - lastWriteMs < 15000) {
       return false;
@@ -6234,8 +6512,10 @@ class WifiMeshEngine extends ChangeNotifier {
         username: username,
         displayName: betterName,
         publicKeyBase64: resolvedPubKey,
+        signingPublicKeyBase64: resolvedSigningKey,
         avatarBase64: resolvedAvatar,
         isFriend: shouldFriend,
+        isBlocked: prev?.isBlocked ?? false,
         reachability: reachability,
         hopCount: hopCount,
         viaPeerName: viaPeerName ?? prev?.viaPeerName,
@@ -6320,26 +6600,29 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
 
-    final pkt = MeshPacket(
-      type: MeshPacketType.peerGpsSync,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
-      receiverId: MeshPacket.broadcastTarget,
-      hopCount: 0,
-      maxHops: 2,
-      visitedNodes: [self.username],
-      senderIp: _localIp,
-      metadataJson: jsonEncode({
-        'lat': fix.lat,
-        'lng': fix.lng,
-        'accuracy': fix.accuracy,
-        'altitude': fix.altitude,
-        'satellites': fix.satellites,
-        'provider': fix.provider,
-        'timestampMs': fix.timestampMs,
-      }),
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        type: MeshPacketType.peerGpsSync,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: self.avatarBase64,
+        receiverId: MeshPacket.broadcastTarget,
+        hopCount: 0,
+        maxHops: 2,
+        visitedNodes: [self.username],
+        senderIp: _localIp,
+        metadataJson: jsonEncode({
+          'lat': fix.lat,
+          'lng': fix.lng,
+          'accuracy': fix.accuracy,
+          'altitude': fix.altitude,
+          'satellites': fix.satellites,
+          'provider': fix.provider,
+          'timestampMs': fix.timestampMs,
+        }),
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
     final bytes = pkt.toJsonBytes();
@@ -6490,27 +6773,30 @@ class WifiMeshEngine extends ChangeNotifier {
     final acc = fix?.accuracy ?? 0.0;
     final alt = fix?.altitude ?? 0.0;
 
-    final pkt = MeshPacket(
-      type: MeshPacketType.sosAlert,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
-      receiverId: MeshPacket.broadcastTarget,
-      hopCount: 0,
-      maxHops: 5,
-      visitedNodes: [self.username],
-      senderIp: _localIp,
-      timestamp: now,
-      metadataJson: jsonEncode({
-        'alertId': alertId,
-        'lat': lat,
-        'lng': lng,
-        'accuracy': acc,
-        'altitude': alt,
-        'batteryPercent': batteryPercent,
-        'timestampMs': now,
-      }),
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        type: MeshPacketType.sosAlert,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        senderAvatarBase64: self.avatarBase64,
+        receiverId: MeshPacket.broadcastTarget,
+        hopCount: 0,
+        maxHops: 5,
+        visitedNodes: [self.username],
+        senderIp: _localIp,
+        timestamp: now,
+        metadataJson: jsonEncode({
+          'alertId': alertId,
+          'lat': lat,
+          'lng': lng,
+          'accuracy': acc,
+          'altitude': alt,
+          'batteryPercent': batteryPercent,
+          'timestampMs': now,
+        }),
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
     final bytes = pkt.toJsonBytes();
@@ -6556,16 +6842,19 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
 
-    final pkt = MeshPacket(
-      type: MeshPacketType.sosStop,
-      senderId: self.username,
-      senderName: self.displayName,
-      senderPublicKey: self.publicKeyBase64,
-      receiverId: MeshPacket.broadcastTarget,
-      hopCount: 0,
-      maxHops: 5,
-      visitedNodes: [self.username],
-      senderIp: _localIp,
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        type: MeshPacketType.sosStop,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        receiverId: MeshPacket.broadcastTarget,
+        hopCount: 0,
+        maxHops: 5,
+        visitedNodes: [self.username],
+        senderIp: _localIp,
+      ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
     final bytes = pkt.toJsonBytes();

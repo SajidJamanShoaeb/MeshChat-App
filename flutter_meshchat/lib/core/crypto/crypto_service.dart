@@ -61,6 +61,24 @@ Future<EcKeyPairBundle> _isolateGenerateX25519KeyPair(Object? _) async {
   );
 }
 
+Future<EcKeyPairBundle> _isolateGenerateEd25519KeyPair(Object? _) async {
+  final ed = Ed25519();
+  final keyPair = await ed.newKeyPair();
+  final SimplePublicKey publicKey = await keyPair.extractPublicKey();
+  final List<int> privateBytes = await keyPair.extractPrivateKeyBytes();
+
+  final pubBase64 = base64Encode(publicKey.bytes);
+  final privJson = jsonEncode({
+    'kty': 'ed25519',
+    'd': base64Encode(privateBytes),
+    'p': pubBase64,
+  });
+  return EcKeyPairBundle(
+    publicKeyBase64: pubBase64,
+    privateKeyJson: privJson,
+  );
+}
+
 Future<EncryptedPayload> _isolateEncryptForPeer(
   (String plaintext, String senderPrivateKeyJson, String receiverPublicKeyBase64) args,
 ) async {
@@ -242,6 +260,88 @@ class CryptoService {
           .timeout(const Duration(milliseconds: 2500));
     } catch (_) {
       return _isolateGenerateX25519KeyPair(null);
+    }
+  }
+
+  static Future<EcKeyPairBundle> generateSigningKeyPair() async {
+    try {
+      return await Isolate.run(() => _isolateGenerateEd25519KeyPair(null))
+          .timeout(const Duration(milliseconds: 2500));
+    } catch (_) {
+      return _isolateGenerateEd25519KeyPair(null);
+    }
+  }
+
+  static String canonicalPacketSigningPayload({
+    required String packetId,
+    required String typeName,
+    required String senderId,
+    required String senderName,
+    required String receiverId,
+    required String groupId,
+    required int timestamp,
+    required String encryptedPayload,
+    required String ackForPacketId,
+    String? metadataJson,
+  }) {
+    return [
+      'mc-sig-v1',
+      packetId,
+      typeName,
+      senderId.trim().toLowerCase(),
+      senderName.trim(),
+      receiverId.trim().toLowerCase(),
+      groupId.trim(),
+      timestamp.toString(),
+      encryptedPayload,
+      ackForPacketId,
+      metadataJson ?? '',
+    ].join('|');
+  }
+
+  static Future<String> signEd25519({
+    required String payload,
+    required String privateKeyJson,
+  }) async {
+    if (privateKeyJson.isEmpty) return '';
+    try {
+      final map = jsonDecode(privateKeyJson) as Map<String, dynamic>;
+      final privBytes = base64Decode(map['d'] as String);
+      final pubBytes = base64Decode(map['p'] as String);
+      final keyPair = SimpleKeyPairData(
+        privBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+        type: KeyPairType.ed25519,
+      );
+      final signature = await Ed25519().sign(
+        utf8.encode(payload),
+        keyPair: keyPair,
+      );
+      return base64Encode(signature.bytes);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<bool> verifyEd25519({
+    required String payload,
+    required String signatureBase64,
+    required String publicKeyBase64,
+  }) async {
+    if (signatureBase64.isEmpty || publicKeyBase64.isEmpty) return false;
+    try {
+      final sigBytes = base64Decode(signatureBase64);
+      final pubBytes = base64Decode(publicKeyBase64);
+      if (pubBytes.length != 32 || sigBytes.length != 64) return false;
+      return await Ed25519().verify(
+        utf8.encode(payload),
+        signature: Signature(
+          sigBytes,
+          publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+        ),
+      );
+    } catch (_) {
+      return false;
     }
   }
 

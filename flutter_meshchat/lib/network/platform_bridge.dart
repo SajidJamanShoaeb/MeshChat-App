@@ -242,9 +242,107 @@ class PlatformBridge {
     await _safeInvoke(_serviceChannel, 'stopForegroundMesh');
   }
 
+  static Future<bool> isIgnoringBatteryOptimizations() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _serviceChannel
+          .invokeMethod<bool>('isIgnoringBatteryOptimizations')
+          .timeout(const Duration(seconds: 2));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> requestIgnoreBatteryOptimizations() async {
     if (!Platform.isAndroid) return;
     await _safeInvoke(_serviceChannel, 'requestIgnoreBatteryOptimizations');
+  }
+
+  static Future<Map<String, dynamic>> getHealthDiagnostics() async {
+    if (!Platform.isAndroid) {
+      return {
+        'bluetoothSupported': true,
+        'bluetoothEnabled': true,
+        'bluetoothPermOk': true,
+        'wifiEnabled': true,
+        'wifiPermOk': true,
+        'locationEnabled': true,
+        'locationPermOk': true,
+        'notificationPermOk': true,
+        'isIgnoringBatteryOptimizations': true,
+        'foregroundServiceActive': true,
+      };
+    }
+    try {
+      final res = await _serviceChannel
+          .invokeMethod<Map>('getHealthDiagnostics')
+          .timeout(const Duration(seconds: 3));
+      return res?.cast<String, dynamic>() ?? const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  static Future<bool> requestNotificationPermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _serviceChannel
+          .invokeMethod<bool>('requestNotificationPermission')
+          .timeout(const Duration(seconds: 20));
+      if (ok != null) return ok;
+    } catch (_) {}
+    return PermissionService.requestNotificationPermission();
+  }
+
+  static Future<Map<String, dynamic>> shareOfflineAppInstaller() async {
+    if (Platform.isAndroid) {
+      try {
+        final res = await _serviceChannel
+            .invokeMethod<Map>('shareAppApk')
+            .timeout(const Duration(seconds: 15));
+        return res?.cast<String, dynamic>() ??
+            const {'ok': false, 'error': 'Empty response from Android share sheet'};
+      } catch (e) {
+        return {'ok': false, 'error': e.toString()};
+      }
+    }
+
+    // Windows / Linux desktop offline app sharing: reveal/export running executable
+    // or bundle folder so user can transfer it directly over USB, Bluetooth, or MeshChat.
+    try {
+      final exeFile = File(Platform.resolvedExecutable);
+      if (!await exeFile.exists()) {
+        return const {
+          'ok': false,
+          'error': 'Executable path could not be resolved on this desktop.',
+        };
+      }
+      final appDir = exeFile.parent;
+      final sizeBytes = await exeFile.length();
+      if (Platform.isWindows) {
+        await Process.start(
+          'explorer.exe',
+          ['/select,', exeFile.path],
+          mode: ProcessStartMode.detached,
+        );
+      } else if (Platform.isLinux) {
+        await Process.start(
+          'xdg-open',
+          [appDir.path],
+          mode: ProcessStartMode.detached,
+        );
+      }
+      return {
+        'ok': true,
+        'path': appDir.path,
+        'exePath': exeFile.path,
+        'sizeBytes': sizeBytes,
+        'mode': 'desktop_folder_opened',
+      };
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    }
   }
 
   static Future<Map<String, dynamic>> getBatteryTelemetry() async {

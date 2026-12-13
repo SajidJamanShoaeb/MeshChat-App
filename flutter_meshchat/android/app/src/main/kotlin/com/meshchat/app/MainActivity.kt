@@ -93,7 +93,10 @@ import android.os.VibratorManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Surface
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.location.LocationManagerCompat
 import com.google.android.gms.common.api.ResolvableApiException
 import com.google.android.gms.location.LocationRequest
@@ -123,6 +126,7 @@ class MainActivity : FlutterFragmentActivity() {
         private const val REQ_LOCATION_ENABLE = 4801
         private const val REQ_WIFI_ENABLE = 4802
         private const val REQ_BLUETOOTH_ENABLE = 4803
+        private const val REQ_NOTIFICATION_PERM = 4804
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -151,6 +155,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var pendingLocationResult: MethodChannel.Result? = null
     private var pendingWifiResult: MethodChannel.Result? = null
     private var pendingBluetoothResult: MethodChannel.Result? = null
+    private var pendingNotificationResult: MethodChannel.Result? = null
 
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var incomingRingtone: Ringtone? = null
@@ -484,6 +489,18 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     "getBatteryTelemetry" -> {
                         result.success(readBatteryTelemetry())
+                    }
+                    "getHealthDiagnostics" -> {
+                        result.success(collectHealthDiagnostics())
+                    }
+                    "requestNotificationPermission" -> {
+                        requestNotificationPermission(result)
+                    }
+                    "shareAppApk" -> {
+                        Thread {
+                            val res = shareOfflineApk()
+                            mainHandler.post { result.success(res) }
+                        }.start()
                     }
                     "getVideoThumbnail" -> {
                         val path = call.argument<String>("path").orEmpty()
@@ -1584,6 +1601,144 @@ class MainActivity : FlutterFragmentActivity() {
         )
     }
 
+    private fun hasBluetoothPermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
+                PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun hasWifiDiscoveryPermissions(): Boolean {
+        val fineLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val nearbyWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            false
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            nearbyWifi || fineLoc
+        } else {
+            fineLoc
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        val runtimeOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val enabledInSettings = runCatching {
+            NotificationManagerCompat.from(this).areNotificationsEnabled()
+        }.getOrDefault(true)
+        return runtimeOk && enabledInSettings
+    }
+
+    private fun collectHealthDiagnostics(): Map<String, Any> {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val btAdapter = bm?.adapter
+        return mapOf(
+            "bluetoothSupported" to (btAdapter != null),
+            "bluetoothEnabled" to (btAdapter?.isEnabled == true),
+            "bluetoothPermOk" to hasBluetoothPermissions(),
+            "wifiEnabled" to isWifiServiceEnabled(),
+            "wifiPermOk" to hasWifiDiscoveryPermissions(),
+            "locationEnabled" to isLocationServiceEnabled(),
+            "locationPermOk" to hasLocationPermission(),
+            "notificationPermOk" to hasNotificationPermission(),
+            "isIgnoringBatteryOptimizations" to pm.isIgnoringBatteryOptimizations(packageName),
+            "foregroundServiceActive" to MeshRelayService.isRunning
+        )
+    }
+
+    private fun requestNotificationPermission(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingNotificationResult?.success(hasNotificationPermission())
+            pendingNotificationResult = result
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIFICATION_PERM
+            )
+            return
+        }
+        if (!hasNotificationPermission()) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            }
+        }
+        result.success(hasNotificationPermission())
+    }
+
+    private fun shareOfflineApk(): Map<String, Any> {
+        return try {
+            val sourceApk = File(applicationInfo.sourceDir)
+            if (!sourceApk.exists() || !sourceApk.isFile) {
+                return mapOf("ok" to false, "error" to "Installed APK path not accessible.")
+            }
+            val pkgInfo = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+            val ver = pkgInfo?.versionName?.replace(Regex("[^a-zA-Z0-9._-]"), "_") ?: "offline"
+            val shareDir = File(cacheDir, "share").apply { mkdirs() }
+            val destApk = File(shareDir, "MeshChat-$ver.apk")
+            sourceApk.inputStream().use { input ->
+                destApk.outputStream().use { output ->
+                    input.copyTo(output, 32 * 1024)
+                }
+            }
+            val uri = FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                destApk
+            )
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.android.package-archive"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "MeshChat Offline Installer (APK)")
+                putExtra(
+                    Intent.EXTRA_TEXT,
+                    "Install MeshChat for offline Wi-Fi Direct, Bluetooth Mesh & Emergency SOS chat without internet."
+                )
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share MeshChat Offline (APK)").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            mainHandler.post {
+                runCatching { startActivity(chooser) }
+            }
+            mapOf(
+                "ok" to true,
+                "path" to destApk.absolutePath,
+                "sizeBytes" to destApk.length(),
+                "mode" to "android_share_sheet"
+            )
+        } catch (t: Throwable) {
+            mapOf("ok" to false, "error" to (t.message ?: "Failed to prepare APK share"))
+        }
+    }
+
     private fun startAudioTrack(sampleRate: Int) {
         stopRingAndDialTones()
         stopAudioTrack()
@@ -2607,10 +2762,24 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIFICATION_PERM) {
+            val res = pendingNotificationResult
+            pendingNotificationResult = null
+            res?.success(hasNotificationPermission())
+        }
+    }
+
     override fun onDestroy() {
         pendingLocationResult = null
         pendingWifiResult = null
         pendingBluetoothResult = null
+        pendingNotificationResult = null
         stopGpsPolling()
         stopCompassSensor()
         stopVideoCamera()

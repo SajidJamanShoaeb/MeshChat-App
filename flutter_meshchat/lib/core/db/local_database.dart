@@ -24,6 +24,7 @@ class LocalDatabase {
   final Map<String, MeshGroup> _memGroups = {};
   final Map<String, PendingRelayEntry> _memRelayQueue = {};
   final Map<String, MeshStory> _memStories = {};
+  final Map<String, BlockedPeer> _memBlocked = {};
 
   Future<SharedPreferences?> _getPrefs() async {
     if (_prefs != null) return _prefs;
@@ -51,7 +52,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 6,
+        version: 7,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -61,6 +62,8 @@ class LocalDatabase {
               password_salt TEXT NOT NULL,
               public_key TEXT NOT NULL,
               private_key TEXT NOT NULL,
+              signing_public_key TEXT NOT NULL DEFAULT '',
+              signing_private_key TEXT NOT NULL DEFAULT '',
               avatar_base64 TEXT NOT NULL DEFAULT '',
               created_at INTEGER NOT NULL
             )
@@ -72,6 +75,7 @@ class LocalDatabase {
               username TEXT NOT NULL,
               display_name TEXT NOT NULL,
               public_key TEXT NOT NULL DEFAULT '',
+              signing_public_key TEXT NOT NULL DEFAULT '',
               avatar_base64 TEXT NOT NULL DEFAULT '',
               is_friend INTEGER NOT NULL DEFAULT 0,
               reachability TEXT NOT NULL DEFAULT 'offline',
@@ -85,6 +89,7 @@ class LocalDatabase {
               last_seen_ms INTEGER NOT NULL,
               unread_count INTEGER NOT NULL DEFAULT 0,
               is_muted INTEGER NOT NULL DEFAULT 0,
+              is_blocked INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (owner_username, username)
             )
           ''');
@@ -168,6 +173,16 @@ class LocalDatabase {
               viewers_json TEXT NOT NULL DEFAULT '[]',
               created_at_ms INTEGER NOT NULL,
               expires_at_ms INTEGER NOT NULL
+            )
+          ''');
+
+          await db.execute('''
+            CREATE TABLE blocked_peers (
+              owner_username TEXT NOT NULL,
+              blocked_username TEXT NOT NULL,
+              display_name TEXT NOT NULL DEFAULT '',
+              blocked_at_ms INTEGER NOT NULL,
+              PRIMARY KEY (owner_username, blocked_username)
             )
           ''');
           await _createIndexes(db);
@@ -267,6 +282,30 @@ class LocalDatabase {
           }
           if (oldVersion < 6) {
             await _createIndexes(db);
+          }
+          if (oldVersion < 7) {
+            final v7Alters = [
+              "ALTER TABLE local_accounts ADD COLUMN signing_public_key TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE local_accounts ADD COLUMN signing_private_key TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE peers ADD COLUMN signing_public_key TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE peers ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0",
+            ];
+            for (final sql in v7Alters) {
+              try {
+                await db.execute(sql);
+              } catch (_) {}
+            }
+            try {
+              await db.execute('''
+                CREATE TABLE IF NOT EXISTS blocked_peers (
+                  owner_username TEXT NOT NULL,
+                  blocked_username TEXT NOT NULL,
+                  display_name TEXT NOT NULL DEFAULT '',
+                  blocked_at_ms INTEGER NOT NULL,
+                  PRIMARY KEY (owner_username, blocked_username)
+                )
+              ''');
+            } catch (_) {}
           }
         },
       ).timeout(_ioTimeout);
@@ -604,14 +643,59 @@ class LocalDatabase {
   }
 
   Future<void> upsertPeer(PeerContact peer) async {
-    _memPeers['${peer.ownerUsername}:${peer.username}'] = peer;
+    var effectivePeer = peer;
+    final memExisting = _memPeers['${peer.ownerUsername}:${peer.username}'];
+    if (memExisting != null &&
+        ((peer.signingPublicKeyBase64.isEmpty &&
+                memExisting.signingPublicKeyBase64.isNotEmpty) ||
+            (!peer.isBlocked && memExisting.isBlocked))) {
+      effectivePeer = peer.copyWith(
+        signingPublicKeyBase64: peer.signingPublicKeyBase64.isEmpty
+            ? memExisting.signingPublicKeyBase64
+            : peer.signingPublicKeyBase64,
+        isBlocked: peer.isBlocked || memExisting.isBlocked,
+      );
+    }
+    _memPeers['${effectivePeer.ownerUsername}:${effectivePeer.username}'] =
+        effectivePeer;
     final db = await _getSqliteDb();
     if (db != null) {
       try {
+        if (effectivePeer.signingPublicKeyBase64.isEmpty ||
+            !effectivePeer.isBlocked) {
+          final existingRows = await db
+              .query(
+                'peers',
+                columns: ['signing_public_key', 'is_blocked'],
+                where: 'owner_username = ? AND username = ?',
+                whereArgs: [effectivePeer.ownerUsername, effectivePeer.username],
+                limit: 1,
+              )
+              .timeout(_ioTimeout);
+          if (existingRows.isNotEmpty) {
+            final rowKey =
+                (existingRows.first['signing_public_key'] as String?) ?? '';
+            final rowBlocked =
+                ((existingRows.first['is_blocked'] as int?) ?? 0) == 1;
+            if ((effectivePeer.signingPublicKeyBase64.isEmpty &&
+                    rowKey.isNotEmpty) ||
+                (!effectivePeer.isBlocked && rowBlocked)) {
+              effectivePeer = effectivePeer.copyWith(
+                signingPublicKeyBase64:
+                    effectivePeer.signingPublicKeyBase64.isEmpty
+                        ? rowKey
+                        : effectivePeer.signingPublicKeyBase64,
+                isBlocked: effectivePeer.isBlocked || rowBlocked,
+              );
+              _memPeers[
+                  '${effectivePeer.ownerUsername}:${effectivePeer.username}'] = effectivePeer;
+            }
+          }
+        }
         await db
             .insert(
               'peers',
-              peer.toDb(),
+              effectivePeer.toDb(),
               conflictAlgorithm: ConflictAlgorithm.replace,
             )
             .timeout(_ioTimeout);
@@ -621,10 +705,10 @@ class LocalDatabase {
       }
     }
 
-    final existing = await getPeers(peer.ownerUsername);
+    final existing = await getPeers(effectivePeer.ownerUsername);
     final updated = [
-      peer,
-      ...existing.where((p) => p.username != peer.username),
+      effectivePeer,
+      ...existing.where((p) => p.username != effectivePeer.username),
     ];
     final prefs = await _getPrefs();
     if (prefs != null) {
@@ -1561,5 +1645,99 @@ class LocalDatabase {
         break;
       }
     }
+  }
+
+  Future<void> blockPeer({
+    required String ownerUsername,
+    required String blockedUsername,
+    String displayName = '',
+  }) async {
+    final cleanOwner = ownerUsername.trim().toLowerCase();
+    final cleanTarget = blockedUsername.trim().toLowerCase();
+    if (cleanOwner.isEmpty || cleanTarget.isEmpty) return;
+    final entry = BlockedPeer(
+      ownerUsername: cleanOwner,
+      blockedUsername: cleanTarget,
+      displayName: displayName.trim().isNotEmpty ? displayName.trim() : cleanTarget,
+      blockedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _memBlocked['$cleanOwner|$cleanTarget'] = entry;
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .insert(
+              'blocked_peers',
+              entry.toDb(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            )
+            .timeout(_ioTimeout);
+        await db
+            .update(
+              'peers',
+              {'is_blocked': 1, 'is_friend': 0, 'reachability': 'offline'},
+              where: 'owner_username = ? AND username = ?',
+              whereArgs: [ownerUsername, cleanTarget],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<void> unblockPeer({
+    required String ownerUsername,
+    required String blockedUsername,
+  }) async {
+    final cleanOwner = ownerUsername.trim().toLowerCase();
+    final cleanTarget = blockedUsername.trim().toLowerCase();
+    _memBlocked.remove('$cleanOwner|$cleanTarget');
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        await db
+            .delete(
+              'blocked_peers',
+              where: 'owner_username = ? AND blocked_username = ?',
+              whereArgs: [cleanOwner, cleanTarget],
+            )
+            .timeout(_ioTimeout);
+        await db
+            .update(
+              'peers',
+              {'is_blocked': 0},
+              where: 'owner_username = ? AND username = ?',
+              whereArgs: [ownerUsername, cleanTarget],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+  }
+
+  Future<List<BlockedPeer>> getBlockedPeers(String ownerUsername) async {
+    final cleanOwner = ownerUsername.trim().toLowerCase();
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'blocked_peers',
+              where: 'owner_username = ?',
+              whereArgs: [cleanOwner],
+              orderBy: 'blocked_at_ms DESC',
+            )
+            .timeout(_ioTimeout);
+        return rows.map(BlockedPeer.fromDb).toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memBlocked.values
+        .where((e) => e.ownerUsername == cleanOwner)
+        .toList()
+      ..sort((a, b) => b.blockedAtMs.compareTo(a.blockedAtMs));
   }
 }

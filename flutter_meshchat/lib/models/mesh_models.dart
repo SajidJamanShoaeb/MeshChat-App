@@ -59,6 +59,8 @@ class LocalAccount {
   final String passwordSalt;
   final String publicKeyBase64;
   final String privateKeyJson;
+  final String signingPublicKeyBase64;
+  final String signingPrivateKeyJson;
   final String avatarBase64;
   final int createdAt;
 
@@ -69,6 +71,8 @@ class LocalAccount {
     required this.passwordSalt,
     required this.publicKeyBase64,
     required this.privateKeyJson,
+    this.signingPublicKeyBase64 = '',
+    this.signingPrivateKeyJson = '',
     this.avatarBase64 = '',
     required this.createdAt,
   });
@@ -88,6 +92,8 @@ class LocalAccount {
     String? avatarBase64,
     String? passwordHash,
     String? passwordSalt,
+    String? signingPublicKeyBase64,
+    String? signingPrivateKeyJson,
   }) {
     return LocalAccount(
       username: username,
@@ -96,6 +102,10 @@ class LocalAccount {
       passwordSalt: passwordSalt ?? this.passwordSalt,
       publicKeyBase64: publicKeyBase64,
       privateKeyJson: privateKeyJson,
+      signingPublicKeyBase64:
+          signingPublicKeyBase64 ?? this.signingPublicKeyBase64,
+      signingPrivateKeyJson:
+          signingPrivateKeyJson ?? this.signingPrivateKeyJson,
       avatarBase64: avatarBase64 ?? this.avatarBase64,
       createdAt: createdAt,
     );
@@ -108,6 +118,8 @@ class LocalAccount {
         'password_salt': passwordSalt,
         'public_key': publicKeyBase64,
         'private_key': privateKeyJson,
+        'signing_public_key': signingPublicKeyBase64,
+        'signing_private_key': signingPrivateKeyJson,
         'avatar_base64': avatarBase64,
         'created_at': createdAt,
       };
@@ -119,6 +131,8 @@ class LocalAccount {
         passwordSalt: map['password_salt'] as String,
         publicKeyBase64: map['public_key'] as String,
         privateKeyJson: map['private_key'] as String,
+        signingPublicKeyBase64: (map['signing_public_key'] as String?) ?? '',
+        signingPrivateKeyJson: (map['signing_private_key'] as String?) ?? '',
         avatarBase64: (map['avatar_base64'] as String?) ?? '',
         createdAt: map['created_at'] as int,
       );
@@ -129,6 +143,7 @@ class PeerContact {
   final String username;
   final String displayName;
   final String publicKeyBase64;
+  final String signingPublicKeyBase64;
   final String avatarBase64;
   final bool isFriend;
   final PeerReachability reachability;
@@ -142,12 +157,14 @@ class PeerContact {
   final int lastSeenMs;
   final int unreadCount;
   final bool isMuted;
+  final bool isBlocked;
 
   const PeerContact({
     required this.ownerUsername,
     required this.username,
     required this.displayName,
     required this.publicKeyBase64,
+    this.signingPublicKeyBase64 = '',
     this.avatarBase64 = '',
     required this.isFriend,
     required this.reachability,
@@ -161,6 +178,7 @@ class PeerContact {
     required this.lastSeenMs,
     this.unreadCount = 0,
     this.isMuted = false,
+    this.isBlocked = false,
   });
 
   String? get effectiveWifiIp {
@@ -197,6 +215,7 @@ class PeerContact {
   PeerContact copyWith({
     String? displayName,
     String? publicKeyBase64,
+    String? signingPublicKeyBase64,
     String? avatarBase64,
     bool? isFriend,
     PeerReachability? reachability,
@@ -214,6 +233,7 @@ class PeerContact {
     int? lastSeenMs,
     int? unreadCount,
     bool? isMuted,
+    bool? isBlocked,
   }) {
     final nextWifi = clearWifiIp ? null : (wifiIp ?? this.wifiIp);
     final nextLastIp =
@@ -226,6 +246,8 @@ class PeerContact {
       username: username,
       displayName: displayName ?? this.displayName,
       publicKeyBase64: publicKeyBase64 ?? this.publicKeyBase64,
+      signingPublicKeyBase64:
+          signingPublicKeyBase64 ?? this.signingPublicKeyBase64,
       avatarBase64: avatarBase64 ?? this.avatarBase64,
       isFriend: isFriend ?? this.isFriend,
       reachability: reachability ?? this.reachability,
@@ -239,6 +261,7 @@ class PeerContact {
       lastSeenMs: lastSeenMs ?? this.lastSeenMs,
       unreadCount: unreadCount ?? this.unreadCount,
       isMuted: isMuted ?? this.isMuted,
+      isBlocked: isBlocked ?? this.isBlocked,
     );
   }
 
@@ -250,6 +273,7 @@ class PeerContact {
       'username': username,
       'display_name': displayName,
       'public_key': publicKeyBase64,
+      'signing_public_key': signingPublicKeyBase64,
       'avatar_base64': avatarBase64,
       'is_friend': isFriend ? 1 : 0,
       'reachability': reachability.name,
@@ -263,6 +287,7 @@ class PeerContact {
       'last_seen_ms': lastSeenMs,
       'unread_count': unreadCount,
       'is_muted': isMuted ? 1 : 0,
+      'is_blocked': isBlocked ? 1 : 0,
     };
   }
 
@@ -278,6 +303,7 @@ class PeerContact {
       username: map['username'] as String,
       displayName: map['display_name'] as String,
       publicKeyBase64: (map['public_key'] as String?) ?? '',
+      signingPublicKeyBase64: (map['signing_public_key'] as String?) ?? '',
       avatarBase64: (map['avatar_base64'] as String?) ?? '',
       isFriend: (map['is_friend'] as int? ?? 0) == 1,
       reachability: PeerReachability.values.firstWhere(
@@ -294,6 +320,7 @@ class PeerContact {
       lastSeenMs: (map['last_seen_ms'] as int?) ?? 0,
       unreadCount: (map['unread_count'] as int?) ?? 0,
       isMuted: (map['is_muted'] as int? ?? 0) == 1,
+      isBlocked: (map['is_blocked'] as int? ?? 0) == 1,
     );
   }
 }
@@ -799,6 +826,8 @@ class MeshPacket {
   final String? replyToPreview;
   final String? metadataJson;
   final List<RouteAdvertisement> routes;
+  final String senderSigningKey;
+  final String signatureBase64;
   final int timestamp;
 
   MeshPacket({
@@ -833,6 +862,8 @@ class MeshPacket {
     this.replyToPreview,
     this.metadataJson,
     this.routes = const [],
+    this.senderSigningKey = '',
+    this.signatureBase64 = '',
     int? timestamp,
   })  : packetId = packetId ?? const Uuid().v4(),
         timestamp = timestamp ?? DateTime.now().millisecondsSinceEpoch;
@@ -844,6 +875,9 @@ class MeshPacket {
   MeshPacket copyWith({
     int? hopCount,
     List<String>? visitedNodes,
+    String? metadataJson,
+    String? senderSigningKey,
+    String? signatureBase64,
   }) {
     return MeshPacket(
       packetId: packetId,
@@ -875,8 +909,10 @@ class MeshPacket {
       replyToId: replyToId,
       replyToSender: replyToSender,
       replyToPreview: replyToPreview,
-      metadataJson: metadataJson,
+      metadataJson: metadataJson ?? this.metadataJson,
       routes: routes,
+      senderSigningKey: senderSigningKey ?? this.senderSigningKey,
+      signatureBase64: signatureBase64 ?? this.signatureBase64,
       timestamp: timestamp,
     );
   }
@@ -919,6 +955,8 @@ class MeshPacket {
           'replyToPreview': replyToPreview,
         if (metadataJson != null && metadataJson!.isNotEmpty)
           'metadataJson': metadataJson,
+        if (senderSigningKey.isNotEmpty) 'senderSigningKey': senderSigningKey,
+        if (signatureBase64.isNotEmpty) 'signatureBase64': signatureBase64,
         'routes': routes.map((r) => r.toJson()).toList(),
         'timestamp': timestamp,
       };
@@ -989,6 +1027,8 @@ class MeshPacket {
         replyToSender: raw['replyToSender'] as String?,
         replyToPreview: raw['replyToPreview'] as String?,
         metadataJson: raw['metadataJson'] as String?,
+        senderSigningKey: raw['senderSigningKey'] as String? ?? '',
+        signatureBase64: raw['signatureBase64'] as String? ?? '',
         routes: (raw['routes'] as List<dynamic>? ?? const [])
             .whereType<Map<String, dynamic>>()
             .map(RouteAdvertisement.fromJson)
@@ -1610,4 +1650,33 @@ class RadarPeerPin {
     );
   }
 }
+
+class BlockedPeer {
+  final String ownerUsername;
+  final String blockedUsername;
+  final String displayName;
+  final int blockedAtMs;
+
+  const BlockedPeer({
+    required this.ownerUsername,
+    required this.blockedUsername,
+    this.displayName = '',
+    required this.blockedAtMs,
+  });
+
+  Map<String, Object?> toDb() => {
+        'owner_username': ownerUsername,
+        'blocked_username': blockedUsername,
+        'display_name': displayName,
+        'blocked_at_ms': blockedAtMs,
+      };
+
+  factory BlockedPeer.fromDb(Map<String, Object?> map) => BlockedPeer(
+        ownerUsername: map['owner_username'] as String,
+        blockedUsername: map['blocked_username'] as String,
+        displayName: (map['display_name'] as String?) ?? '',
+        blockedAtMs: (map['blocked_at_ms'] as int?) ?? 0,
+      );
+}
+
 

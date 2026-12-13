@@ -1006,6 +1006,43 @@ class _ChatScreenState extends State<ChatScreen> {
       if (confirm == true) {
         await widget.controller.deleteFriendAndChat(peer.username);
       }
+    } else if (action == 'block_user') {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Block User & Ignore Node?'),
+          content: Text(
+            'MeshChat will silently drop all packets, SOS alerts, calls, and discovery beacons from ${peer.displayName} (@${peer.username}). You can unblock them later in Settings.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Block Node'),
+            ),
+          ],
+        ),
+      );
+      if (confirm == true) {
+        final messenger = ScaffoldMessenger.of(context);
+        await widget.controller.blockUser(
+          peer.username,
+          displayName: peer.displayName,
+        );
+        widget.onBack?.call();
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text('Blocked @${peer.username}. Packets will be ignored.'),
+          ),
+        );
+      }
     }
   }
 
@@ -1286,7 +1323,18 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                         ),
                       )
-                    else
+                    else ...[
+                      const PopupMenuItem(
+                        value: 'block_user',
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(Icons.block, color: Colors.orange),
+                          title: Text(
+                            'Block User / Ignore Node',
+                            style: TextStyle(color: Colors.orange),
+                          ),
+                        ),
+                      ),
                       const PopupMenuItem(
                         value: 'delete_friend',
                         child: ListTile(
@@ -1301,6 +1349,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                         ),
                       ),
+                    ],
                   ],
                 ),
               ],
