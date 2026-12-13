@@ -7,6 +7,7 @@ import '../../core/location/offline_location_helper.dart';
 import '../../models/mesh_models.dart';
 import '../../network/platform_bridge.dart';
 import '../../state/app_controller.dart';
+import '../widgets/identity_badge.dart';
 import '../widgets/offline_survival_ai_card.dart';
 import '../widgets/survival_tools_card.dart';
 
@@ -33,8 +34,10 @@ class TacticalRadarScreen extends StatefulWidget {
 class _TacticalRadarScreenState extends State<TacticalRadarScreen>
     with SingleTickerProviderStateMixin {
   static const List<double> _rangeScalesMeters = [100, 500, 1000, 5000];
+  static const int _maxCanvasPins = 50;
 
   late final AnimationController _pulseCtrl;
+  final TextEditingController _rosterSearchCtrl = TextEditingController();
   StreamSubscription<double>? _compassSub;
   double _compassHeading = 0.0;
   double _rangeMeters = 1000.0;
@@ -42,6 +45,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
   bool _controlsExpanded = false;
   int _viewMode = 0;
   String? _selectedPeerUsername;
+  String _rosterQuery = '';
 
   @override
   void initState() {
@@ -103,6 +107,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
   void dispose() {
     _compassSub?.cancel();
     _pulseCtrl.dispose();
+    _rosterSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -140,6 +145,9 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
         OfflineLocationHelper.isValidCoordinate(widget.focusLat, widget.focusLng);
     final double? centerLat = ownGps?.lat ?? (validFocus ? widget.focusLat : null);
     final double? centerLng = ownGps?.lng ?? (validFocus ? widget.focusLng : null);
+
+    // Prioritize pins rendered on the 60fps Canvas (cap at 50 to avoid TextPainter stalls)
+    final painterPins = _prioritizeCanvasPins(pins, centerLat, centerLng);
 
     final bodyContent = Column(
       children: [
@@ -292,7 +300,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
                                 compassHeading: _headingUp ? _compassHeading : 0.0,
                                 deviceHeading: _compassHeading,
                                 rangeMeters: _rangeMeters,
-                                pins: pins,
+                                pins: painterPins,
                                 breadcrumbs: ctrl.breadcrumbs,
                                 selectedUsername: _selectedPeerUsername,
                                 pulseValue: _pulseCtrl.value,
@@ -506,6 +514,43 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
     );
   }
 
+  List<RadarPeerPin> _prioritizeCanvasPins(
+    List<RadarPeerPin> allPins,
+    double? centerLat,
+    double? centerLng,
+  ) {
+    if (allPins.length <= _maxCanvasPins) return allPins;
+    final sorted = List<RadarPeerPin>.from(allPins);
+    sorted.sort((a, b) {
+      int score(RadarPeerPin p) {
+        if (p.username == '_focused_target') return 4;
+        if (p.isSos) return 3;
+        if (p.username == _selectedPeerUsername) return 2;
+        return 1;
+      }
+      final sCmp = score(b).compareTo(score(a));
+      if (sCmp != 0) return sCmp;
+      if (centerLat != null && centerLng != null) {
+        final dA = OfflineLocationHelper.distanceMeters(
+          centerLat,
+          centerLng,
+          a.lat,
+          a.lng,
+        );
+        final dB = OfflineLocationHelper.distanceMeters(
+          centerLat,
+          centerLng,
+          b.lat,
+          b.lng,
+        );
+        final dCmp = dA.compareTo(dB);
+        if (dCmp != 0) return dCmp;
+      }
+      return b.lastSeenMs.compareTo(a.lastSeenMs);
+    });
+    return sorted.take(_maxCanvasPins).toList();
+  }
+
   Widget _buildRadarRoster(
     BuildContext context,
     AppController ctrl,
@@ -530,88 +575,168 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
       );
     }
 
-    return ListView.separated(
-      padding: const EdgeInsets.all(10),
-      itemCount: pins.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 6),
-      itemBuilder: (context, index) {
-        final pin = pins[index];
-        final isSelected = _selectedPeerUsername == pin.username;
-        String distText = '--';
-        String bearingText = '';
-        if (ownGps != null &&
-            OfflineLocationHelper.isValidCoordinate(ownGps.lat, ownGps.lng) &&
-            OfflineLocationHelper.isValidCoordinate(pin.lat, pin.lng)) {
-          final dist = OfflineLocationHelper.distanceMeters(
-            ownGps.lat,
-            ownGps.lng,
-            pin.lat,
-            pin.lng,
-          );
-          final deg = OfflineLocationHelper.initialBearingDegrees(
-            ownGps.lat,
-            ownGps.lng,
-            pin.lat,
-            pin.lng,
-          );
-          distText = OfflineLocationHelper.formatDistance(dist);
-          bearingText =
-              '${deg.round()}° ${OfflineLocationHelper.cardinalDirectionBilingual(deg)}';
-        }
+    final q = _rosterQuery.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? pins
+        : pins
+            .where(
+              (p) =>
+                  p.displayName.toLowerCase().contains(q) ||
+                  p.username.toLowerCase().contains(q) ||
+                  p.shortTag.toLowerCase().contains(q) ||
+                  '#${p.shortTag.toLowerCase()}'.contains(q),
+            )
+            .toList();
 
-        return Card(
-          color: pin.isSos
-              ? theme.colorScheme.errorContainer
-              : isSelected
-                  ? theme.colorScheme.primaryContainer.withValues(alpha: 0.5)
-                  : null,
-          child: ListTile(
-            dense: true,
-            onTap: () => setState(() {
-              _selectedPeerUsername =
-                  isSelected ? null : pin.username;
-            }),
-            leading: CircleAvatar(
-              backgroundColor: pin.isSos
-                  ? theme.colorScheme.error
-                  : pin.username == '_focused_target'
-                      ? Colors.amber.shade700
-                      : theme.colorScheme.primary,
-              foregroundColor: Colors.white,
-              child: Icon(
-                pin.isSos
-                    ? Icons.sos
-                    : pin.username == '_focused_target'
-                        ? Icons.flag
-                        : Icons.person_pin_circle,
-                size: 20,
-              ),
-            ),
-            title: Text(
-              pin.isSos ? 'SOS • ${pin.displayName}' : pin.displayName,
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                color: pin.isSos ? theme.colorScheme.onErrorContainer : null,
-              ),
-            ),
-            subtitle: Text(
-              '$distText${bearingText.isNotEmpty ? " • $bearingText" : ""}'
-              ' • ${OfflineLocationHelper.formatAge(pin.lastSeenMs)}'
-              '${pin.batteryPercent != null ? " • 🔋${pin.batteryPercent}%" : ""}'
-              '${pin.hopCount > 1 ? " • ${pin.hopCount} hops" : ""}',
-            ),
-            trailing: IconButton(
-              tooltip: 'Open Coordinates',
-              icon: const Icon(Icons.navigation_outlined, size: 18),
-              onPressed: () => PlatformBridge.openMapLocation(
-                lat: pin.lat,
-                lng: pin.lng,
-                label: pin.displayName,
+    return Column(
+      children: [
+        if (pins.length > 8 || q.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 2),
+            child: TextField(
+              controller: _rosterSearchCtrl,
+              onChanged: (v) => setState(() => _rosterQuery = v),
+              decoration: InputDecoration(
+                hintText: 'Filter ${pins.length} radar nodes (name, #tag)...',
+                isDense: true,
+                prefixIcon: const Icon(Icons.search, size: 18),
+                suffixIcon: _rosterQuery.isNotEmpty
+                    ? IconButton(
+                        tooltip: 'Clear filter',
+                        icon: const Icon(Icons.close, size: 16),
+                        onPressed: () {
+                          _rosterSearchCtrl.clear();
+                          setState(() => _rosterQuery = '');
+                        },
+                      )
+                    : null,
               ),
             ),
           ),
-        );
-      },
+        if (pins.length > _maxCanvasPins)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Radar scope showing top $_maxCanvasPins priority/nearest nodes out of ${pins.length}.',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+        Expanded(
+          child: filtered.isEmpty
+              ? Center(
+                  child: Text(
+                    'No radar nodes match "$q".',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.all(10),
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 6),
+                  itemBuilder: (context, index) {
+                    final pin = filtered[index];
+                    final isSelected = _selectedPeerUsername == pin.username;
+                    final isFocusMarker = pin.username == '_focused_target';
+                    String distText = '--';
+                    String bearingText = '';
+                    if (ownGps != null &&
+                        OfflineLocationHelper.isValidCoordinate(
+                            ownGps.lat, ownGps.lng) &&
+                        OfflineLocationHelper.isValidCoordinate(
+                            pin.lat, pin.lng)) {
+                      final dist = OfflineLocationHelper.distanceMeters(
+                        ownGps.lat,
+                        ownGps.lng,
+                        pin.lat,
+                        pin.lng,
+                      );
+                      final deg = OfflineLocationHelper.initialBearingDegrees(
+                        ownGps.lat,
+                        ownGps.lng,
+                        pin.lat,
+                        pin.lng,
+                      );
+                      distText = OfflineLocationHelper.formatDistance(dist);
+                      bearingText =
+                          '${deg.round()}° ${OfflineLocationHelper.cardinalDirectionBilingual(deg)}';
+                    }
+
+                    return Card(
+                      color: pin.isSos
+                          ? theme.colorScheme.errorContainer
+                          : isSelected
+                              ? theme.colorScheme.primaryContainer
+                                  .withValues(alpha: 0.5)
+                              : null,
+                      child: ListTile(
+                        dense: true,
+                        onTap: () => setState(() {
+                          _selectedPeerUsername =
+                              isSelected ? null : pin.username;
+                        }),
+                        leading: CircleAvatar(
+                          backgroundColor: pin.isSos
+                              ? theme.colorScheme.error
+                              : isFocusMarker
+                                  ? Colors.amber.shade700
+                                  : theme.colorScheme.primary,
+                          foregroundColor: Colors.white,
+                          child: Icon(
+                            pin.isSos
+                                ? Icons.sos
+                                : isFocusMarker
+                                    ? Icons.flag
+                                    : Icons.person_pin_circle,
+                            size: 20,
+                          ),
+                        ),
+                        title: isFocusMarker
+                            ? Text(
+                                pin.displayName,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              )
+                            : PeerIdentityTitle(
+                                displayName: pin.isSos
+                                    ? 'SOS • ${pin.displayName}'
+                                    : pin.displayName,
+                                shortTag: pin.shortTag,
+                                isVerified: ctrl.isVerifiedPeer(pin.username),
+                                compactBadge: true,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: pin.isSos
+                                      ? theme.colorScheme.onErrorContainer
+                                      : null,
+                                ),
+                              ),
+                        subtitle: Text(
+                          '$distText${bearingText.isNotEmpty ? " • $bearingText" : ""}'
+                          ' • ${OfflineLocationHelper.formatAge(pin.lastSeenMs)}'
+                          '${pin.batteryPercent != null ? " • 🔋${pin.batteryPercent}%" : ""}'
+                          '${pin.hopCount > 1 ? " • ${pin.hopCount} hops" : ""}',
+                        ),
+                        trailing: IconButton(
+                          tooltip: 'Open Coordinates',
+                          icon: const Icon(Icons.navigation_outlined, size: 18),
+                          onPressed: () => PlatformBridge.openMapLocation(
+                            lat: pin.lat,
+                            lng: pin.lng,
+                            label: pin.displayName,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }
@@ -852,9 +977,11 @@ class _TacticalRadarPainter extends CustomPainter {
               ),
             )
           : '';
+      final shortTagLabel =
+          pin.username == '_focused_target' ? '' : ' #${pin.shortTag}';
       final tag = pin.isSos
-          ? 'SOS ${pin.displayName} ($dist)'
-          : '${pin.displayName}${dist.isNotEmpty ? " ($dist)" : ""}';
+          ? 'SOS ${pin.displayName}$shortTagLabel ($dist)'
+          : '${pin.displayName}$shortTagLabel${dist.isNotEmpty ? " ($dist)" : ""}';
       _drawText(
         canvas,
         tag,

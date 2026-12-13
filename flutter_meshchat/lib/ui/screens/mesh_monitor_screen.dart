@@ -1,179 +1,325 @@
 import 'package:flutter/material.dart';
+import '../../network/wifi_mesh_engine.dart';
 import '../../state/app_controller.dart';
+import '../widgets/identity_badge.dart';
 import '../widgets/user_avatar.dart';
 import 'qr_friend_screen.dart';
 
-class MeshMonitorScreen extends StatelessWidget {
+class MeshMonitorScreen extends StatefulWidget {
   final AppController controller;
   const MeshMonitorScreen({super.key, required this.controller});
 
   @override
+  State<MeshMonitorScreen> createState() => _MeshMonitorScreenState();
+}
+
+class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
+  final TextEditingController _filterCtrl = TextEditingController();
+  String _filterQuery = '';
+
+  @override
+  void dispose() {
+    _filterCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     final theme = Theme.of(context);
     final engine = controller.meshEngine;
-    final discovered = engine.discoveredPeers;
-    final routes = engine.activeRoutes;
+    final allDiscovered = engine.discoveredPeers;
+    final allRoutes = engine.activeRoutes;
+    final q = _filterQuery.trim().toLowerCase();
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
+    final discovered = q.isEmpty
+        ? allDiscovered
+        : allDiscovered
+            .where(
+              (d) =>
+                  d.displayName.toLowerCase().contains(q) ||
+                  d.username.toLowerCase().contains(q) ||
+                  d.shortTag.toLowerCase().contains(q) ||
+                  '#${d.shortTag.toLowerCase()}'.contains(q),
+            )
+            .toList();
+
+    final routes = q.isEmpty
+        ? allRoutes
+        : allRoutes
+            .where(
+              (r) =>
+                  r.displayName.toLowerCase().contains(q) ||
+                  r.peerId.toLowerCase().contains(q) ||
+                  r.shortTag.toLowerCase().contains(q) ||
+                  '#${r.shortTag.toLowerCase()}'.contains(q),
+            )
+            .toList();
+
+    final events = engine.recentEvents.take(30).toList();
+
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+          sliver: SliverToBoxAdapter(
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    Icon(
-                      engine.isRunning ? Icons.hub : Icons.hub_outlined,
-                      color: theme.colorScheme.primary,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        engine.statusBanner,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              engine.isRunning ? Icons.hub : Icons.hub_outlined,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                engine.statusBanner,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            Switch(
+                              value: controller.settings.meshEnabled,
+                              onChanged: (v) => controller.updateSettings(
+                                controller.settings.copyWith(meshEnabled: v),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            FilledButton.tonalIcon(
+                              onPressed: controller.scanMeshNow,
+                              icon: const Icon(Icons.radar),
+                              label: const Text('Scan'),
+                            ),
+                            const SizedBox(width: 6),
+                            IconButton.filledTonal(
+                              tooltip: 'My QR & Scan Friend',
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) =>
+                                        QrFriendScreen(controller: controller),
+                                  ),
+                                );
+                              },
+                              icon: const Icon(Icons.qr_code_scanner),
+                            ),
+                          ],
                         ),
-                      ),
+                        const SizedBox(height: 10),
+                        Text(
+                          'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
+                          'Routes: ${allRoutes.length}  •  '
+                          'Packets Relayed: ${engine.packetsRelayed}\n'
+                          'BLE PHY: ${engine.blePhyLabel}'
+                          '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}'
+                          '${engine.isWifiGroupOwner ? "  •  Wi-Fi Direct Group Owner" : ""}\n'
+                          'Cluster Clients: ${engine.connectedWifiClusterClientCount}/${WifiMeshEngine.maxClusterClients}'
+                          '${engine.isWifiClusterFull ? " (FULL • Secondary Bridge Active)" : ""}  •  '
+                          'Bridge: ${engine.clusterBridgeModeLabel}\n'
+                          'Presence Interval: ${engine.adaptivePresenceIntervalSec}s  •  '
+                          'Seen LRU: ${engine.seenPacketCacheSize}/${engine.seenPacketCacheCapacity}',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
                     ),
-                    Switch(
-                      value: controller.settings.meshEnabled,
-                      onChanged: (v) => controller.updateSettings(
-                        controller.settings.copyWith(meshEnabled: v),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    FilledButton.tonalIcon(
-                      onPressed: controller.scanMeshNow,
-                      icon: const Icon(Icons.radar),
-                      label: const Text('Scan'),
-                    ),
-                    const SizedBox(width: 6),
-                    IconButton.filledTonal(
-                      tooltip: 'My QR & Scan Friend',
-                      onPressed: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) =>
-                                QrFriendScreen(controller: controller),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.qr_code_scanner),
-                    ),
-                  ],
+                  ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _filterCtrl,
+                  onChanged: (v) => setState(() => _filterQuery = v),
+                  decoration: InputDecoration(
+                    hintText: 'Filter crowd nodes & routes (name, @id, #tag)...',
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: _filterQuery.isNotEmpty
+                        ? IconButton(
+                            tooltip: 'Clear filter',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _filterCtrl.clear();
+                              setState(() => _filterQuery = '');
+                            },
+                          )
+                        : null,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
                 Text(
-                  'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
-                  'Routes: ${routes.length}  •  '
-                  'Packets Relayed: ${engine.packetsRelayed}\n'
-                  'BLE PHY: ${engine.blePhyLabel}'
-                  '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}'
-                  '${engine.isWifiGroupOwner ? "  •  Wi-Fi Direct Group Owner" : ""}',
-                  style: theme.textTheme.bodySmall,
+                  'Discovered Nodes (${discovered.length}) — Unified Wi-Fi & BLE',
+                  style: theme.textTheme.titleSmall,
                 ),
+                const SizedBox(height: 8),
               ],
             ),
           ),
         ),
-        const SizedBox(height: 14),
-        Text('Discovered Nodes (Unified Wi-Fi & BLE)', style: theme.textTheme.titleSmall),
-        const SizedBox(height: 8),
         if (discovered.isEmpty)
-          const Card(
-            child: ListTile(
-              leading: Icon(Icons.wifi_find),
-              title: Text('Scanning BLE GATT, DNS-SD, mDNS & Hotspot UDP...'),
-            ),
-          )
-        else
-          ...discovered.map(
-            (d) => Card(
-              child: ListTile(
-                onTap: () => engine.connectToDiscoveredPeer(
-                  d.preferredAddress,
-                  port: d.tcpPort,
-                  username: d.username,
-                  force: true,
-                ),
-                leading: UserAvatar(
-                  displayName: d.displayName,
-                  avatarBase64: d.avatarBase64,
-                  isOnline: true,
-                  showStatusDot: true,
-                ),
-                title: Text('${d.displayName} (@${d.username})'),
-                subtitle: Text('${d.transportBadge} • ${d.detailSubtitle}'),
-                trailing: FilledButton.tonal(
-                  onPressed: () => engine.connectToDiscoveredPeer(
-                    d.preferredAddress,
-                    port: d.tcpPort,
-                    username: d.username,
-                    force: true,
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            sliver: SliverToBoxAdapter(
+              child: Card(
+                child: ListTile(
+                  leading: const Icon(Icons.wifi_find),
+                  title: Text(
+                    q.isNotEmpty
+                        ? 'No discovered nodes match "$q".'
+                        : 'Scanning BLE GATT, DNS-SD, mDNS & Hotspot UDP...',
                   ),
-                  child: const Text('Connect'),
                 ),
               ),
             ),
-          ),
-        const SizedBox(height: 14),
-        Text('Meshtastic Multi-Hop Routing Table', style: theme.textTheme.titleSmall),
-        const SizedBox(height: 8),
-        if (routes.isEmpty)
-          const Card(
-            child: ListTile(
-              leading: Icon(Icons.route),
-              title: Text('No active mesh routes yet'),
-            ),
           )
         else
-          ...routes.map(
-            (r) => Card(
-              child: ListTile(
-                leading: UserAvatar(
-                  displayName: r.displayName,
-                  avatarBase64: r.avatarBase64,
-                  isOnline: true,
-                ),
-                title: Text('${r.displayName} (@${r.peerId})'),
-                subtitle: Text(
-                  r.isDirect
-                      ? 'Direct Link • 1 hop'
-                      : 'Mesh Relay via ${r.viaNodeName ?? "node"} • ${r.hopCount} hops',
-                ),
-              ),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            sliver: SliverList.builder(
+              itemCount: discovered.length,
+              itemBuilder: (context, index) {
+                final d = discovered[index];
+                final isVerified = controller.isVerifiedPeer(d.username);
+                return Card(
+                  child: ListTile(
+                    onTap: () => engine.connectToDiscoveredPeer(
+                      d.preferredAddress,
+                      port: d.tcpPort,
+                      username: d.username,
+                      force: true,
+                    ),
+                    leading: UserAvatar(
+                      displayName: d.displayName,
+                      avatarBase64: d.avatarBase64,
+                      isOnline: true,
+                      showStatusDot: true,
+                    ),
+                    title: PeerIdentityTitle(
+                      displayName: d.displayName,
+                      shortTag: d.shortTag,
+                      isVerified: isVerified,
+                      compactBadge: true,
+                    ),
+                    subtitle: Text(
+                      '@${d.username} • ${d.transportBadge} • ${d.detailSubtitle}',
+                    ),
+                    trailing: FilledButton.tonal(
+                      onPressed: () => engine.connectToDiscoveredPeer(
+                        d.preferredAddress,
+                        port: d.tcpPort,
+                        username: d.username,
+                        force: true,
+                      ),
+                      child: const Text('Connect'),
+                    ),
+                  ),
+                );
+              },
             ),
           ),
-        const SizedBox(height: 14),
-        Text('Live Mesh Telemetry Feed', style: theme.textTheme.titleSmall),
-        const SizedBox(height: 8),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: engine.recentEvents.isEmpty
-                ? const Text('No events recorded yet.')
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: engine.recentEvents
-                        .take(25)
-                        .map(
-                          (e) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2),
-                            child: Text(
-                              e,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                fontFamily: 'monospace',
-                              ),
-                            ),
-                          ),
-                        )
-                        .toList(),
-                  ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+          sliver: SliverToBoxAdapter(
+            child: Text(
+              'Meshtastic Multi-Hop Routing Table (${routes.length})',
+              style: theme.textTheme.titleSmall,
+            ),
           ),
         ),
+        if (routes.isEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            sliver: SliverToBoxAdapter(
+              child: Card(
+                child: ListTile(
+                  leading: const Icon(Icons.route),
+                  title: Text(
+                    q.isNotEmpty
+                        ? 'No mesh routes match "$q".'
+                        : 'No active mesh routes yet',
+                  ),
+                ),
+              ),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            sliver: SliverList.builder(
+              itemCount: routes.length,
+              itemBuilder: (context, index) {
+                final r = routes[index];
+                final isVerified = controller.isVerifiedPeer(r.peerId);
+                return Card(
+                  child: ListTile(
+                    leading: UserAvatar(
+                      displayName: r.displayName,
+                      avatarBase64: r.avatarBase64,
+                      isOnline: true,
+                    ),
+                    title: PeerIdentityTitle(
+                      displayName: r.displayName,
+                      shortTag: r.shortTag,
+                      isVerified: isVerified,
+                      compactBadge: true,
+                    ),
+                    subtitle: Text(
+                      r.isDirect
+                          ? '@${r.peerId} • Direct Link • 1 hop'
+                          : '@${r.peerId} • Mesh Relay via ${r.viaNodeName ?? "node"} • ${r.hopCount} hops',
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+          sliver: SliverToBoxAdapter(
+            child: Text(
+              'Live Mesh Telemetry Feed',
+              style: theme.textTheme.titleSmall,
+            ),
+          ),
+        ),
+        if (events.isEmpty)
+          const SliverPadding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 24),
+            sliver: SliverToBoxAdapter(
+              child: Card(
+                child: Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Text('No events recorded yet.'),
+                ),
+              ),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+            sliver: SliverList.builder(
+              itemCount: events.length,
+              itemBuilder: (context, index) => Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 8),
+                child: Text(
+                  events[index],
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }

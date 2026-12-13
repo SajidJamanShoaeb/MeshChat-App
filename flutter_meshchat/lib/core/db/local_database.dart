@@ -51,7 +51,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 5,
+        version: 6,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -170,6 +170,7 @@ class LocalDatabase {
               expires_at_ms INTEGER NOT NULL
             )
           ''');
+          await _createIndexes(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -264,12 +265,35 @@ class LocalDatabase {
               ''');
             } catch (_) {}
           }
+          if (oldVersion < 6) {
+            await _createIndexes(db);
+          }
         },
       ).timeout(_ioTimeout);
       return _db;
     } catch (_) {
       _sqliteUnavailable = true;
       return null;
+    }
+  }
+
+  Future<void> _createIndexes(DatabaseExecutor db) async {
+    const indexStmts = [
+      'CREATE INDEX IF NOT EXISTS idx_peers_owner_friend_seen ON peers (owner_username, is_friend DESC, last_seen_ms DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_peers_owner_name ON peers (owner_username, display_name COLLATE NOCASE)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_owner_peer_ts ON messages (owner_username, peer_username, timestamp DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_groups_owner_activity ON groups (owner_username, last_activity_ms DESC)',
+    ];
+    for (final sql in indexStmts) {
+      try {
+        await db.execute(sql);
+      } catch (_) {}
+    }
+  }
+
+  void _trimMemMessages() {
+    if (_memMessages.length > 400) {
+      _memMessages.removeRange(0, _memMessages.length - 400);
     }
   }
 
@@ -421,6 +445,136 @@ class LocalDatabase {
     return _memPeers.values
         .where((p) => p.ownerUsername == ownerUsername)
         .toList();
+  }
+
+  Future<List<PeerContact>> getPeersPage(
+    String ownerUsername, {
+    int limit = 50,
+    int offset = 0,
+    bool? friendsOnly,
+    String searchQuery = '',
+  }) async {
+    final cleanQ = searchQuery.trim().toLowerCase();
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final whereBuf = StringBuffer('owner_username = ?');
+        final args = <Object?>[ownerUsername];
+        if (friendsOnly != null) {
+          whereBuf.write(' AND is_friend = ?');
+          args.add(friendsOnly ? 1 : 0);
+        }
+        if (cleanQ.isNotEmpty) {
+          whereBuf.write(
+            ' AND (LOWER(display_name) LIKE ? OR LOWER(username) LIKE ?)',
+          );
+          final like = '%$cleanQ%';
+          args..add(like)..add(like);
+        }
+        final rows = await db
+            .query(
+              'peers',
+              where: whereBuf.toString(),
+              whereArgs: args,
+              orderBy: 'is_friend DESC, last_seen_ms DESC',
+              limit: limit,
+              offset: offset,
+            )
+            .timeout(_ioTimeout);
+        return rows.map(PeerContact.fromDb).toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+
+    final all = (await getPeers(ownerUsername)).where((p) {
+      if (friendsOnly != null && p.isFriend != friendsOnly) return false;
+      if (cleanQ.isNotEmpty &&
+          !p.displayName.toLowerCase().contains(cleanQ) &&
+          !p.username.toLowerCase().contains(cleanQ) &&
+          !p.shortTag.toLowerCase().contains(cleanQ)) {
+        return false;
+      }
+      return true;
+    }).toList();
+    if (offset >= all.length) return const [];
+    final end = (offset + limit) > all.length ? all.length : (offset + limit);
+    return all.sublist(offset, end);
+  }
+
+  Future<int> getPeersCount(
+    String ownerUsername, {
+    bool? friendsOnly,
+    String searchQuery = '',
+  }) async {
+    final cleanQ = searchQuery.trim().toLowerCase();
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final whereBuf = StringBuffer('WHERE owner_username = ?');
+        final args = <Object?>[ownerUsername];
+        if (friendsOnly != null) {
+          whereBuf.write(' AND is_friend = ?');
+          args.add(friendsOnly ? 1 : 0);
+        }
+        if (cleanQ.isNotEmpty) {
+          whereBuf.write(
+            ' AND (LOWER(display_name) LIKE ? OR LOWER(username) LIKE ?)',
+          );
+          final like = '%$cleanQ%';
+          args..add(like)..add(like);
+        }
+        final rows = await db
+            .rawQuery(
+              'SELECT COUNT(*) AS cnt FROM peers $whereBuf',
+              args,
+            )
+            .timeout(_ioTimeout);
+        if (rows.isNotEmpty) {
+          return (rows.first['cnt'] as num?)?.toInt() ?? 0;
+        }
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return (await getPeersPage(
+      ownerUsername,
+      limit: 100000,
+      offset: 0,
+      friendsOnly: friendsOnly,
+      searchQuery: cleanQ,
+    ))
+        .length;
+  }
+
+  Future<int> pruneStaleCrowdPeers(
+    String ownerUsername, {
+    int olderThanMs = 24 * 60 * 60 * 1000,
+  }) async {
+    final cutoff = DateTime.now().millisecondsSinceEpoch - olderThanMs;
+    _memPeers.removeWhere(
+      (_, p) =>
+          p.ownerUsername == ownerUsername &&
+          !p.isFriend &&
+          p.reachability == PeerReachability.offline &&
+          p.lastSeenMs < cutoff,
+    );
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        return await db
+            .delete(
+              'peers',
+              where:
+                  "owner_username = ? AND is_friend = 0 AND reachability = 'offline' AND last_seen_ms < ?",
+              whereArgs: [ownerUsername, cutoff],
+            )
+            .timeout(_ioTimeout);
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return 0;
   }
 
   Future<PeerContact?> getPeer(String ownerUsername, String username) async {
@@ -603,6 +757,106 @@ class LocalDatabase {
         .toList();
   }
 
+  Future<List<ChatMessage>> getMessagesPage(
+    String ownerUsername,
+    String peerUsername, {
+    int limit = 80,
+    int offset = 0,
+  }) async {
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'messages',
+              where: 'owner_username = ? AND peer_username = ?',
+              whereArgs: [ownerUsername, peerUsername],
+              orderBy: 'timestamp DESC',
+              limit: limit,
+              offset: offset,
+            )
+            .timeout(_ioTimeout);
+        return rows.map(ChatMessage.fromDb).toList().reversed.toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    final all = _memMessages
+        .where(
+          (m) =>
+              m.ownerUsername == ownerUsername && m.peerUsername == peerUsername,
+        )
+        .toList()
+      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final end = (all.length - offset).clamp(0, all.length);
+    final start = (end - limit).clamp(0, end);
+    return all.sublist(start, end);
+  }
+
+  Future<int> getMessagesCount(
+    String ownerUsername,
+    String peerUsername,
+  ) async {
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .rawQuery(
+              'SELECT COUNT(*) AS cnt FROM messages WHERE owner_username = ? AND peer_username = ?',
+              [ownerUsername, peerUsername],
+            )
+            .timeout(_ioTimeout);
+        if (rows.isNotEmpty) {
+          return (rows.first['cnt'] as num?)?.toInt() ?? 0;
+        }
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memMessages
+        .where(
+          (m) =>
+              m.ownerUsername == ownerUsername && m.peerUsername == peerUsername,
+        )
+        .length;
+  }
+
+  Future<List<ChatMessage>> searchMessages(
+    String ownerUsername,
+    String peerUsername,
+    String query, {
+    int limit = 100,
+  }) async {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'messages',
+              where:
+                  'owner_username = ? AND peer_username = ? AND LOWER(content) LIKE ?',
+              whereArgs: [ownerUsername, peerUsername, '%$q%'],
+              orderBy: 'timestamp ASC',
+              limit: limit,
+            )
+            .timeout(_ioTimeout);
+        return rows.map(ChatMessage.fromDb).toList();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memMessages
+        .where(
+          (m) =>
+              m.ownerUsername == ownerUsername &&
+              m.peerUsername == peerUsername &&
+              m.content.toLowerCase().contains(q),
+        )
+        .toList();
+  }
+
   Future<List<ChatMessage>> getPendingMessagesForPeer(
     String ownerUsername,
     String peerUsername,
@@ -642,6 +896,7 @@ class LocalDatabase {
   Future<void> insertMessage(ChatMessage msg) async {
     if (!_memMessages.any((m) => m.id == msg.id)) {
       _memMessages.add(msg);
+      _trimMemMessages();
     }
     final db = await _getSqliteDb();
     if (db != null) {

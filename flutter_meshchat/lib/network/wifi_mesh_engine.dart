@@ -91,6 +91,7 @@ class WifiMeshEngine extends ChangeNotifier {
   static const int voiceUdpPort = VoiceCallEngine.defaultVoiceUdpPort; // 45455
   static const String multicastGroup = '239.255.77.77';
   static const String mdnsServiceType = '_meshchat._tcp';
+  static const int maxClusterClients = 8;
 
   final LocalDatabase db;
   final VoiceCallEngine voiceCallEngine;
@@ -106,6 +107,10 @@ class WifiMeshEngine extends ChangeNotifier {
   Timer? _heartbeatTimer;
   Timer? _autoReconnectTimer;
   int _beaconTickCount = 0;
+  int _lastPresenceBroadcastMs = 0;
+  int _lastUdpPresenceBroadcastMs = 0;
+  int _lastCrowdPruneMs = 0;
+  int _reconnectCursor = 0;
   String? _lastMdnsIp;
   String _localDeviceId = '';
   String? _activeWifiGroupOwnerUsername;
@@ -117,6 +122,8 @@ class WifiMeshEngine extends ChangeNotifier {
   bool _wifiAwareActive = false;
   String _blePhyLabel = 'Standard BLE';
   final Map<String, String> _peerElectionIds = {};
+  final Map<String, int> _fullClusterGoExpiryMs = {};
+  final Map<String, int> _lastPeerDbWriteMs = {};
 
   final Map<String, _SocketSession> _activeSockets = {};
 
@@ -191,6 +198,42 @@ class WifiMeshEngine extends ChangeNotifier {
   GpsFix? get latestOwnGps => _latestOwnGps;
   GpsFix? get relayedPhoneGps => _relayedPhoneGps;
   bool get isSelfSosActive => _isSelfSosActive;
+  int get activeMeshPeerCount =>
+      math.max(_discoveredPeers.length, _router.allRoutes.length);
+  int get adaptivePresenceIntervalSec {
+    final n = activeMeshPeerCount;
+    if (n <= 10) return 5;
+    if (n <= 30) return 10;
+    if (n <= 100) return 18;
+    if (n <= 300) return 24;
+    return 30;
+  }
+  int get adaptivePeerExpirySec =>
+      activeMeshPeerCount > 30 ? (adaptivePresenceIntervalSec * 2 + 12) : 14;
+  int get seenPacketCacheSize => _router.seenCacheSize;
+  int get seenPacketCacheCapacity => _router.seenCacheCapacity;
+  bool get isWifiClusterHost =>
+      _isWifiGroupOwner ||
+      _localIp == '10.42.0.1' ||
+      _localIp == '192.168.43.1' ||
+      _localIp == '192.168.49.1';
+  int get connectedWifiClusterClientCount {
+    if (!isWifiClusterHost) return 0;
+    return _activeSockets.values
+        .where((s) => !s.closed && s.remoteIp.isNotEmpty)
+        .map((s) => s.remoteIp)
+        .toSet()
+        .length;
+  }
+  bool get isWifiClusterFull =>
+      isWifiClusterHost && connectedWifiClusterClientCount >= maxClusterClients;
+  String get clusterBridgeModeLabel {
+    if (_wifiAwareActive && _bleService.hasOpenBleOnlyLink) {
+      return 'BLE + Wi-Fi Aware Bridge';
+    }
+    if (_wifiAwareActive) return 'Wi-Fi Aware NAN Bridge';
+    return 'BLE GATT / Coded PHY Bridge';
+  }
   List<RadarPeerPin> get radarPeerPins =>
       _radarPeerPins.values.toList()
         ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
@@ -199,8 +242,9 @@ class WifiMeshEngine extends ChangeNotifier {
         ..sort((a, b) => b.timestampMs.compareTo(a.timestampMs));
   List<DiscoveredServicePeer> get discoveredPeers {
     final now = DateTime.now();
+    final expiry = adaptivePeerExpirySec;
     return _discoveredPeers.values
-        .where((p) => p.isOnline && now.difference(p.lastSeen).inSeconds <= 12)
+        .where((p) => p.isOnline && now.difference(p.lastSeen).inSeconds <= expiry)
         .toList()
       ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
   }
@@ -358,7 +402,13 @@ class WifiMeshEngine extends ChangeNotifier {
     _beaconTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
       _beaconTickCount++;
       await _ensurePersistentListenersAlive();
-      await _sendUdpPresenceBeacon();
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final udpIntervalMs =
+          activeMeshPeerCount > 30 ? adaptivePresenceIntervalSec * 1000 : 3000;
+      if (nowMs - _lastUdpPresenceBroadcastMs >= udpIntervalMs) {
+        _lastUdpPresenceBroadcastMs = nowMs;
+        await _sendUdpPresenceBeacon();
+      }
       if (_beaconTickCount % 2 == 0) {
         _sendTcpHeartbeatToAll();
       }
@@ -449,6 +499,8 @@ class WifiMeshEngine extends ChangeNotifier {
     _peerLastSeen.clear();
     _discoveredPeers.clear();
     _peerElectionIds.clear();
+    _fullClusterGoExpiryMs.clear();
+    _lastPeerDbWriteMs.clear();
     _transferProgress.clear();
     _incomingVideoTransfers.clear();
     _isWifiGroupOwner = false;
@@ -528,12 +580,18 @@ class WifiMeshEngine extends ChangeNotifier {
     await _ensurePersistentListenersAlive();
     await _bleService.ensureScanningAlive();
 
-    // Auto-reconnect saved friends silently whenever they are detected nearby or have known endpoints
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    // Auto-reconnect saved friends silently (capped to max 8 per tick to avoid storms).
     final savedFriends = (await db.getPeers(self.username))
-        .where((p) => p.isFriend)
+        .where((p) => p.isFriend && !p.isActiveOnline)
         .toList();
-    for (final friend in savedFriends) {
-      if (!friend.isActiveOnline) {
+    if (savedFriends.isNotEmpty) {
+      const maxPerTick = 8;
+      final start = _reconnectCursor % savedFriends.length;
+      final batchCount = math.min(maxPerTick, savedFriends.length);
+      for (var i = 0; i < batchCount; i++) {
+        final friend = savedFriends[(start + i) % savedFriends.length];
         final disc = _discoveredPeers[friend.username.toLowerCase()];
         final bleId = _bleService.deviceIdForUsername(friend.username) ??
             friend.effectiveBleDeviceId;
@@ -548,10 +606,20 @@ class WifiMeshEngine extends ChangeNotifier {
           );
         }
       }
+      _reconnectCursor = (start + batchCount) % savedFriends.length;
     }
 
-    // Propagate multi-hop PRESENCE across Wi-Fi TCP and BLE-only bridge links
-    await _broadcastMultiHopPresence(self);
+    // Adaptive PRESENCE throttling: scale from 5s up to 30s when >30 peers detected.
+    if (nowMs - _lastPresenceBroadcastMs >= adaptivePresenceIntervalSec * 1000) {
+      _lastPresenceBroadcastMs = nowMs;
+      await _broadcastMultiHopPresence(self);
+    }
+
+    // Periodically prune stale unverified crowd peers in SQLite (keeps DB lean at 1000+ nodes).
+    if (nowMs - _lastCrowdPruneMs >= 5 * 60 * 1000) {
+      _lastCrowdPruneMs = nowMs;
+      unawaited(db.pruneStaleCrowdPeers(self.username));
+    }
 
     if (Platform.isAndroid) {
       unawaited(_evaluateDynamicGroupOwnerElection());
@@ -562,14 +630,20 @@ class WifiMeshEngine extends ChangeNotifier {
   }
 
   Future<void> _broadcastMultiHopPresence(LocalAccount self) async {
-    final advRoutes = _router.allRoutes
+    final sortedRoutes = _router.allRoutes
         .where((r) => r.peerId != self.username && r.hopCount < _settings.hopLimit)
+        .toList()
+      ..sort((a, b) => a.hopCount.compareTo(b.hopCount));
+    final cappedRoutes =
+        sortedRoutes.length > 40 ? sortedRoutes.sublist(0, 40) : sortedRoutes;
+    final omitRouteAvatars = cappedRoutes.length > 15;
+    final advRoutes = cappedRoutes
         .map(
           (r) => RouteAdvertisement(
             peerId: r.peerId,
             displayName: r.displayName,
             publicKeyBase64: r.publicKeyBase64,
-            avatarBase64: r.avatarBase64,
+            avatarBase64: omitRouteAvatars ? '' : r.avatarBase64,
             hopsAway: r.hopCount,
             viaNodeName: self.displayName,
             ipAddress: r.ipAddress,
@@ -582,7 +656,7 @@ class WifiMeshEngine extends ChangeNotifier {
       senderId: self.username,
       senderName: self.displayName,
       senderPublicKey: self.publicKeyBase64,
-      senderAvatarBase64: self.avatarBase64,
+      senderAvatarBase64: activeMeshPeerCount > 30 ? '' : self.avatarBase64,
       receiverId: MeshPacket.broadcastTarget,
       hopCount: 0,
       maxHops: _settings.hopLimit,
@@ -603,7 +677,7 @@ class WifiMeshEngine extends ChangeNotifier {
       }),
     );
 
-    // If this device is a Wi-Fi Direct Group Owner, keep broadcasting credentials
+    // If this device is a Wi-Fi Direct Group Owner, broadcast credentials + cluster load
     if (_isWifiGroupOwner &&
         _wifiDirectSsid != null &&
         _wifiDirectSsid!.isNotEmpty) {
@@ -616,6 +690,9 @@ class WifiMeshEngine extends ChangeNotifier {
             'ssid': _wifiDirectSsid,
             'pwd': _wifiDirectPassphrase ?? '',
             'gw': _wifiDirectGwIp ?? '192.168.49.1',
+            'clients': connectedWifiClusterClientCount,
+            'max': maxClusterClients,
+            'full': isWifiClusterFull,
           },
           includeWifiPeers: true,
         ),
@@ -701,9 +778,27 @@ class WifiMeshEngine extends ChangeNotifier {
     if (_hotspotTaskRunning) return;
     _hotspotTaskRunning = true;
     try {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      _fullClusterGoExpiryMs.removeWhere((_, exp) => exp <= nowMs);
       final ssids = await PlatformBridge.scanWifiSsids();
-      final matches =
+      final allMatches =
           ssids.where((s) => s.startsWith('MeshChat-Node')).toList();
+      final matches = allMatches
+          .where((s) => (_fullClusterGoExpiryMs[s] ?? 0) <= nowMs)
+          .toList();
+      if (allMatches.isNotEmpty && matches.isEmpty) {
+        _appendEvent(
+          'All visible hotspots are at 8-client capacity — spinning up secondary Wi-Fi Direct cluster',
+        );
+        unawaited(
+          _evaluateDynamicGroupOwnerElection(
+            force: true,
+            bypassExistingClusterCheck: true,
+          ),
+        );
+        notifyListeners();
+        return;
+      }
       if (matches.isEmpty) {
         _appendEvent(
           'Hotspot status: Scanned ${ssids.length} Wi-Fi SSIDs (no MeshChat-Node* found)',
@@ -1031,6 +1126,7 @@ class WifiMeshEngine extends ChangeNotifier {
     String keyFingerprint = '',
     String publicKeyBase64 = '',
     String avatarBase64 = '',
+    String shortTagHint = '',
     int tcpPort = meshTcpPort,
   }) {
     final normUser = username.trim().toLowerCase();
@@ -1110,6 +1206,9 @@ class WifiMeshEngine extends ChangeNotifier {
     final mergedFp = keyFingerprint.isNotEmpty
         ? keyFingerprint
         : (prev?.keyFingerprint ?? '');
+    final mergedHint = shortTagHint.trim().isNotEmpty
+        ? shortTagHint.trim().toUpperCase()
+        : (prev?.shortTagHint ?? '');
     final mergedPort = tcpPort > 0
         ? tcpPort
         : ((prev?.tcpPort ?? 0) > 0 ? prev!.tcpPort : meshTcpPort);
@@ -1131,6 +1230,7 @@ class WifiMeshEngine extends ChangeNotifier {
       displayName: betterDisplay,
       keyFingerprint: mergedFp,
       publicKeyBase64: mergedPub,
+      shortTagHint: mergedHint,
       avatarBase64: mergedAvatar,
       transportLabel: badge,
       transports: nextTransports,
@@ -1179,15 +1279,16 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     final now = DateTime.now();
+    final expirySec = adaptivePeerExpirySec;
     final expired = <String>{};
 
     for (final entry in _peerLastSeen.entries.toList()) {
-      if (now.difference(entry.value).inSeconds > 12) {
+      if (now.difference(entry.value).inSeconds > expirySec) {
         expired.add(entry.key);
       }
     }
     for (final entry in _discoveredPeers.entries) {
-      if (now.difference(entry.value.lastSeen).inSeconds > 12) {
+      if (now.difference(entry.value.lastSeen).inSeconds > expirySec) {
         expired.add(entry.key);
       }
     }
@@ -1196,7 +1297,7 @@ class WifiMeshEngine extends ChangeNotifier {
     for (final username in expired) {
       await _markPeerOffline(
         username,
-        reason: 'No heartbeat for >12s',
+        reason: 'No heartbeat for >${expirySec}s',
       );
     }
   }
@@ -1364,13 +1465,20 @@ class WifiMeshEngine extends ChangeNotifier {
     return incoming;
   }
 
-  Future<void> _evaluateDynamicGroupOwnerElection({bool force = false}) async {
+  Future<void> _evaluateDynamicGroupOwnerElection({
+    bool force = false,
+    bool bypassExistingClusterCheck = false,
+  }) async {
     final self = _account;
     if (!Platform.isAndroid || !_isRunning || self == null) return;
     if (_localIp != null && _localIp!.startsWith('10.42.0.')) return;
-    if (_isWifiGroupOwner || _activeSockets.isNotEmpty) return;
+    if (_isWifiGroupOwner ||
+        (!bypassExistingClusterCheck && _activeSockets.isNotEmpty)) {
+      return;
+    }
 
     final now = DateTime.now().millisecondsSinceEpoch;
+    _fullClusterGoExpiryMs.removeWhere((_, exp) => exp <= now);
     if (!force && now - _lastGroupElectionMs < 12000) return;
 
     final bleCandidates = _discoveredPeers.values
@@ -1378,7 +1486,8 @@ class WifiMeshEngine extends ChangeNotifier {
             d.isOnline &&
             d.hasBle &&
             !d.username.startsWith('ble_') &&
-            !_hasWifiRouteForPeer(d.username))
+            !_hasWifiRouteForPeer(d.username) &&
+            (_fullClusterGoExpiryMs[d.username] ?? 0) <= now)
         .toList();
     if (bleCandidates.isEmpty) return;
 
@@ -1416,6 +1525,9 @@ class WifiMeshEngine extends ChangeNotifier {
           'ssid': ssid,
           'pwd': pwd,
           'gw': gwIp,
+          'clients': connectedWifiClusterClientCount,
+          'max': maxClusterClients,
+          'full': isWifiClusterFull,
         },
         includeWifiPeers: true,
       );
@@ -1503,10 +1615,14 @@ class WifiMeshEngine extends ChangeNotifier {
         await _handleLocalDelivery(self, pkt, 'ble:${frame.deviceId}');
       }
 
-      // Bridge Relay: BLE -> Wi-Fi TCP and BLE -> other BLE-only links
-      final effectiveMax = pkt.maxHops < _settings.hopLimit
+      // Bridge Relay (crosses multi-cluster Wi-Fi Direct boundaries): BLE -> Wi-Fi TCP and BLE -> other BLE-only links
+      final heavyMedia = MeshRouter.isHeavyMediaPacket(pkt.type);
+      var effectiveMax = pkt.maxHops < _settings.hopLimit
           ? pkt.maxHops
           : _settings.hopLimit;
+      if (heavyMedia && effectiveMax > MeshRouter.maxHeavyMediaHops) {
+        effectiveMax = MeshRouter.maxHeavyMediaHops;
+      }
       if (_settings.meshExtenderEnabled &&
           pkt.hopCount < effectiveMax &&
           (pkt.receiverId != self.username || isBroadcastOrGroup)) {
@@ -1531,16 +1647,18 @@ class WifiMeshEngine extends ChangeNotifier {
             if (_sendFrame(l, bytes)) relayed = true;
           }
         }
-        await _bleService.broadcastRawFrameToBleOnlyPeers(
-          {'t': 'mesh_pkt', 'pkt': forwarded.toJson()},
-          excludeUsernames: visited,
-        );
+        if (!heavyMedia) {
+          await _bleService.broadcastRawFrameToBleOnlyPeers(
+            {'t': 'mesh_pkt', 'pkt': forwarded.toJson()},
+            excludeUsernames: visited,
+          );
+        }
         if (relayed) {
           _packetsRelayed++;
           _appendEvent(
             'Bridge Relay BLE->WiFi: @${pkt.senderId} -> @${pkt.receiverId} (hop ${forwarded.hopCount})',
           );
-        } else if (!isBroadcastOrGroup) {
+        } else if (!isBroadcastOrGroup && !heavyMedia) {
           await _enqueuePendingRelayPacket(
             forwarded,
             targetPeerId: pkt.receiverId,
@@ -1576,10 +1694,36 @@ class WifiMeshEngine extends ChangeNotifier {
       final ssid = (json['ssid'] as String? ?? '').trim();
       final pwd = json['pwd'] as String? ?? '';
       final gw = (json['gw'] as String? ?? '192.168.49.1').trim();
+      final isFull = json['full'] as bool? ?? false;
+      final clientCount = (json['clients'] as num?)?.toInt() ?? 0;
       if (ssid.isEmpty) return;
 
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (isFull || clientCount >= maxClusterClients) {
+        final alreadyMarked = (_fullClusterGoExpiryMs[senderId] ?? 0) > nowMs;
+        _fullClusterGoExpiryMs[senderId] = nowMs + 60000;
+        _fullClusterGoExpiryMs[ssid] = nowMs + 60000;
+        if (!alreadyMarked) {
+          _appendEvent(
+            'Cluster @$senderId ($ssid) reached $maxClusterClients Wi-Fi clients — forming secondary Wi-Fi Direct cluster + $clusterBridgeModeLabel',
+          );
+        }
+        if (Platform.isAndroid &&
+            !_isWifiGroupOwner &&
+            _activeWifiGroupOwnerUsername != senderId) {
+          unawaited(
+            _evaluateDynamicGroupOwnerElection(
+              force: true,
+              bypassExistingClusterCheck: true,
+            ),
+          );
+        }
+        notifyListeners();
+        return;
+      }
+
       _activeWifiGroupOwnerUsername = senderId;
-      _appendEvent('BLE received Wi-Fi Direct credentials for $ssid from @$senderId');
+      _appendEvent('BLE received Wi-Fi Direct credentials for $ssid from @$senderId ($clientCount/$maxClusterClients)');
       if (Platform.isAndroid &&
           (_localIp == null || !_localIp!.startsWith('10.42.0.'))) {
         unawaited(() async {
@@ -1872,6 +2016,9 @@ class WifiMeshEngine extends ChangeNotifier {
           'ssid': ssid,
           'pwd': pwd,
           'gw': gwIp,
+          'clients': connectedWifiClusterClientCount,
+          'max': maxClusterClients,
+          'full': isWifiClusterFull,
         },
         includeWifiPeers: true,
       );
@@ -1940,6 +2087,7 @@ class WifiMeshEngine extends ChangeNotifier {
           'u': account.username,
           'n': account.displayName,
           'k': fp,
+          't': account.shortTag,
         },
       );
       _bonsoirBroadcast = BonsoirBroadcast(service: service);
@@ -1969,6 +2117,7 @@ class WifiMeshEngine extends ChangeNotifier {
                   displayName: displayName,
                   wifiAddress: host,
                   keyFingerprint: attrs['k'] ?? '',
+                  shortTagHint: attrs['t'] ?? '',
                   transportTag: 'Wi-Fi',
                   tcpPort: port,
                 );
@@ -2091,6 +2240,8 @@ class WifiMeshEngine extends ChangeNotifier {
                 final announcedIp = parts.length >= 4 ? parts[3].trim() : '';
                 final advertisedDeviceId =
                     parts.length >= 6 ? parts[5].trim() : '';
+                final advertisedTag =
+                    parts.length >= 7 ? parts[6].trim().toUpperCase() : '';
                 if (advertisedDeviceId.isNotEmpty) {
                   _peerElectionIds[username] = advertisedDeviceId;
                 }
@@ -2106,6 +2257,7 @@ class WifiMeshEngine extends ChangeNotifier {
                     username: username,
                     displayName: displayName,
                     wifiAddress: effectiveIp,
+                    shortTagHint: advertisedTag,
                     transportTag: 'Wi-Fi',
                     tcpPort: meshTcpPort,
                   );
@@ -2144,7 +2296,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (account == null || sock == null || !_isValidIpv4(host)) return;
     try {
       final payload = utf8.encode(
-        'MESHCHAT_BEACON|${account.username}|${account.displayName}|${_localIp ?? ""}|$meshTcpPort|$_localDeviceId',
+        'MESHCHAT_BEACON|${account.username}|${account.displayName}|${_localIp ?? ""}|$meshTcpPort|$_localDeviceId|${account.shortTag}',
       );
       sock.send(payload, InternetAddress(host), meshUdpPort);
     } catch (_) {}
@@ -2216,7 +2368,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (account == null || sock == null) return;
     await _refreshLocalIps();
     final payload = utf8.encode(
-      'MESHCHAT_BEACON|${account.username}|${account.displayName}|${_localIp ?? ""}|$meshTcpPort|$_localDeviceId',
+      'MESHCHAT_BEACON|${account.username}|${account.displayName}|${_localIp ?? ""}|$meshTcpPort|$_localDeviceId|${account.shortTag}',
     );
 
     final targets = <String>{
@@ -2432,7 +2584,16 @@ class WifiMeshEngine extends ChangeNotifier {
       localIp: _localIp,
       hopLimit: _settings.hopLimit,
     );
-    _sendFrame(linkId, hello.toJsonBytes());
+    final enriched = hello.copyWith(
+      metadataJson: jsonEncode({
+        'clusterHost': isWifiClusterHost,
+        'clusterFull': isWifiClusterFull,
+        'clusterClients': connectedWifiClusterClientCount,
+        'maxClients': maxClusterClients,
+        'ssid': _wifiDirectSsid ?? '',
+      }),
+    );
+    _sendFrame(linkId, enriched.toJsonBytes());
   }
 
   Future<void> _broadcastHelloToAll() async {
@@ -2568,6 +2729,21 @@ class WifiMeshEngine extends ChangeNotifier {
         packet.type == MeshPacketType.sosStop;
 
     if (decision is HelloProcessedDecision) {
+      final helloMeta = _decodeMetadata(packet.metadataJson);
+      final goClusterFull = helloMeta['clusterFull'] == true ||
+          ((helloMeta['clusterClients'] as num?)?.toInt() ?? 0) >=
+              maxClusterClients;
+      final goSsid = (helloMeta['ssid'] as String?) ?? '';
+      if (goClusterFull && packet.senderId != self.username) {
+        final exp = DateTime.now().millisecondsSinceEpoch + 60000;
+        _fullClusterGoExpiryMs[packet.senderId.toLowerCase()] = exp;
+        if (goSsid.isNotEmpty) {
+          _fullClusterGoExpiryMs[goSsid] = exp;
+        }
+        _appendEvent(
+          'Cluster @${packet.senderId} at $maxClusterClients-client cap — routing new nodes to secondary cluster via $clusterBridgeModeLabel',
+        );
+      }
       final remoteIp = (socketRemoteIp != null && _isValidIpv4(socketRemoteIp))
           ? socketRemoteIp
           : packet.senderIp;
@@ -2612,10 +2788,15 @@ class WifiMeshEngine extends ChangeNotifier {
       }
       // Bridge Relay: forward broadcast/group/presence to BLE-only peers when
       // Wi-Fi Router returned DeliverToLocalDecision because no other TCP links existed.
-      final effectiveMax = packet.maxHops < _settings.hopLimit
+      final heavyMedia = MeshRouter.isHeavyMediaPacket(packet.type);
+      var effectiveMax = packet.maxHops < _settings.hopLimit
           ? packet.maxHops
           : _settings.hopLimit;
-      if (isBroadcastOrGroup &&
+      if (heavyMedia && effectiveMax > MeshRouter.maxHeavyMediaHops) {
+        effectiveMax = MeshRouter.maxHeavyMediaHops;
+      }
+      if (!heavyMedia &&
+          isBroadcastOrGroup &&
           _settings.meshExtenderEnabled &&
           canRelay &&
           packet.hopCount < effectiveMax &&
@@ -2635,7 +2816,9 @@ class WifiMeshEngine extends ChangeNotifier {
       for (final targetLink in decision.targetLinkIds) {
         _sendFrame(targetLink, bytes);
       }
-      if (_bleService.activeBleOnlyDeviceIds.isNotEmpty && !isEphemeral) {
+      if (_bleService.activeBleOnlyDeviceIds.isNotEmpty &&
+          !isEphemeral &&
+          !MeshRouter.isHeavyMediaPacket(packet.type)) {
         await _bleService.broadcastRawFrameToBleOnlyPeers(
           {'t': 'mesh_pkt', 'pkt': decision.forwardedPacket.toJson()},
           excludeUsernames: decision.forwardedPacket.visitedNodes.toSet(),
@@ -2654,7 +2837,8 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     } else if (decision is RelayBlockedDecision) {
       if (!isEphemeral) {
-        if (decision.storedForForward) {
+        if (decision.storedForForward &&
+            !MeshRouter.isHeavyMediaPacket(packet.type)) {
           final fwd = packet.copyWith(
             hopCount: packet.hopCount + 1,
             visitedNodes: [...packet.visitedNodes, self.username],
@@ -2736,6 +2920,7 @@ class WifiMeshEngine extends ChangeNotifier {
         alertId: (meta['alertId'] as String?) ?? packet.packetId,
         senderUsername: packet.senderId.trim().toLowerCase(),
         senderDisplayName: packet.senderName,
+        senderPublicKeyBase64: packet.senderPublicKey,
         senderAvatarBase64: packet.senderAvatarBase64,
         lat: (meta['lat'] as num?)?.toDouble() ?? 0.0,
         lng: (meta['lng'] as num?)?.toDouble() ?? 0.0,
@@ -3229,12 +3414,21 @@ class WifiMeshEngine extends ChangeNotifier {
             ? directSocketIp
             : null;
     _recordPeerHeartbeat(sender, wifiIp: directIp);
+    _mergeDiscoveredPeer(
+      username: sender,
+      displayName: packet.senderName.isNotEmpty ? packet.senderName : sender,
+      wifiAddress: directIp,
+      publicKeyBase64: packet.senderPublicKey,
+      avatarBase64: packet.senderAvatarBase64,
+      transportTag: directIp != null ? 'Wi-Fi' : '',
+    );
 
     final prevSender = await db.getPeer(self.username, sender);
     final isAlreadyDirect = prevSender?.reachability == PeerReachability.directWifi &&
         _hasWifiRouteForPeer(sender);
+    var anyDbUpdated = false;
     if (!isAlreadyDirect || prevSender == null) {
-      await _upsertPeerReachability(
+      final wrote = await _upsertPeerReachability(
         username: sender,
         displayName: packet.senderName.isNotEmpty ? packet.senderName : sender,
         publicKey: packet.senderPublicKey,
@@ -3247,11 +3441,16 @@ class WifiMeshEngine extends ChangeNotifier {
         wifiIp: directIp ?? prevSender?.effectiveWifiIp,
         bleDeviceId: prevSender?.effectiveBleDeviceId,
         markAsFriend: prevSender?.isFriend ?? false,
+        notifyUi: false,
       );
+      if (wrote) anyDbUpdated = true;
     }
 
-    // Also update multi-hop reachability for advertised friends behind this sender
-    for (final adv in packet.routes) {
+    // Update multi-hop reachability (capped at 40 per packet, throttled DB writes)
+    final routesToProcess = packet.routes.length > 40
+        ? packet.routes.sublist(0, 40)
+        : packet.routes;
+    for (final adv in routesToProcess) {
       final remoteId = adv.peerId.trim().toLowerCase();
       if (remoteId.isEmpty || remoteId == self.username) continue;
       final totalHops = adv.hopsAway + hops;
@@ -3263,7 +3462,7 @@ class WifiMeshEngine extends ChangeNotifier {
               _hasWifiRouteForPeer(remoteId);
       if (hasDirectRoute) continue;
 
-      await _upsertPeerReachability(
+      final wrote = await _upsertPeerReachability(
         username: remoteId,
         displayName:
             adv.displayName.isNotEmpty ? adv.displayName : remoteId,
@@ -3275,7 +3474,12 @@ class WifiMeshEngine extends ChangeNotifier {
         wifiIp: prevRemote?.effectiveWifiIp,
         bleDeviceId: prevRemote?.effectiveBleDeviceId,
         markAsFriend: prevRemote?.isFriend ?? false,
+        notifyUi: false,
       );
+      if (wrote) anyDbUpdated = true;
+    }
+    if (anyDbUpdated) {
+      onPeersUpdated?.call();
     }
     notifyListeners();
   }
@@ -4120,6 +4324,13 @@ class WifiMeshEngine extends ChangeNotifier {
       );
       return;
     }
+    if (route != null && route.hopCount > MeshRouter.maxHeavyMediaHops) {
+      _appendEvent(
+        'Skipped heavy ${isFile ? "file" : "video"} stream to @$targetPeerId (${route.hopCount} hops > 2-hop heavy media cap)',
+      );
+      return;
+    }
+    final mediaMaxHops = math.min(_settings.hopLimit, MeshRouter.maxHeavyMediaHops);
 
     try {
       final rawBytes = await File(localPath).readAsBytes();
@@ -4137,7 +4348,7 @@ class WifiMeshEngine extends ChangeNotifier {
         senderAvatarBase64: self.avatarBase64,
         receiverId: targetPeerId,
         hopCount: 0,
-        maxHops: _settings.hopLimit,
+        maxHops: mediaMaxHops,
         visitedNodes: [self.username],
         senderIp: _localIp,
         fileName: fileName,
@@ -4183,7 +4394,7 @@ class WifiMeshEngine extends ChangeNotifier {
           senderPublicKey: self.publicKeyBase64,
           receiverId: targetPeerId,
           hopCount: 0,
-          maxHops: _settings.hopLimit,
+          maxHops: mediaMaxHops,
           visitedNodes: [self.username],
           encryptedPayload: enc.cipherTextBase64,
           iv: enc.ivBase64,
@@ -5904,11 +6115,12 @@ class WifiMeshEngine extends ChangeNotifier {
     final existingMap = {for (final p in existing) p.username: p};
 
     final now = DateTime.now();
+    final expirySec = adaptivePeerExpirySec;
     for (final peer in existing) {
       final route = byId[peer.username];
       final lastSeen = _peerLastSeen[peer.username.toLowerCase()];
       final hasFreshHeartbeat =
-          lastSeen != null && now.difference(lastSeen).inSeconds <= 12;
+          lastSeen != null && now.difference(lastSeen).inSeconds <= expirySec;
       if (route == null &&
           !hasFreshHeartbeat &&
           peer.reachability != PeerReachability.offline) {
@@ -5966,7 +6178,7 @@ class WifiMeshEngine extends ChangeNotifier {
     onPeersUpdated?.call();
   }
 
-  Future<void> _upsertPeerReachability({
+  Future<bool> _upsertPeerReachability({
     required String username,
     required String displayName,
     required String publicKey,
@@ -5979,12 +6191,15 @@ class WifiMeshEngine extends ChangeNotifier {
     String? lastIpAddress,
     String? deviceAddress,
     bool markAsFriend = false,
+    bool notifyUi = true,
   }) async {
     final self = _account;
-    if (self == null) return;
+    if (self == null) return false;
+    final normKey = username.trim().toLowerCase();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     final prev = await db.getPeer(self.username, username);
     final betterName = (displayName.trim().isNotEmpty &&
-            displayName.trim().toLowerCase() != username.toLowerCase())
+            displayName.trim().toLowerCase() != normKey)
         ? displayName.trim()
         : (prev?.displayName ?? displayName);
     final lockedIp = _resolveLockedWifiIp(username);
@@ -5992,16 +6207,34 @@ class WifiMeshEngine extends ChangeNotifier {
         lockedIp ?? wifiIp ?? lastIpAddress ?? prev?.effectiveWifiIp;
     final resolvedBle = bleDeviceId ?? prev?.effectiveBleDeviceId;
     final shouldFriend = (prev?.isFriend ?? false) ||
-        (markAsFriend && !_removedFriendIds.contains(username.toLowerCase()));
+        (markAsFriend && !_removedFriendIds.contains(normKey));
+    final resolvedPubKey =
+        publicKey.isEmpty ? (prev?.publicKeyBase64 ?? '') : publicKey;
+    final resolvedAvatar =
+        avatarBase64.isNotEmpty ? avatarBase64 : (prev?.avatarBase64 ?? '');
+
+    final lastWriteMs = _lastPeerDbWriteMs[normKey] ?? 0;
+    final unchanged = prev != null &&
+        prev.displayName == betterName &&
+        prev.reachability == reachability &&
+        prev.hopCount == hopCount &&
+        prev.effectiveWifiIp == resolvedWifi &&
+        prev.effectiveBleDeviceId == resolvedBle &&
+        prev.isFriend == shouldFriend &&
+        prev.publicKeyBase64 == resolvedPubKey &&
+        prev.avatarBase64 == resolvedAvatar;
+    if (unchanged && nowMs - lastWriteMs < 15000) {
+      return false;
+    }
+
+    _lastPeerDbWriteMs[normKey] = nowMs;
     await db.upsertPeer(
       PeerContact(
         ownerUsername: self.username,
         username: username,
         displayName: betterName,
-        publicKeyBase64:
-            publicKey.isEmpty ? (prev?.publicKeyBase64 ?? '') : publicKey,
-        avatarBase64:
-            avatarBase64.isNotEmpty ? avatarBase64 : (prev?.avatarBase64 ?? ''),
+        publicKeyBase64: resolvedPubKey,
+        avatarBase64: resolvedAvatar,
         isFriend: shouldFriend,
         reachability: reachability,
         hopCount: hopCount,
@@ -6011,12 +6244,15 @@ class WifiMeshEngine extends ChangeNotifier {
         lastIpAddress: resolvedWifi,
         deviceAddress: deviceAddress ?? prev?.deviceAddress,
         lastMessagePreview: prev?.lastMessagePreview ?? '',
-        lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+        lastSeenMs: nowMs,
         unreadCount: prev?.unreadCount ?? 0,
         isMuted: prev?.isMuted ?? false,
       ),
     );
-    onPeersUpdated?.call();
+    if (notifyUi) {
+      onPeersUpdated?.call();
+    }
+    return true;
   }
 
   Future<void> _refreshLocalIps() async {
@@ -6138,6 +6374,7 @@ class WifiMeshEngine extends ChangeNotifier {
       self: self,
       senderUsername: sender,
       senderDisplayName: packet.senderName,
+      senderPublicKeyBase64: packet.senderPublicKey,
       senderAvatarBase64: packet.senderAvatarBase64,
       lat: lat,
       lng: lng,
@@ -6173,6 +6410,7 @@ class WifiMeshEngine extends ChangeNotifier {
     required LocalAccount self,
     required String senderUsername,
     required String senderDisplayName,
+    String senderPublicKeyBase64 = '',
     required String senderAvatarBase64,
     required double lat,
     required double lng,
@@ -6192,6 +6430,9 @@ class WifiMeshEngine extends ChangeNotifier {
     final resolvedName = senderDisplayName.trim().isNotEmpty
         ? senderDisplayName.trim()
         : (existingPeer?.displayName ?? senderUsername);
+    final resolvedPubKey = senderPublicKeyBase64.isNotEmpty
+        ? senderPublicKeyBase64
+        : (existingPeer?.publicKeyBase64 ?? prevPin?.publicKeyBase64 ?? '');
     final resolvedAvatar = senderAvatarBase64.isNotEmpty
         ? senderAvatarBase64
         : (existingPeer?.avatarBase64 ?? prevPin?.avatarBase64 ?? '');
@@ -6199,6 +6440,7 @@ class WifiMeshEngine extends ChangeNotifier {
     _radarPeerPins[senderUsername] = RadarPeerPin(
       username: senderUsername,
       displayName: resolvedName,
+      publicKeyBase64: resolvedPubKey,
       avatarBase64: resolvedAvatar,
       lat: lat,
       lng: lng,
@@ -6357,6 +6599,7 @@ class WifiMeshEngine extends ChangeNotifier {
     required String alertId,
     required String senderUsername,
     required String senderDisplayName,
+    String senderPublicKeyBase64 = '',
     required String senderAvatarBase64,
     required double lat,
     required double lng,
@@ -6370,6 +6613,10 @@ class WifiMeshEngine extends ChangeNotifier {
     if (senderUsername.isEmpty || senderUsername == self.username.toLowerCase()) {
       return;
     }
+    final existingPeer = await db.getPeer(self.username, senderUsername);
+    final resolvedPubKey = senderPublicKeyBase64.isNotEmpty
+        ? senderPublicKeyBase64
+        : (existingPeer?.publicKeyBase64 ?? '');
     final prev = _activeSosAlerts[senderUsername];
     final wasAlreadyMuted = prev != null && prev.alertId == alertId && prev.isMuted;
 
@@ -6378,6 +6625,7 @@ class WifiMeshEngine extends ChangeNotifier {
       senderUsername: senderUsername,
       senderDisplayName:
           senderDisplayName.isNotEmpty ? senderDisplayName : senderUsername,
+      senderPublicKeyBase64: resolvedPubKey,
       senderAvatarBase64: senderAvatarBase64,
       lat: lat,
       lng: lng,
@@ -6397,6 +6645,7 @@ class WifiMeshEngine extends ChangeNotifier {
         self: self,
         senderUsername: senderUsername,
         senderDisplayName: senderDisplayName,
+        senderPublicKeyBase64: resolvedPubKey,
         senderAvatarBase64: senderAvatarBase64,
         lat: lat,
         lng: lng,

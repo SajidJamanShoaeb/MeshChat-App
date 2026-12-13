@@ -17,6 +17,7 @@ class RichMessageBubble extends StatelessWidget {
   final ChatMessage message;
   final String selfUsername;
   final bool showSenderName;
+  final String? senderTag;
   final double? transferProgress;
   final bool isDownloading;
   final VoiceNoteService voiceNoteService;
@@ -42,6 +43,7 @@ class RichMessageBubble extends StatelessWidget {
     required this.message,
     required this.selfUsername,
     required this.showSenderName,
+    this.senderTag,
     required this.transferProgress,
     required this.isDownloading,
     required this.voiceNoteService,
@@ -144,7 +146,9 @@ class RichMessageBubble extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(bottom: 3),
                 child: Text(
-                  '@${message.senderId}',
+                  senderTag != null && senderTag!.isNotEmpty
+                      ? '@${message.senderId} #$senderTag'
+                      : '@${message.senderId}',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w700,

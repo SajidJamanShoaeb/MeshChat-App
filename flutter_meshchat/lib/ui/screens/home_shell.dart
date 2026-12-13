@@ -5,6 +5,7 @@ import '../../core/location/offline_location_helper.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/mesh_models.dart';
 import '../../state/app_controller.dart';
+import '../widgets/identity_badge.dart';
 import '../widgets/user_avatar.dart';
 import 'chat_screen.dart';
 import 'mesh_monitor_screen.dart';
@@ -40,7 +41,7 @@ class _HomeShellState extends State<HomeShell> {
     setState(() {
       _radarFocusLat = alert.lat;
       _radarFocusLng = alert.lng;
-      _radarFocusLabel = 'SOS @${alert.senderUsername}';
+      _radarFocusLabel = 'SOS ${alert.senderDisplayName} #${alert.shortTag}';
       _tabIndex = 1;
     });
   }
@@ -172,7 +173,9 @@ class _HomeShellState extends State<HomeShell> {
               appBar: AppBar(
                 title: Text(
                   _tabIndex == 0
-                      ? 'MeshChat • @${ctrl.account?.username ?? ""}'
+                      ? (ctrl.account != null
+                          ? 'MeshChat • ${ctrl.account!.taggedDisplayName}'
+                          : 'MeshChat')
                       : _tabIndex == 1
                           ? 'Tactical Radar'
                           : _tabIndex == 2
@@ -372,8 +375,8 @@ class _SosAlertBannerState extends State<_SosAlertBanner>
                         children: [
                           Text(
                             widget.alerts.length > 1
-                                ? 'SOS DISTRESS (${widget.alerts.length} active): @${primary.senderUsername}'
-                                : 'SOS DISTRESS: ${primary.senderDisplayName} (@${primary.senderUsername})',
+                                ? 'SOS DISTRESS (${widget.alerts.length} active): ${primary.senderDisplayName} #${primary.shortTag}'
+                                : 'SOS DISTRESS: ${primary.senderDisplayName} #${primary.shortTag} (@${primary.senderUsername})',
                             style: const TextStyle(
                               color: Colors.white,
                               fontWeight: FontWeight.w800,
@@ -764,183 +767,338 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
   }
 }
 
-class _ChatsAndFriendsPane extends StatelessWidget {
+class _ChatsAndFriendsPane extends StatefulWidget {
   final AppController controller;
   const _ChatsAndFriendsPane({required this.controller});
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final friends = controller.friends;
-    final groups = controller.groups;
-    final discovered = controller.meshEngine.discoveredPeers;
+  State<_ChatsAndFriendsPane> createState() => _ChatsAndFriendsPaneState();
+}
 
-    return ListView(
-      padding: const EdgeInsets.all(12),
-      children: [
-        if (!controller.hasPermissions)
-          Card(
-            color: theme.colorScheme.errorContainer,
-            child: ListTile(
-              leading: const Icon(Icons.wifi_lock),
-              title: const Text('Wi-Fi Discovery Permission Needed'),
-              subtitle: const Text(
-                'Required on Android 8-15 for Wi-Fi Direct DNS-SD & mDNS discovery.',
+class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _searchCtrl.text = widget.controller.peerSearchQuery;
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  bool _matchesQuery(String q, List<String> fields) {
+    if (q.isEmpty) return true;
+    for (final f in fields) {
+      if (f.toLowerCase().contains(q)) return true;
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final theme = Theme.of(context);
+    final q = controller.peerSearchQuery.trim().toLowerCase();
+    final friends = controller.friends;
+    final allGroups = controller.groups;
+    final groups = q.isEmpty
+        ? allGroups
+        : allGroups
+            .where((g) => _matchesQuery(q, [g.groupName, ...g.members]))
+            .toList();
+    final allDiscovered = controller.meshEngine.discoveredPeers;
+    final discovered = q.isEmpty
+        ? allDiscovered
+        : allDiscovered
+            .where(
+              (d) => _matchesQuery(
+                q,
+                [d.displayName, d.username, d.shortTag, '#${d.shortTag}'],
               ),
-              trailing: FilledButton(
-                onPressed: controller.requestPermissions,
-                child: const Text('Grant'),
-              ),
-            ),
-          ),
-        StoriesStrip(controller: controller),
-        const Divider(height: 12),
-        if (discovered.isNotEmpty) ...[
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            child: Text(
-              'Nearby Active Wi-Fi & BLE Nodes',
-              style: theme.textTheme.labelLarge,
-            ),
-          ),
-          ...discovered.map(
-            (d) => Card(
-              child: ListTile(
-                onTap: () => _connectAndOpenDiscovered(d),
-                leading: UserAvatar(
-                  displayName: d.displayName,
-                  avatarBase64: d.avatarBase64,
-                  isOnline: true,
-                  showStatusDot: true,
-                ),
-                title: Text('${d.displayName} (@${d.username})'),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      _TransportBadge(
-                        label: d.transportBadge,
-                        hasWifi: d.hasWifi,
-                        hasBle: d.hasBle,
+            )
+            .toList();
+
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (!controller.hasPermissions)
+                  Card(
+                    color: theme.colorScheme.errorContainer,
+                    child: ListTile(
+                      leading: const Icon(Icons.wifi_lock),
+                      title: const Text('Wi-Fi Discovery Permission Needed'),
+                      subtitle: const Text(
+                        'Required on Android 8-15 for Wi-Fi Direct DNS-SD & mDNS discovery.',
                       ),
-                      Text(
-                        d.detailSubtitle,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
+                      trailing: FilledButton(
+                        onPressed: controller.requestPermissions,
+                        child: const Text('Grant'),
                       ),
-                    ],
-                  ),
-                ),
-                trailing: FilledButton.tonal(
-                  onPressed: () => _connectAndOpenDiscovered(d),
-                  child: const Text('Chat'),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-        ],
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'Group Chats',
-                  style: theme.textTheme.labelLarge,
-                ),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: () => _showCreateGroupDialog(context),
-                icon: const Icon(Icons.group_add, size: 18),
-                label: const Text('Create Group'),
-              ),
-            ],
-          ),
-        ),
-        if (groups.isNotEmpty) ...[
-          ...groups.map((g) => _GroupTile(group: g, controller: controller)),
-          const SizedBox(height: 8),
-        ] else
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            child: Text(
-              'Create a group to message multiple friends across Wi-Fi + BLE hops.',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-        const SizedBox(height: 6),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'Friends & Saved Chats',
-                  style: theme.textTheme.labelLarge,
-                ),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => QrFriendScreen(controller: controller),
                     ),
-                  );
-                },
-                icon: const Icon(Icons.qr_code_2, size: 18),
-                label: const Text('QR Add'),
-              ),
-            ],
+                  ),
+                StoriesStrip(controller: controller),
+                const Divider(height: 12),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: TextField(
+                    controller: _searchCtrl,
+                    onChanged: (v) => controller.setPeerSearchQuery(v),
+                    decoration: InputDecoration(
+                      hintText: 'Search friends, #tag, @username, or nearby nodes...',
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search, size: 20),
+                      suffixIcon: _searchCtrl.text.isNotEmpty
+                          ? IconButton(
+                              tooltip: 'Clear search',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                controller.setPeerSearchQuery('');
+                              },
+                            )
+                          : null,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
-        if (friends.isEmpty)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                children: [
-                  Icon(
-                    Icons.people_outline,
-                    size: 40,
-                    color: theme.colorScheme.onSurfaceVariant,
+        if (discovered.isNotEmpty) ...[
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(18, 4, 18, 6),
+            sliver: SliverToBoxAdapter(
+              child: Text(
+                'Nearby Active Wi-Fi & BLE Nodes (${discovered.length})',
+                style: theme.textTheme.labelLarge,
+              ),
+            ),
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            sliver: SliverList.builder(
+              itemCount: discovered.length,
+              itemBuilder: (context, index) {
+                final d = discovered[index];
+                final isVerified = controller.isVerifiedPeer(d.username);
+                return Card(
+                  child: ListTile(
+                    onTap: () => _connectAndOpenDiscovered(d),
+                    leading: UserAvatar(
+                      displayName: d.displayName,
+                      avatarBase64: d.avatarBase64,
+                      isOnline: true,
+                      showStatusDot: true,
+                    ),
+                    title: PeerIdentityTitle(
+                      displayName: d.displayName,
+                      shortTag: d.shortTag,
+                      isVerified: isVerified,
+                      compactBadge: true,
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          _TransportBadge(
+                            label: d.transportBadge,
+                            hasWifi: d.hasWifi,
+                            hasBle: d.hasBle,
+                          ),
+                          Text(
+                            '@${d.username} • ${d.detailSubtitle}',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    trailing: FilledButton.tonal(
+                      onPressed: () => _connectAndOpenDiscovered(d),
+                      child: const Text('Chat'),
+                    ),
                   ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'No saved friends yet. Nearby Wi-Fi Direct phones and Windows/Linux PCs will appear above.',
-                    textAlign: TextAlign.center,
+                );
+              },
+            ),
+          ),
+          const SliverToBoxAdapter(child: SizedBox(height: 10)),
+        ],
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
+          sliver: SliverToBoxAdapter(
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Group Chats',
+                    style: theme.textTheme.labelLarge,
                   ),
-                ],
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: () => _showCreateGroupDialog(context),
+                  icon: const Icon(Icons.group_add, size: 18),
+                  label: const Text('Create Group'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (groups.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            sliver: SliverList.builder(
+              itemCount: groups.length,
+              itemBuilder: (context, index) => _GroupTile(
+                group: groups[index],
+                controller: controller,
               ),
             ),
           )
         else
-          ...friends.map((peer) => _FriendTile(peer: peer, controller: controller)),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
+            sliver: SliverToBoxAdapter(
+              child: Text(
+                'Create a group to message multiple friends across Wi-Fi + BLE hops.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 6),
+          sliver: SliverToBoxAdapter(
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    controller.totalFriendsCount > 0
+                        ? 'Friends & Saved Chats (${controller.totalFriendsCount})'
+                        : 'Friends & Saved Chats',
+                    style: theme.textTheme.labelLarge,
+                  ),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => QrFriendScreen(controller: controller),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.qr_code_2, size: 18),
+                  label: const Text('QR Add'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (friends.isEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
+            sliver: SliverToBoxAdapter(
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    children: [
+                      Icon(
+                        Icons.people_outline,
+                        size: 40,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        q.isNotEmpty
+                            ? 'No friends match "$q".'
+                            : 'No saved friends yet. Nearby Wi-Fi Direct phones and Windows/Linux PCs will appear above.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            sliver: SliverList.builder(
+              itemCount: friends.length,
+              itemBuilder: (context, index) => _FriendTile(
+                peer: friends[index],
+                controller: controller,
+              ),
+            ),
+          ),
+        if (controller.hasMoreFriends)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+            sliver: SliverToBoxAdapter(
+              child: Center(
+                child: OutlinedButton.icon(
+                  onPressed: controller.loadMoreFriends,
+                  icon: const Icon(Icons.expand_more),
+                  label: Text(
+                    'Load more friends (${friends.length}/${controller.totalFriendsCount})',
+                  ),
+                ),
+              ),
+            ),
+          )
+        else
+          const SliverToBoxAdapter(child: SizedBox(height: 20)),
       ],
     );
   }
 
   Future<void> _showCreateGroupDialog(BuildContext context) async {
+    final controller = widget.controller;
     final nameCtrl = TextEditingController();
     final selfUser = controller.account?.username.toLowerCase() ?? '';
-    final candidates = <String, String>{};
+    final candidateMap = <String, ({String displayName, String tag, bool verified})>{};
     for (final p in controller.friends) {
-      if (p.username.toLowerCase() != selfUser) {
-        candidates[p.username.toLowerCase()] = p.displayName;
+      final u = p.username.toLowerCase();
+      if (u != selfUser) {
+        candidateMap[u] = (
+          displayName: p.displayName,
+          tag: p.shortTag,
+          verified: true,
+        );
       }
     }
     for (final d in controller.meshEngine.discoveredPeers) {
       final u = d.username.toLowerCase();
       if (u != selfUser && !u.startsWith('ble_')) {
-        candidates.putIfAbsent(u, () => d.displayName);
+        candidateMap.putIfAbsent(
+          u,
+          () => (
+            displayName: d.displayName,
+            tag: d.shortTag,
+            verified: controller.isVerifiedPeer(u),
+          ),
+        );
       }
     }
+    final candidateEntries = candidateMap.entries.toList();
     final selected = <String>{};
 
     await showDialog<void>(
@@ -972,7 +1130,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
                     style: Theme.of(ctx).textTheme.labelMedium,
                   ),
                   const SizedBox(height: 6),
-                  if (candidates.isEmpty)
+                  if (candidateEntries.isEmpty)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Text(
@@ -983,14 +1141,21 @@ class _ChatsAndFriendsPane extends StatelessWidget {
                   else
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxHeight: 220),
-                      child: ListView(
+                      child: ListView.builder(
                         shrinkWrap: true,
-                        children: candidates.entries.map((e) {
+                        itemCount: candidateEntries.length,
+                        itemBuilder: (ctx, idx) {
+                          final e = candidateEntries[idx];
                           final checked = selected.contains(e.key);
                           return CheckboxListTile(
                             dense: true,
                             value: checked,
-                            title: Text(e.value),
+                            title: PeerIdentityTitle(
+                              displayName: e.value.displayName,
+                              shortTag: e.value.tag,
+                              isVerified: e.value.verified,
+                              compactBadge: true,
+                            ),
                             subtitle: Text('@${e.key}'),
                             onChanged: (val) {
                               setDialogState(() {
@@ -1002,7 +1167,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
                               });
                             },
                           );
-                        }).toList(),
+                        },
                       ),
                     ),
                 ],
@@ -1036,6 +1201,7 @@ class _ChatsAndFriendsPane extends StatelessWidget {
   }
 
   Future<void> _connectAndOpenDiscovered(DiscoveredServicePeer d) async {
+    final controller = widget.controller;
     await controller.meshEngine.connectToDiscoveredPeer(
       d.preferredAddress,
       port: d.tcpPort,
@@ -1212,10 +1378,11 @@ class _FriendTile extends StatelessWidget {
         title: Row(
           children: [
             Expanded(
-              child: Text(
-                peer.displayName,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-                overflow: TextOverflow.ellipsis,
+              child: PeerIdentityTitle(
+                displayName: peer.displayName,
+                shortTag: peer.shortTag,
+                isVerified: peer.isFriend,
+                compactBadge: true,
               ),
             ),
             if (peer.isMuted)

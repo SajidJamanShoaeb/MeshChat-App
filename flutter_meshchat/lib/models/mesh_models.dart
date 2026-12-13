@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:uuid/uuid.dart';
+import '../core/crypto/identity_tag_helper.dart';
 
 enum AppThemeOption { system, light, dark }
 
@@ -71,6 +72,16 @@ class LocalAccount {
     this.avatarBase64 = '',
     required this.createdAt,
   });
+
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: publicKeyBase64,
+        username: username,
+      );
+
+  String get taggedDisplayName => IdentityTagHelper.formatTaggedName(
+        displayName,
+        tag: shortTag,
+      );
 
   LocalAccount copyWith({
     String? displayName,
@@ -172,6 +183,16 @@ class PeerContact {
   bool get isOnline => reachability != PeerReachability.offline;
 
   bool get isActiveOnline => reachability != PeerReachability.offline;
+
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: publicKeyBase64,
+        username: username,
+      );
+
+  String get taggedDisplayName => IdentityTagHelper.formatTaggedName(
+        displayName,
+        tag: shortTag,
+      );
 
   PeerContact copyWith({
     String? displayName,
@@ -710,6 +731,16 @@ class RouteAdvertisement {
     this.ipAddress,
   });
 
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: publicKeyBase64,
+        username: peerId,
+      );
+
+  String get taggedDisplayName => IdentityTagHelper.formatTaggedName(
+        displayName,
+        tag: shortTag,
+      );
+
   Map<String, dynamic> toJson() => {
         'peerId': peerId,
         'displayName': displayName,
@@ -980,6 +1011,7 @@ class DiscoveredServicePeer {
   final String keyFingerprint;
   final String publicKeyBase64;
   final String avatarBase64;
+  final String shortTagHint;
   final String transportLabel;
   final Set<String> transports;
   final int tcpPort;
@@ -996,6 +1028,7 @@ class DiscoveredServicePeer {
     required this.keyFingerprint,
     this.publicKeyBase64 = '',
     this.avatarBase64 = '',
+    this.shortTagHint = '',
     required this.transportLabel,
     this.transports = const {},
     required this.tcpPort,
@@ -1005,9 +1038,21 @@ class DiscoveredServicePeer {
 
   DateTime get lastSeen => DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
 
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: publicKeyBase64,
+        username: username,
+        tagHint: shortTagHint,
+      );
+
+  String get taggedDisplayName => IdentityTagHelper.formatTaggedName(
+        displayName,
+        tag: shortTag,
+      );
+
   DiscoveredServicePeer copyWith({
     int? lastSeenMs,
     bool? isOnline,
+    String? shortTagHint,
   }) {
     return DiscoveredServicePeer(
       address: address,
@@ -1019,6 +1064,7 @@ class DiscoveredServicePeer {
       keyFingerprint: keyFingerprint,
       publicKeyBase64: publicKeyBase64,
       avatarBase64: avatarBase64,
+      shortTagHint: shortTagHint ?? this.shortTagHint,
       transportLabel: transportLabel,
       transports: transports,
       tcpPort: tcpPort,
@@ -1086,6 +1132,16 @@ class MeshRouteEntry {
     required this.isDirect,
     this.ipAddress,
   });
+
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: publicKeyBase64,
+        username: peerId,
+      );
+
+  String get taggedDisplayName => IdentityTagHelper.formatTaggedName(
+        displayName,
+        tag: shortTag,
+      );
 }
 
 class UserMeshSettings {
@@ -1399,6 +1455,7 @@ class SosAlertInfo {
   final String senderUsername;
   final String senderDisplayName;
   final String senderAvatarBase64;
+  final String senderPublicKeyBase64;
   final String message;
   final double lat;
   final double lng;
@@ -1416,6 +1473,7 @@ class SosAlertInfo {
     required this.senderUsername,
     required this.senderDisplayName,
     this.senderAvatarBase64 = '',
+    this.senderPublicKeyBase64 = '',
     this.message = 'Emergency SOS Alert!',
     required this.lat,
     required this.lng,
@@ -1430,6 +1488,16 @@ class SosAlertInfo {
   });
 
   bool get hasValidCoordinates => lat != 0.0 || lng != 0.0;
+
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: senderPublicKeyBase64,
+        username: senderUsername,
+      );
+
+  String get taggedDisplayName => IdentityTagHelper.formatTaggedName(
+        senderDisplayName,
+        tag: shortTag,
+      );
 
   SosAlertInfo copyWith({
     String? message,
@@ -1448,6 +1516,7 @@ class SosAlertInfo {
       senderUsername: senderUsername,
       senderDisplayName: senderDisplayName,
       senderAvatarBase64: senderAvatarBase64,
+      senderPublicKeyBase64: senderPublicKeyBase64,
       message: message ?? this.message,
       lat: lat ?? this.lat,
       lng: lng ?? this.lng,
@@ -1467,6 +1536,7 @@ class RadarPeerPin {
   final String username;
   final String displayName;
   final String avatarBase64;
+  final String publicKeyBase64;
   final double lat;
   final double lng;
   final double accuracy;
@@ -1482,6 +1552,7 @@ class RadarPeerPin {
     required this.username,
     required this.displayName,
     this.avatarBase64 = '',
+    this.publicKeyBase64 = '',
     required this.lat,
     required this.lng,
     this.accuracy = 0.0,
@@ -1494,9 +1565,22 @@ class RadarPeerPin {
     this.batteryPercent,
   });
 
+  String get shortTag => IdentityTagHelper.shortHexTag(
+        publicKeyBase64: publicKeyBase64,
+        username: username,
+      );
+
+  String get taggedDisplayName => username == '_focused_target'
+      ? displayName
+      : IdentityTagHelper.formatTaggedName(
+          displayName,
+          tag: shortTag,
+        );
+
   RadarPeerPin copyWith({
     String? displayName,
     String? avatarBase64,
+    String? publicKeyBase64,
     double? lat,
     double? lng,
     double? accuracy,
@@ -1512,6 +1596,7 @@ class RadarPeerPin {
       username: username,
       displayName: displayName ?? this.displayName,
       avatarBase64: avatarBase64 ?? this.avatarBase64,
+      publicKeyBase64: publicKeyBase64 ?? this.publicKeyBase64,
       lat: lat ?? this.lat,
       lng: lng ?? this.lng,
       accuracy: accuracy ?? this.accuracy,

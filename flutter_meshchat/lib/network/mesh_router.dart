@@ -59,44 +59,76 @@ class RelayBlockedDecision extends MeshRoutingDecision {
 }
 
 /// Meshtastic-inspired decentralized Wi-Fi Mesh Router:
-/// - Bounded LRU cache of seen PacketIDs (prevents broadcast storms).
-/// - HopCount TTL decrement per relay hop.
-/// - Store-and-Forward buffer for disconnected/intermittent links.
+/// - O(1) fixed-capacity ring-buffer LRU cache of seen PacketIDs (max 2,000 entries).
+/// - HopCount TTL decrement per relay hop with <=2-hop limit on heavy media.
+/// - Priority-aware Store-and-Forward buffer for disconnected/intermittent links.
 class MeshRouter {
   final int maxSeenPackets;
   final int maxRelayBuffer;
+  static const int maxHeavyMediaHops = 2;
+  static const int seenPacketTtlMs = 90 * 1000;
 
   final Map<String, DirectLinkPeer> _directLinks = {};
   final Map<String, MeshRouteEntry> _routes = {};
   final ListQueue<BufferedRelayPacket> _relayBuffer = ListQueue();
-  final LinkedHashMap<String, int> _seenPackets = LinkedHashMap();
 
-  MeshRouter({this.maxSeenPackets = 1500, this.maxRelayBuffer = 50});
+  // O(1) fixed-capacity circular ring buffer + lookup map (zero removeWhere scans).
+  late final List<String?> _seenRing = List<String?>.filled(maxSeenPackets, null);
+  final Map<String, int> _seenTimestamps = <String, int>{};
+  int _seenCursor = 0;
+
+  MeshRouter({this.maxSeenPackets = 2000, this.maxRelayBuffer = 80});
 
   List<DirectLinkPeer> get directLinks => _directLinks.values.toList();
   List<MeshRouteEntry> get allRoutes => _routes.values.toList();
   MeshRouteEntry? getRoute(String peerId) => _routes[peerId];
+  int get seenCacheSize => _seenTimestamps.length;
+  int get seenCacheCapacity => maxSeenPackets;
+  int get relayBufferSize => _relayBuffer.length;
+
+  static bool isHeavyMediaPacket(MeshPacketType type) {
+    return type == MeshPacketType.fileStart ||
+        type == MeshPacketType.fileChunk ||
+        type == MeshPacketType.videoStart ||
+        type == MeshPacketType.videoChunk;
+  }
+
+  static bool isPriorityControlOrChat(MeshPacketType type) {
+    return type == MeshPacketType.sosAlert ||
+        type == MeshPacketType.sosStop ||
+        type == MeshPacketType.text ||
+        type == MeshPacketType.groupMsg ||
+        type == MeshPacketType.presence ||
+        type == MeshPacketType.ack ||
+        type == MeshPacketType.msgRead;
+  }
 
   void markPacketSeenLocally(String packetId) {
     _recordSeen(packetId);
   }
 
   void _recordSeen(String packetId) {
+    if (packetId.isEmpty || maxSeenPackets <= 0) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    _seenPackets.removeWhere((_, ts) => now - ts > 60000);
-    _seenPackets.remove(packetId);
-    _seenPackets[packetId] = now;
-    while (_seenPackets.length > maxSeenPackets) {
-      _seenPackets.remove(_seenPackets.keys.first);
+    if (_seenTimestamps.containsKey(packetId)) {
+      _seenTimestamps[packetId] = now;
+      return;
     }
+    final evicted = _seenRing[_seenCursor];
+    if (evicted != null) {
+      _seenTimestamps.remove(evicted);
+    }
+    _seenRing[_seenCursor] = packetId;
+    _seenTimestamps[packetId] = now;
+    _seenCursor = (_seenCursor + 1) % maxSeenPackets;
   }
 
   bool hasSeenRecently(String packetId) {
-    final ts = _seenPackets[packetId];
+    final ts = _seenTimestamps[packetId];
     if (ts == null) return false;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - ts > 60000) {
-      _seenPackets.remove(packetId);
+    if (now - ts > seenPacketTtlMs) {
+      _seenTimestamps.remove(packetId);
       return false;
     }
     return true;
@@ -153,15 +185,23 @@ class MeshRouter {
     String localAvatarBase64 = '',
     required String? localIp,
     required int hopLimit,
+    int maxRoutesToAdvertise = 40,
   }) {
-    final advertised = _routes.values
+    final candidates = _routes.values
         .where((r) => r.peerId != localUsername && r.hopCount < hopLimit)
+        .toList()
+      ..sort((a, b) => a.hopCount.compareTo(b.hopCount));
+    final trimmed = candidates.length > maxRoutesToAdvertise
+        ? candidates.sublist(0, maxRoutesToAdvertise)
+        : candidates;
+    final omitAvatars = trimmed.length > 15;
+    final advertised = trimmed
         .map(
           (r) => RouteAdvertisement(
             peerId: r.peerId,
             displayName: r.displayName,
             publicKeyBase64: r.publicKeyBase64,
-            avatarBase64: r.avatarBase64,
+            avatarBase64: omitAvatars ? '' : r.avatarBase64,
             hopsAway: r.hopCount,
             viaNodeName: localDisplayName,
             ipAddress: r.ipAddress,
@@ -225,6 +265,25 @@ class MeshRouter {
     return eligible;
   }
 
+  void _enqueueRelayBuffer(BufferedRelayPacket entry) {
+    while (_relayBuffer.length >= maxRelayBuffer) {
+      // Evict lowest-priority (non-SOS/chat/presence) entry first if possible.
+      BufferedRelayPacket? evictTarget;
+      for (final item in _relayBuffer) {
+        if (!isPriorityControlOrChat(item.packet.type)) {
+          evictTarget = item;
+          break;
+        }
+      }
+      if (evictTarget != null) {
+        _relayBuffer.remove(evictTarget);
+      } else {
+        _relayBuffer.removeFirst();
+      }
+    }
+    _relayBuffer.addLast(entry);
+  }
+
   MeshRoutingDecision handleIncomingPacket({
     required String fromLinkId,
     required MeshPacket packet,
@@ -271,23 +330,38 @@ class MeshRouter {
           ? DeliverToLocalDecision(packet)
           : RelayBlockedDecision('Battery saver threshold active');
     }
-    final effectiveMax =
+
+    final heavyMedia = isHeavyMediaPacket(packet.type);
+    var effectiveMax =
         packet.maxHops < maxConfiguredHops ? packet.maxHops : maxConfiguredHops;
+    if (heavyMedia && effectiveMax > maxHeavyMediaHops) {
+      effectiveMax = maxHeavyMediaHops;
+    }
+
     if (packet.hopCount >= effectiveMax) {
       return isBroadcastOrGroup
           ? DeliverToLocalDecision(packet)
-          : RelayBlockedDecision('HopCount TTL expired');
+          : RelayBlockedDecision(
+              heavyMedia
+                  ? 'Heavy media limited to <=2 hops'
+                  : 'HopCount TTL expired',
+            );
     }
+
+    if (heavyMedia && !isBroadcastOrGroup) {
+      final knownRoute = _routes[packet.receiverId];
+      if (knownRoute != null && knownRoute.hopCount > maxHeavyMediaHops) {
+        return RelayBlockedDecision(
+          'Heavy media target is ${knownRoute.hopCount} hops away (>2 hop limit)',
+        );
+      }
+    }
+
     if (packet.visitedNodes.contains(localUsername)) {
       return DuplicateDroppedDecision();
     }
 
     final nextHop = packet.hopCount + 1;
-    if (nextHop >= effectiveMax && !isBroadcastOrGroup) {
-      // Still allow forwarding when nextHop <= effectiveMax! Wait: if origin hopCount=0,
-      // neighbor nextHop=1, 2nd relay=2 ... up to effectiveMax (5).
-    }
-
     final updatedVisited = [...packet.visitedNodes, localUsername];
     final forwarded = packet.copyWith(
       hopCount: nextHop,
@@ -307,13 +381,11 @@ class MeshRouter {
       if (packet.type == MeshPacketType.voicePcm ||
           packet.type == MeshPacketType.videoFrame ||
           packet.type == MeshPacketType.typing ||
-          packet.type == MeshPacketType.peerGpsSync) {
-        return RelayBlockedDecision('No relay target for ephemeral media');
+          packet.type == MeshPacketType.peerGpsSync ||
+          heavyMedia) {
+        return RelayBlockedDecision('No relay target for media/ephemeral');
       }
-      if (_relayBuffer.length >= maxRelayBuffer) {
-        _relayBuffer.removeFirst();
-      }
-      _relayBuffer.addLast(
+      _enqueueRelayBuffer(
         BufferedRelayPacket(
           packet: forwarded,
           receivedFromLinkId: fromLinkId,
@@ -403,7 +475,9 @@ class MeshRouter {
   void clear() {
     _directLinks.clear();
     _routes.clear();
-    _seenPackets.clear();
+    _seenTimestamps.clear();
+    _seenRing.fillRange(0, _seenRing.length, null);
+    _seenCursor = 0;
     _relayBuffer.clear();
   }
 }

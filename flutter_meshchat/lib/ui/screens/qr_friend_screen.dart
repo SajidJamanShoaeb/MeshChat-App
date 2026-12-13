@@ -9,6 +9,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../models/mesh_models.dart';
 import '../../services/permission_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/identity_badge.dart';
 import '../widgets/user_avatar.dart';
 
 class MeshQrInvite {
@@ -260,8 +261,9 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                       radius: 28,
                     ),
                     const SizedBox(height: 10),
-                    Text(
-                      account.displayName,
+                    PeerIdentityTitle(
+                      displayName: account.displayName,
+                      shortTag: account.shortTag,
                       style: theme.textTheme.titleLarge?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),

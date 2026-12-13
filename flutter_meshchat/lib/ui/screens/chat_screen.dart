@@ -12,6 +12,7 @@ import '../../services/media_download_service.dart';
 import '../../services/permission_service.dart';
 import '../../services/voice_note_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/identity_badge.dart';
 import '../widgets/message_widgets.dart';
 import '../widgets/satellite_lock_dialog.dart';
 import '../widgets/user_avatar.dart';
@@ -52,6 +53,7 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _searchVisible = false;
   String _searchQuery = '';
   int _activeMatchCursor = 0;
+  int _olderDbMatchesCount = 0;
 
   Timer? _typingIdleTimer;
   DateTime? _lastTypingSentAt;
@@ -85,6 +87,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _editingMessage = null;
       _searchVisible = false;
       _searchQuery = '';
+      _olderDbMatchesCount = 0;
       _searchCtrl.clear();
       _msgKeys.clear();
       _locationLoaded = false;
@@ -608,7 +611,11 @@ class _ChatScreenState extends State<ChatScreen> {
       for (final g in widget.controller.groups)
         (key: g.peerKey, title: 'Group: ${g.groupName}', isGroup: true),
       for (final f in widget.controller.friends)
-        (key: f.username, title: '${f.displayName} (@${f.username})', isGroup: false),
+        (
+          key: f.username,
+          title: '${f.displayName} #${f.shortTag} (@${f.username})',
+          isGroup: false,
+        ),
     ];
 
     if (targets.isEmpty) {
@@ -705,21 +712,33 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _showAddMembersDialog(MeshGroup group) async {
     final existing = group.members.map((e) => e.toLowerCase()).toSet();
     final selfUser = widget.controller.account?.username.toLowerCase() ?? '';
-    final candidates = <String, String>{};
+    final candidateMap =
+        <String, ({String displayName, String tag, bool verified})>{};
     for (final p in widget.controller.peers) {
       final u = p.username.toLowerCase();
       if (u != selfUser && !existing.contains(u)) {
-        candidates[u] = p.displayName;
+        candidateMap[u] = (
+          displayName: p.displayName,
+          tag: p.shortTag,
+          verified: p.isFriend,
+        );
       }
     }
     for (final d in widget.controller.meshEngine.discoveredPeers) {
       final u = d.username.toLowerCase();
       if (u != selfUser && !u.startsWith('ble_') && !existing.contains(u)) {
-        candidates.putIfAbsent(u, () => d.displayName);
+        candidateMap.putIfAbsent(
+          u,
+          () => (
+            displayName: d.displayName,
+            tag: d.shortTag,
+            verified: widget.controller.isVerifiedPeer(u),
+          ),
+        );
       }
     }
 
-    if (candidates.isEmpty) {
+    if (candidateMap.isEmpty) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -729,6 +748,7 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
 
+    final candidateEntries = candidateMap.entries.toList();
     final selected = <String>{};
     await showDialog<void>(
       context: context,
@@ -739,13 +759,20 @@ class _ChatScreenState extends State<ChatScreen> {
             width: 340,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 260),
-              child: ListView(
+              child: ListView.builder(
                 shrinkWrap: true,
-                children: candidates.entries.map((e) {
+                itemCount: candidateEntries.length,
+                itemBuilder: (ctx, idx) {
+                  final e = candidateEntries[idx];
                   return CheckboxListTile(
                     dense: true,
                     value: selected.contains(e.key),
-                    title: Text(e.value),
+                    title: PeerIdentityTitle(
+                      displayName: e.value.displayName,
+                      shortTag: e.value.tag,
+                      isVerified: e.value.verified,
+                      compactBadge: true,
+                    ),
                     subtitle: Text('@${e.key}'),
                     onChanged: (val) {
                       setDialogState(() {
@@ -757,7 +784,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       });
                     },
                   );
-                }).toList(),
+                },
               ),
             ),
           ),
@@ -830,22 +857,40 @@ class _ChatScreenState extends State<ChatScreen> {
         await showDialog<void>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: Text(group.groupName),
+            title: Text('${group.groupName} (${group.members.length} members)'),
             content: SizedBox(
               width: 320,
-              child: ListView(
-                shrinkWrap: true,
-                children: [
-                  Text('${group.members.length} members:'),
-                  const SizedBox(height: 8),
-                  ...group.members.map(
-                    (m) => ListTile(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 320),
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: group.members.length,
+                  itemBuilder: (ctx, idx) {
+                    final m = group.members[idx];
+                    final peer = widget.controller.findPeer(m);
+                    final isSelf = m.toLowerCase() ==
+                        (widget.controller.account?.username.toLowerCase() ?? '');
+                    final displayName = isSelf
+                        ? (widget.controller.account?.displayName ?? m)
+                        : (peer?.displayName ?? m);
+                    final tag = isSelf
+                        ? (widget.controller.account?.shortTag ??
+                            widget.controller.tagForPeer(m))
+                        : widget.controller.tagForPeer(m);
+                    final verified = isSelf || widget.controller.isVerifiedPeer(m);
+                    return ListTile(
                       dense: true,
                       leading: const Icon(Icons.person_outline),
-                      title: Text('@$m'),
-                    ),
-                  ),
-                ],
+                      title: PeerIdentityTitle(
+                        displayName: displayName,
+                        shortTag: tag,
+                        isVerified: verified,
+                        compactBadge: true,
+                      ),
+                      subtitle: Text(isSelf ? '@$m (You)' : '@$m'),
+                    );
+                  },
+                ),
               ),
             ),
             actions: [
@@ -1089,13 +1134,23 @@ class _ChatScreenState extends State<ChatScreen> {
                       Row(
                         children: [
                           Flexible(
-                            child: Text(
-                              group != null ? group.groupName : peer!.displayName,
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w600,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            child: group != null
+                                ? Text(
+                                    group.groupName,
+                                    style: theme.textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  )
+                                : PeerIdentityTitle(
+                                    displayName: peer!.displayName,
+                                    shortTag: peer.shortTag,
+                                    isVerified: peer.isFriend,
+                                    compactBadge: true,
+                                    style: theme.textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                           ),
                           if (isMuted) ...[
                             const SizedBox(width: 6),
@@ -1263,11 +1318,27 @@ class _ChatScreenState extends State<ChatScreen> {
                     child: TextField(
                       controller: _searchCtrl,
                       autofocus: true,
-                      onChanged: (v) {
+                      onChanged: (v) async {
                         setState(() {
                           _searchQuery = v;
                           _activeMatchCursor = 0;
+                          _olderDbMatchesCount = 0;
                         });
+                        final trimmed = v.trim();
+                        if (trimmed.isNotEmpty &&
+                            widget.controller.hasMoreOlderMessages) {
+                          final dbMatches = await widget.controller
+                              .searchConversationMessages(
+                                  _conversationKey, trimmed);
+                          if (!mounted || _searchQuery.trim() != trimmed) return;
+                          final loadedIds = messages.map((m) => m.id).toSet();
+                          final extra = dbMatches
+                              .where((m) => !loadedIds.contains(m.id))
+                              .length;
+                          if (extra > 0) {
+                            setState(() => _olderDbMatchesCount = extra);
+                          }
+                        }
                       },
                       decoration: const InputDecoration(
                         hintText: 'Search messages...',
@@ -1276,6 +1347,18 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                     ),
                   ),
+                  if (_olderDbMatchesCount > 0 &&
+                      widget.controller.hasMoreOlderMessages) ...[
+                    const SizedBox(width: 6),
+                    TextButton(
+                      onPressed: () async {
+                        await widget.controller.loadOlderMessages();
+                        if (!mounted) return;
+                        setState(() => _olderDbMatchesCount = 0);
+                      },
+                      child: Text('Load older (+$_olderDbMatchesCount)'),
+                    ),
+                  ],
                   if (matchedIds.isNotEmpty) ...[
                     const SizedBox(width: 8),
                     Text('${safeCursor + 1}/${matchedIds.length}'),
@@ -1302,6 +1385,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     onPressed: () => setState(() {
                       _searchVisible = false;
                       _searchQuery = '';
+                      _olderDbMatchesCount = 0;
                       _searchCtrl.clear();
                     }),
                   ),
@@ -1367,15 +1451,34 @@ class _ChatScreenState extends State<ChatScreen> {
               : ListView.builder(
                   controller: _scrollCtrl,
                   padding: const EdgeInsets.all(14),
-                  itemCount: messages.length,
+                  itemCount: messages.length +
+                      (widget.controller.hasMoreOlderMessages ? 1 : 0),
                   itemBuilder: (context, index) {
-                    final msg = messages[index];
+                    final hasLoadHeader = widget.controller.hasMoreOlderMessages;
+                    if (hasLoadHeader && index == 0) {
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Center(
+                          child: OutlinedButton.icon(
+                            onPressed: widget.controller.loadOlderMessages,
+                            icon: const Icon(Icons.history, size: 18),
+                            label: Text(
+                              'Load older messages (${messages.length}/${widget.controller.totalActiveMessagesCount})',
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    final msg = messages[hasLoadHeader ? index - 1 : index];
                     return KeyedSubtree(
                       key: _keyForMessage(msg.id),
                       child: RichMessageBubble(
                         message: msg,
                         selfUsername: selfUsername,
                         showSenderName: _isGroup && !msg.isOutgoing,
+                        senderTag: _isGroup && !msg.isOutgoing
+                            ? widget.controller.tagForPeer(msg.senderId)
+                            : null,
                         transferProgress: widget.controller.meshEngine
                             .transferProgressFor(msg.id),
                         isDownloading: _downloadingIds.contains(msg.id),

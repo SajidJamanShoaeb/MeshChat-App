@@ -6,6 +6,7 @@ import '../../models/mesh_models.dart';
 import '../../network/platform_bridge.dart';
 import '../../services/app_lock_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/identity_badge.dart';
 import '../widgets/user_avatar.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -239,6 +240,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
+                if (account != null) ...[
+                  const SizedBox(height: 4),
+                  PeerIdentityTitle(
+                    displayName: account.displayName,
+                    shortTag: account.shortTag,
+                    isVerified: true,
+                    compactBadge: true,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 Row(
                   children: [

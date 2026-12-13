@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/crypto/crypto_service.dart';
+import '../core/crypto/identity_tag_helper.dart';
 import '../core/db/local_database.dart';
 import '../core/location/offline_location_helper.dart';
 import '../core/media/image_compression_service.dart';
@@ -80,6 +81,14 @@ class AppController extends ChangeNotifier {
     };
   }
 
+  int _friendsPageLimit = 50;
+  int _totalFriendsCount = 0;
+  String _peerSearchQuery = '';
+  int _activeMessageLimit = 80;
+  int _totalActiveMessagesCount = 0;
+  final Map<String, PeerContact> _peersByUsername = {};
+  final Set<String> _verifiedFriendUsernames = {};
+
   LocalAccount? get account => _account;
   UserMeshSettings get settings => _settings;
   List<PeerContact> get peers => _peers;
@@ -91,6 +100,12 @@ class AppController extends ChangeNotifier {
   String? get selectedGroupId => _selectedGroupId;
   String? get authError => _authError;
   bool get isBusy => _isBusy;
+  String get peerSearchQuery => _peerSearchQuery;
+  int get totalFriendsCount => _totalFriendsCount;
+  bool get hasMoreFriends => friends.length < _totalFriendsCount;
+  bool get hasMoreOlderMessages =>
+      _activeMessages.length < _totalActiveMessagesCount;
+  int get totalActiveMessagesCount => _totalActiveMessagesCount;
   GpsFix? get latestOwnGps => meshEngine.latestOwnGps;
   GpsFix? get relayedPhoneGps => meshEngine.relayedPhoneGps;
   GpsFix? get bestAvailableGps =>
@@ -104,6 +119,29 @@ class AppController extends ChangeNotifier {
   double get sosBtnYFraction => _sosBtnYFraction;
   bool get isAppLocked => _isAppLocked;
 
+  bool isVerifiedPeer(String username) =>
+      _verifiedFriendUsernames.contains(username.trim().toLowerCase());
+
+  PeerContact? findPeer(String username) =>
+      _peersByUsername[username.trim().toLowerCase()];
+
+  String tagForPeer(
+    String username, {
+    String? publicKeyBase64,
+    String? hint,
+  }) {
+    final norm = username.trim().toLowerCase();
+    final cached = _peersByUsername[norm];
+    final pk = (publicKeyBase64 != null && publicKeyBase64.isNotEmpty)
+        ? publicKeyBase64
+        : (cached?.publicKeyBase64 ?? '');
+    return IdentityTagHelper.shortHexTag(
+      publicKeyBase64: pk,
+      username: norm,
+      tagHint: hint,
+    );
+  }
+
   /// Never shows the Android permission banner once permissions are granted
   /// OR while Wi-Fi/BLE mesh discovery is already actively running.
   bool get hasPermissions =>
@@ -114,8 +152,11 @@ class AppController extends ChangeNotifier {
 
   PeerContact? get selectedPeer {
     if (_selectedPeerUsername == null) return null;
+    final norm = _selectedPeerUsername!.trim().toLowerCase();
+    final cached = _peersByUsername[norm];
+    if (cached != null) return cached;
     for (final p in _peers) {
-      if (p.username == _selectedPeerUsername) return p;
+      if (p.username.toLowerCase() == norm) return p;
     }
     return null;
   }
@@ -430,6 +471,13 @@ class AppController extends ChangeNotifier {
     _isAppLocked = false;
     _backgroundedAt = null;
     _peers = [];
+    _peersByUsername.clear();
+    _verifiedFriendUsernames.clear();
+    _totalFriendsCount = 0;
+    _friendsPageLimit = 50;
+    _peerSearchQuery = '';
+    _activeMessageLimit = 80;
+    _totalActiveMessagesCount = 0;
     _groups = [];
     _activeMessages = [];
     _stories = [];
@@ -443,10 +491,16 @@ class AppController extends ChangeNotifier {
   Future<void> openChat(String peerUsername) async {
     _selectedGroupId = null;
     _selectedPeerUsername = peerUsername;
+    _activeMessageLimit = 80;
+    _totalActiveMessagesCount = 0;
     meshEngine.setActiveChatPeer(peerUsername);
     notifyListeners();
     if (_account != null) {
       await db.clearUnread(_account!.username, peerUsername);
+      final target = await db.getPeer(_account!.username, peerUsername);
+      if (target != null) {
+        _peersByUsername[peerUsername.trim().toLowerCase()] = target;
+      }
       await _reloadPeers();
       await _reloadMessages(peerUsername);
       unawaited(meshEngine.markConversationRead(peerUsername));
@@ -463,6 +517,8 @@ class AppController extends ChangeNotifier {
   Future<void> openGroupChat(String groupId) async {
     _selectedPeerUsername = null;
     _selectedGroupId = groupId;
+    _activeMessageLimit = 80;
+    _totalActiveMessagesCount = 0;
     final convKey = 'group:$groupId';
     meshEngine.setActiveChatPeer(convKey);
     notifyListeners();
@@ -477,6 +533,8 @@ class AppController extends ChangeNotifier {
   void closeChat() {
     _selectedPeerUsername = null;
     _selectedGroupId = null;
+    _activeMessageLimit = 80;
+    _totalActiveMessagesCount = 0;
     meshEngine.setActiveChatPeer(null);
     notifyListeners();
   }
@@ -990,9 +1048,67 @@ class AppController extends ChangeNotifier {
   Future<void> markStoryViewed(MeshStory story) =>
       meshEngine.markStoryViewed(story);
 
+  Future<void> setPeerSearchQuery(String query) async {
+    _peerSearchQuery = query.trim();
+    _friendsPageLimit = 50;
+    await _reloadPeers();
+  }
+
+  Future<void> loadMoreFriends() async {
+    if (!hasMoreFriends) return;
+    _friendsPageLimit += 50;
+    await _reloadPeers();
+  }
+
+  Future<void> loadOlderMessages() async {
+    final convKey = _selectedGroupId != null
+        ? 'group:$_selectedGroupId'
+        : _selectedPeerUsername;
+    if (convKey == null || !hasMoreOlderMessages) return;
+    _activeMessageLimit += 80;
+    await _reloadMessages(convKey);
+  }
+
+  Future<List<ChatMessage>> searchConversationMessages(
+    String conversationKey,
+    String query,
+  ) async {
+    if (_account == null) return const [];
+    return db.searchMessages(_account!.username, conversationKey, query);
+  }
+
   Future<void> _reloadPeers() async {
     if (_account == null) return;
-    _peers = await db.getPeers(_account!.username);
+    final owner = _account!.username;
+    final page = await db.getPeersPage(
+      owner,
+      limit: _friendsPageLimit,
+      offset: 0,
+      friendsOnly: true,
+      searchQuery: _peerSearchQuery,
+    );
+    _totalFriendsCount = await db.getPeersCount(
+      owner,
+      friendsOnly: true,
+      searchQuery: _peerSearchQuery,
+    );
+    final allFriendsForLookup = await db.getPeersPage(
+      owner,
+      limit: 2000,
+      offset: 0,
+      friendsOnly: true,
+    );
+    _verifiedFriendUsernames
+      ..clear()
+      ..addAll(allFriendsForLookup.map((p) => p.username.trim().toLowerCase()));
+    _peersByUsername.clear();
+    for (final p in allFriendsForLookup) {
+      _peersByUsername[p.username.trim().toLowerCase()] = p;
+    }
+    for (final p in page) {
+      _peersByUsername[p.username.trim().toLowerCase()] = p;
+    }
+    _peers = page;
     notifyListeners();
   }
 
@@ -1004,7 +1120,15 @@ class AppController extends ChangeNotifier {
 
   Future<void> _reloadMessages(String conversationKey) async {
     if (_account == null) return;
-    _activeMessages = await db.getMessages(_account!.username, conversationKey);
+    final owner = _account!.username;
+    _totalActiveMessagesCount =
+        await db.getMessagesCount(owner, conversationKey);
+    _activeMessages = await db.getMessagesPage(
+      owner,
+      conversationKey,
+      limit: _activeMessageLimit,
+      offset: 0,
+    );
     notifyListeners();
   }
 
