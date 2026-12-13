@@ -159,16 +159,17 @@ class _OfflineSurvivalAiCardState extends State<OfflineSurvivalAiCard> {
                         onSubmitted: _ask,
                         decoration: const InputDecoration(
                           hintText:
-                              'Ask e.g. "snake bite", "পানি বিশুদ্ধ", "CPR"...',
+                              'Banglish, বাংলা, or EN: "sapa katla ki korbo", "rokto bondho"...',
                           isDense: true,
                           prefixIcon: Icon(Icons.psychology_alt_outlined),
                         ),
                       ),
                     ),
                     const SizedBox(width: 8),
-                    FilledButton(
+                    FilledButton.icon(
                       onPressed: () => _ask(_queryCtrl.text),
-                      child: const Text('Ask'),
+                      icon: const Icon(Icons.search, size: 18),
+                      label: const Text('Ask'),
                     ),
                   ],
                 ),
@@ -192,6 +193,7 @@ class _OfflineSurvivalAiCardState extends State<OfflineSurvivalAiCard> {
               final primarySteps = primaryBn ? ans.stepsBn : ans.stepsEn;
               final secondarySteps = primaryBn ? ans.stepsEn : ans.stepsBn;
               final primaryWarn = primaryBn ? ans.warningBn : ans.warningEn;
+              final secondaryWarn = primaryBn ? ans.warningEn : ans.warningBn;
 
               return Card(
                 margin: const EdgeInsets.symmetric(vertical: 6),
@@ -219,6 +221,25 @@ class _OfflineSurvivalAiCardState extends State<OfflineSurvivalAiCard> {
                               ),
                             ),
                           ),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primaryContainer,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              ans.matchedLanguageHint,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: theme.colorScheme.onPrimaryContainer,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 10,
+                              ),
+                            ),
+                          ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
@@ -243,6 +264,7 @@ class _OfflineSurvivalAiCardState extends State<OfflineSurvivalAiCard> {
                         secondaryTitle,
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.primary,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                       const SizedBox(height: 10),
@@ -291,38 +313,44 @@ class _OfflineSurvivalAiCardState extends State<OfflineSurvivalAiCard> {
                           ],
                         ),
                       ),
-                      Theme(
-                        data: theme.copyWith(dividerColor: Colors.transparent),
-                        child: ExpansionTile(
-                          tilePadding: EdgeInsets.zero,
-                          dense: true,
-                          title: Text(
-                            primaryBn
-                                ? 'View English Translation'
-                                : 'বাংলায় দেখুন (Bengali Guide)',
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: theme.colorScheme.primary,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          children: [
-                            for (int i = 0; i < secondarySteps.length; i++)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 5),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text('${i + 1}. '),
-                                    Expanded(
-                                      child: Text(
-                                        secondarySteps[i],
-                                        style: theme.textTheme.bodySmall,
-                                      ),
-                                    ),
-                                  ],
+                      const Divider(height: 20),
+                      Text(
+                        primaryBn
+                            ? 'English Steps ($secondaryTitle)'
+                            : 'বাংলায় ধাপসমূহ ($secondaryTitle)',
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: theme.colorScheme.primary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      for (int i = 0; i < secondarySteps.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 5),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${i + 1}. ',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                          ],
+                              Expanded(
+                                child: Text(
+                                  secondarySteps[i],
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      const SizedBox(height: 4),
+                      Text(
+                        secondaryWarn,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.error,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
