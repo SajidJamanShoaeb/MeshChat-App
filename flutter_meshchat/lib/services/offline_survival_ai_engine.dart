@@ -154,7 +154,6 @@ class OfflineSurvivalAiEngine {
     'jonyo',
     'jonno',
     'kono',
-    'ki',
     'কি',
     'করব',
     'করবো',
