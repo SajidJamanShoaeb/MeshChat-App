@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../state/app_controller.dart';
 import '../widgets/user_avatar.dart';
+import 'qr_friend_screen.dart';
 
 class MeshMonitorScreen extends StatelessWidget {
   final AppController controller;
@@ -48,6 +49,19 @@ class MeshMonitorScreen extends StatelessWidget {
                       onPressed: controller.scanMeshNow,
                       icon: const Icon(Icons.radar),
                       label: const Text('Scan'),
+                    ),
+                    const SizedBox(width: 6),
+                    IconButton.filledTonal(
+                      tooltip: 'My QR & Scan Friend',
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                QrFriendScreen(controller: controller),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.qr_code_scanner),
                     ),
                   ],
                 ),

@@ -12,6 +12,8 @@ import '../models/mesh_models.dart';
 import '../network/platform_bridge.dart';
 import '../network/voice_call_engine.dart';
 import '../network/wifi_mesh_engine.dart';
+import '../services/app_lock_service.dart';
+import '../services/survival_tools_service.dart';
 
 class AppController extends ChangeNotifier {
   final LocalDatabase db = LocalDatabase();
@@ -38,6 +40,11 @@ class AppController extends ChangeNotifier {
   List<BreadcrumbPoint> _breadcrumbs = [];
   bool _isSosAlarmPlaying = false;
   bool _gpsPollingStarted = false;
+  bool _sosBtnSnapRight = true;
+  double _sosBtnYFraction = 0.48;
+  bool _isAppLocked = false;
+  DateTime? _backgroundedAt;
+  final SurvivalToolsService survivalTools = SurvivalToolsService();
 
   AppController() {
     voiceCallEngine = VoiceCallEngine()..addListener(notifyListeners);
@@ -93,6 +100,9 @@ class AppController extends ChangeNotifier {
   List<SosAlertInfo> get activeSosAlerts => meshEngine.activeSosAlerts;
   bool get isSelfSosActive => meshEngine.isSelfSosActive;
   bool get isSosAlarmPlaying => _isSosAlarmPlaying;
+  bool get sosBtnSnapRight => _sosBtnSnapRight;
+  double get sosBtnYFraction => _sosBtnYFraction;
+  bool get isAppLocked => _isAppLocked;
 
   /// Never shows the Android permission banner once permissions are granted
   /// OR while Wi-Fi/BLE mesh discovery is already actively running.
@@ -142,6 +152,10 @@ class AppController extends ChangeNotifier {
       }
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
       if (_account != null) {
+        if (_settings.appLockEnabled &&
+            (_settings.hasAppPin || _settings.biometricLockEnabled)) {
+          _isAppLocked = true;
+        }
         await db.markAllPeersOffline(_account!.username);
         await _reloadPeers();
         await _reloadGroups();
@@ -203,7 +217,19 @@ class AppController extends ChangeNotifier {
 
   Future<void> setAppForeground(bool foreground) async {
     _isForeground = foreground;
-    if (foreground) {
+    if (!foreground) {
+      _backgroundedAt ??= DateTime.now();
+    } else {
+      final leftAt = _backgroundedAt;
+      _backgroundedAt = null;
+      if (leftAt != null &&
+          _account != null &&
+          _settings.appLockEnabled &&
+          (_settings.hasAppPin || _settings.biometricLockEnabled) &&
+          DateTime.now().difference(leftAt).inSeconds >= 45) {
+        _isAppLocked = true;
+        notifyListeners();
+      }
       final latestPerm = await PlatformBridge.hasWifiMeshPermissions();
       if (latestPerm != _hasPermissions) {
         _hasPermissions = latestPerm;
@@ -215,6 +241,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> onAppDetached() async {
     _isForeground = false;
+    await survivalTools.stopAll();
     await _stopGpsAndBreadcrumbs();
     await muteSosAlarm();
     try {
@@ -273,6 +300,8 @@ class AppController extends ChangeNotifier {
 
       // Immediately unlock UI & transition to Chats / Home screen (< 1s)
       _account = account;
+      _isAppLocked = false;
+      _backgroundedAt = null;
       _isBusy = false;
       notifyListeners();
 
@@ -315,6 +344,8 @@ class AppController extends ChangeNotifier {
       await db.setSetting('active_username', existing.username);
 
       _account = existing;
+      _isAppLocked = false;
+      _backgroundedAt = null;
       _isBusy = false;
       notifyListeners();
 
@@ -381,6 +412,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    await survivalTools.stopAll();
     await _stopGpsAndBreadcrumbs();
     await muteSosAlarm();
     if (meshEngine.isSelfSosActive) {
@@ -391,6 +423,8 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
     await db.setSetting('active_username', '');
     _account = null;
+    _isAppLocked = false;
+    _backgroundedAt = null;
     _peers = [];
     _groups = [];
     _activeMessages = [];
@@ -471,6 +505,56 @@ class AppController extends ChangeNotifier {
     );
     await _reloadPeers();
     await openChat(peer.username);
+  }
+
+  Future<String?> addFriendFromQr({
+    required String username,
+    required String displayName,
+    String publicKeyBase64 = '',
+    bool openAfterAdd = true,
+  }) async {
+    final self = _account;
+    if (self == null) return 'Please sign in first.';
+    final cleanUser =
+        username.trim().toLowerCase().replaceAll('@', '').replaceAll(' ', '');
+    if (cleanUser.length < 2) {
+      return 'Invalid friend username in QR code.';
+    }
+    if (cleanUser == self.username.toLowerCase()) {
+      return 'That QR code belongs to your own account (@$cleanUser).';
+    }
+
+    final cleanName = displayName.trim().isEmpty ? cleanUser : displayName.trim();
+    final prev = await db.getPeer(self.username, cleanUser);
+    final mergedKey =
+        publicKeyBase64.trim().isNotEmpty ? publicKeyBase64.trim() : (prev?.publicKeyBase64 ?? '');
+
+    await db.upsertPeer(
+      PeerContact(
+        ownerUsername: self.username,
+        username: cleanUser,
+        displayName: cleanName,
+        publicKeyBase64: mergedKey,
+        avatarBase64: prev?.avatarBase64 ?? '',
+        isFriend: true,
+        reachability: prev?.reachability ?? PeerReachability.offline,
+        hopCount: prev?.hopCount ?? 1,
+        viaPeerName: prev?.viaPeerName,
+        wifiIp: prev?.effectiveWifiIp,
+        bleDeviceId: prev?.effectiveBleDeviceId,
+        lastIpAddress: prev?.lastIpAddress,
+        deviceAddress: prev?.deviceAddress,
+        lastMessagePreview: prev?.lastMessagePreview ?? 'Added via QR code',
+        lastSeenMs: prev?.lastSeenMs ?? 0,
+        isMuted: prev?.isMuted ?? false,
+      ),
+    );
+    await _reloadPeers();
+    unawaited(meshEngine.manualScanBurst());
+    if (openAfterAdd) {
+      await openChat(cleanUser);
+    }
+    return null;
   }
 
   Future<void> clearChat(String peerUsername) async {
@@ -610,6 +694,16 @@ class AppController extends ChangeNotifier {
       'sos_beacon_enabled',
       updated.sosBeaconEnabled.toString(),
     );
+    await db.setSetting(
+      'app_lock_enabled',
+      updated.appLockEnabled.toString(),
+    );
+    await db.setSetting('app_pin_hash', updated.appPinHash);
+    await db.setSetting('app_pin_salt', updated.appPinSalt);
+    await db.setSetting(
+      'biometric_lock_enabled',
+      updated.biometricLockEnabled.toString(),
+    );
 
     if (!updated.sosBeaconEnabled) {
       if (meshEngine.isSelfSosActive) {
@@ -632,6 +726,16 @@ class AppController extends ChangeNotifier {
     final radarStr = await db.getSetting('tactical_radar_enabled');
     final crumbStr = await db.getSetting('breadcrumb_tracker_enabled');
     final sosStr = await db.getSetting('sos_beacon_enabled');
+    final sosRightStr = await db.getSetting('sos_btn_snap_right');
+    final sosYStr = await db.getSetting('sos_btn_y_fraction');
+    final lockEnabledStr = await db.getSetting('app_lock_enabled');
+    final pinHashStr = await db.getSetting('app_pin_hash');
+    final pinSaltStr = await db.getSetting('app_pin_salt');
+    final bioStr = await db.getSetting('biometric_lock_enabled');
+
+    _sosBtnSnapRight = sosRightStr == null ? true : sosRightStr == 'true';
+    _sosBtnYFraction =
+        (double.tryParse(sosYStr ?? '') ?? 0.48).clamp(0.08, 0.88);
 
     _settings = UserMeshSettings(
       themeOption: AppThemeOption.values.firstWhere(
@@ -647,6 +751,124 @@ class AppController extends ChangeNotifier {
       tacticalRadarEnabled: radarStr == null ? true : radarStr == 'true',
       breadcrumbTrackerEnabled: crumbStr == null ? false : crumbStr == 'true',
       sosBeaconEnabled: sosStr == null ? true : sosStr == 'true',
+      appLockEnabled: lockEnabledStr == null ? false : lockEnabledStr == 'true',
+      appPinHash: pinHashStr ?? '',
+      appPinSalt: pinSaltStr ?? '',
+      biometricLockEnabled: bioStr == null ? false : bioStr == 'true',
+    );
+  }
+
+  void lockAppNow() {
+    if (_account == null) return;
+    _isAppLocked = true;
+    notifyListeners();
+  }
+
+  Future<bool> unlockWithPin(String pin) async {
+    if (!_settings.hasAppPin) return false;
+    final ok = await CryptoService.verifyPinSha256(
+      pin,
+      _settings.appPinSalt,
+      _settings.appPinHash,
+    );
+    if (ok) {
+      _isAppLocked = false;
+      _backgroundedAt = null;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> unlockWithPassword(String password) async {
+    final acc = _account;
+    if (acc == null) return false;
+    final ok = await CryptoService.verifyPassword(
+      password,
+      acc.passwordSalt,
+      acc.passwordHash,
+    );
+    if (ok) {
+      _isAppLocked = false;
+      _backgroundedAt = null;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> unlockWithBiometrics() async {
+    final ok = await AppLockService.authenticateBiometric(
+      reason: 'Unlock MeshChat (@${_account?.username ?? "user"})',
+    );
+    if (ok) {
+      _isAppLocked = false;
+      _backgroundedAt = null;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<void> setAppPin(String pin) async {
+    final salt = CryptoService.generateSaltBase64();
+    final hash = await CryptoService.hashPinSha256(pin, salt);
+    await updateSettings(
+      _settings.copyWith(
+        appPinHash: hash,
+        appPinSalt: salt,
+        appLockEnabled: true,
+      ),
+    );
+  }
+
+  Future<void> clearAppPin() async {
+    await updateSettings(
+      _settings.copyWith(
+        appPinHash: '',
+        appPinSalt: '',
+        appLockEnabled: false,
+        biometricLockEnabled: false,
+      ),
+    );
+  }
+
+  Future<String?> updateAccountPassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final current = _account;
+    if (current == null) return 'No active offline account.';
+    if (newPassword.length < 4) {
+      return 'New password must be at least 4 characters.';
+    }
+    final valid = await CryptoService.verifyPassword(
+      currentPassword,
+      current.passwordSalt,
+      current.passwordHash,
+    );
+    if (!valid) {
+      return 'Current account password is incorrect.';
+    }
+    final newSalt = CryptoService.generateSaltBase64();
+    final newHash = await CryptoService.hashPassword(newPassword, newSalt);
+    final updated = current.copyWith(
+      passwordHash: newHash,
+      passwordSalt: newSalt,
+    );
+    await db.saveAccount(updated);
+    _account = updated;
+    notifyListeners();
+    return null;
+  }
+
+  Future<void> saveSosButtonPosition({
+    required bool snapRight,
+    required double yFraction,
+  }) async {
+    _sosBtnSnapRight = snapRight;
+    _sosBtnYFraction = yFraction.clamp(0.08, 0.88);
+    await db.setSetting('sos_btn_snap_right', _sosBtnSnapRight.toString());
+    await db.setSetting(
+      'sos_btn_y_fraction',
+      _sosBtnYFraction.toStringAsFixed(4),
     );
   }
 

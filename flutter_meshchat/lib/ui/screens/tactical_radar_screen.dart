@@ -7,6 +7,8 @@ import '../../core/location/offline_location_helper.dart';
 import '../../models/mesh_models.dart';
 import '../../network/platform_bridge.dart';
 import '../../state/app_controller.dart';
+import '../widgets/offline_survival_ai_card.dart';
+import '../widgets/survival_tools_card.dart';
 
 class TacticalRadarScreen extends StatefulWidget {
   final AppController controller;
@@ -38,6 +40,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
   double _rangeMeters = 1000.0;
   bool _headingUp = true;
   bool _controlsExpanded = false;
+  int _viewMode = 0;
   String? _selectedPeerUsername;
 
   @override
@@ -127,50 +130,84 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
 
     final bodyContent = Column(
       children: [
-        _buildQuickControlHeader(context, ctrl, settings, ownGps),
-        if (!settings.tacticalRadarEnabled)
-          Expanded(
-            child: Center(
-              child: Card(
-                margin: const EdgeInsets.all(24),
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.radar_outlined,
-                        size: 56,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        'Tactical Radar & Live Beacon is OFF',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+          child: SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<int>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(
+                  value: 0,
+                  icon: Icon(Icons.radar, size: 18),
+                  label: Text('Radar'),
+                ),
+                ButtonSegment(
+                  value: 1,
+                  icon: Icon(Icons.flashlight_on, size: 18),
+                  label: Text('Morse & Whistle'),
+                ),
+                ButtonSegment(
+                  value: 2,
+                  icon: Icon(Icons.medical_services_outlined, size: 18),
+                  label: Text('Rescue AI'),
+                ),
+              ],
+              selected: {_viewMode},
+              onSelectionChanged: (sel) =>
+                  setState(() => _viewMode = sel.first),
+            ),
+          ),
+        ),
+        if (_viewMode == 1)
+          Expanded(child: SurvivalToolsCard(service: ctrl.survivalTools))
+        else if (_viewMode == 2)
+          const Expanded(child: OfflineSurvivalAiCard())
+        else ...[
+          _buildQuickControlHeader(context, ctrl, settings, ownGps),
+          if (!settings.tacticalRadarEnabled)
+            Expanded(
+              child: Center(
+                child: Card(
+                  margin: const EdgeInsets.all(24),
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.radar_outlined,
+                          size: 56,
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
-                      ),
-                      const SizedBox(height: 6),
-                      const Text(
-                        'Turn ON "Tactical Radar & Live Beacon" above to broadcast bearings and view teammates without offline map tiles.',
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 14),
-                      FilledButton.icon(
-                        onPressed: () => ctrl.updateSettings(
-                          settings.copyWith(tacticalRadarEnabled: true),
+                        const SizedBox(height: 12),
+                        Text(
+                          'Tactical Radar & Live Beacon is OFF',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
-                        icon: const Icon(Icons.power_settings_new),
-                        label: const Text('Enable Tactical Radar'),
-                      ),
-                    ],
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Turn ON "Tactical Radar & Live Beacon" above to broadcast bearings and view teammates without offline map tiles.',
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 14),
+                        FilledButton.icon(
+                          onPressed: () => ctrl.updateSettings(
+                            settings.copyWith(tacticalRadarEnabled: true),
+                          ),
+                          icon: const Icon(Icons.power_settings_new),
+                          label: const Text('Enable Tactical Radar'),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          )
-        else
-          Expanded(
+            )
+          else
+            Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final isWide = constraints.maxWidth >= 760;
@@ -283,6 +320,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
               },
             ),
           ),
+        ],
       ],
     );
 

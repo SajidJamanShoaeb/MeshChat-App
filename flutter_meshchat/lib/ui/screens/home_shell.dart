@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../core/location/offline_location_helper.dart';
 import '../../core/theme/app_theme.dart';
@@ -7,6 +8,7 @@ import '../../state/app_controller.dart';
 import '../widgets/user_avatar.dart';
 import 'chat_screen.dart';
 import 'mesh_monitor_screen.dart';
+import 'qr_friend_screen.dart';
 import 'settings_screen.dart';
 import 'story_viewer_screen.dart';
 import 'tactical_radar_screen.dart';
@@ -109,19 +111,10 @@ class _HomeShellState extends State<HomeShell> {
               ],
             );
 
-            final sosFab = ctrl.settings.sosBeaconEnabled
-                ? _SosHoldButton(
-                    isSosActive: ctrl.isSelfSosActive,
-                    onTriggerSos: ctrl.triggerSos,
-                    onStopSos: ctrl.stopSos,
-                  )
-                : null;
-
             final radarBadgeCount = sosAlerts.length;
 
             if (isWide) {
               return Scaffold(
-                floatingActionButton: sosFab,
                 body: Row(
                   children: [
                     NavigationRail(
@@ -188,13 +181,23 @@ class _HomeShellState extends State<HomeShell> {
                 ),
                 actions: [
                   IconButton(
+                    tooltip: 'Add Friend via QR Code',
+                    icon: const Icon(Icons.qr_code_scanner),
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => QrFriendScreen(controller: ctrl),
+                        ),
+                      );
+                    },
+                  ),
+                  IconButton(
                     tooltip: 'Scan Wi-Fi Direct & mDNS',
                     icon: const Icon(Icons.wifi_find),
                     onPressed: ctrl.scanMeshNow,
                   ),
                 ],
               ),
-              floatingActionButton: sosFab,
               body: mainBody,
               bottomNavigationBar: NavigationBar(
                 selectedIndex: _tabIndex,
@@ -233,6 +236,19 @@ class _HomeShellState extends State<HomeShell> {
             );
           },
         ),
+        if (ctrl.settings.sosBeaconEnabled)
+          _DraggableSosHoldOverlay(
+            isSosActive: ctrl.isSelfSosActive,
+            initialSnapRight: ctrl.sosBtnSnapRight,
+            initialYFraction: ctrl.sosBtnYFraction,
+            onPositionSaved: (snapRight, yFraction) =>
+                ctrl.saveSosButtonPosition(
+              snapRight: snapRight,
+              yFraction: yFraction,
+            ),
+            onTriggerSos: ctrl.triggerSos,
+            onStopSos: ctrl.stopSos,
+          ),
         VoiceCallOverlay(controller: ctrl),
       ],
     );
@@ -415,41 +431,74 @@ class _SosAlertBannerState extends State<_SosAlertBanner>
   }
 }
 
-class _SosHoldButton extends StatefulWidget {
+class _DraggableSosHoldOverlay extends StatefulWidget {
   final bool isSosActive;
+  final bool initialSnapRight;
+  final double initialYFraction;
+  final Future<void> Function(bool snapRight, double yFraction) onPositionSaved;
   final Future<void> Function() onTriggerSos;
   final Future<void> Function() onStopSos;
 
-  const _SosHoldButton({
+  const _DraggableSosHoldOverlay({
     required this.isSosActive,
+    required this.initialSnapRight,
+    required this.initialYFraction,
+    required this.onPositionSaved,
     required this.onTriggerSos,
     required this.onStopSos,
   });
 
   @override
-  State<_SosHoldButton> createState() => _SosHoldButtonState();
+  State<_DraggableSosHoldOverlay> createState() =>
+      _DraggableSosHoldOverlayState();
 }
 
-class _SosHoldButtonState extends State<_SosHoldButton>
+class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
     with SingleTickerProviderStateMixin {
+  static const double _pillWidth = 142.0;
+  static const double _pillHeight = 44.0;
+  static const double _edgeMargin = 10.0;
+
   late final AnimationController _holdCtrl;
   bool _holding = false;
   bool _firedThisHold = false;
+  bool _isDragging = false;
+  bool _snapRight = true;
+  double _yFraction = 0.48;
+  double? _dragLeft;
+  double? _dragTop;
+  Offset? _downGlobal;
   DateTime? _downAt;
 
   @override
   void initState() {
     super.initState();
+    _snapRight = widget.initialSnapRight;
+    _yFraction = widget.initialYFraction.clamp(0.08, 0.88);
     _holdCtrl = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 3),
     )..addStatusListener((status) {
-        if (status == AnimationStatus.completed && !_firedThisHold) {
+        if (status == AnimationStatus.completed &&
+            !_firedThisHold &&
+            !_isDragging) {
           _firedThisHold = true;
           _holding = false;
           widget.onTriggerSos();
         }
       });
+  }
+
+  @override
+  void didUpdateWidget(covariant _DraggableSosHoldOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_isDragging &&
+        (oldWidget.initialSnapRight != widget.initialSnapRight ||
+            (oldWidget.initialYFraction - widget.initialYFraction).abs() >
+                0.001)) {
+      _snapRight = widget.initialSnapRight;
+      _yFraction = widget.initialYFraction.clamp(0.08, 0.88);
+    }
   }
 
   @override
@@ -493,7 +542,7 @@ class _SosHoldButtonState extends State<_SosHoldButton>
               ],
             ),
             content: Text(
-              'Broadcasting emergency SOS packet with GPS coordinates & battery level across all mesh hops in $secondsLeft s...\n\nTip: You can also press and hold the SOS button for 3 seconds directly.',
+              'Broadcasting emergency SOS packet with GPS coordinates & battery level across all mesh hops in $secondsLeft s...\n\nTip: Drag the SOS button to any side edge so it never blocks your chat input.',
               style: const TextStyle(color: Colors.white),
             ),
             actions: [
@@ -529,108 +578,235 @@ class _SosHoldButtonState extends State<_SosHoldButton>
 
   @override
   Widget build(BuildContext context) {
-    if (widget.isSosActive) {
-      return FloatingActionButton.extended(
-        heroTag: 'meshchat_sos_stop_fab',
-        backgroundColor: const Color(0xFFB71C1C),
-        foregroundColor: Colors.white,
-        onPressed: widget.onStopSos,
-        icon: const Icon(Icons.stop_circle_outlined),
-        label: const Text(
-          'STOP SOS',
-          style: TextStyle(fontWeight: FontWeight.w800),
-        ),
-      );
-    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final media = MediaQuery.of(context);
+        final screenW = constraints.maxWidth;
+        final screenH = constraints.maxHeight;
+        final minLeft = _edgeMargin;
+        final maxLeft = math.max(minLeft, screenW - _pillWidth - _edgeMargin);
+        final minTop = media.padding.top + 60.0;
+        final maxTop = math.max(
+          minTop + 12.0,
+          screenH - media.padding.bottom - _pillHeight - 92.0,
+        );
+        final usableH = math.max(1.0, maxTop - minTop);
 
-    return Listener(
-      onPointerDown: (_) {
-        _firedThisHold = false;
-        _holding = true;
-        _downAt = DateTime.now();
-        _holdCtrl.forward(from: 0.0);
-        setState(() {});
-      },
-      onPointerUp: (_) {
-        final down = _downAt;
-        final wasQuickTap =
-            down != null && DateTime.now().difference(down).inMilliseconds < 350;
-        if (!_firedThisHold) {
-          _holdCtrl.reset();
-        }
-        _holding = false;
-        setState(() {});
-        if (wasQuickTap && !_firedThisHold) {
-          _showHoldCountdownDialog();
-        }
-      },
-      onPointerCancel: (_) {
-        _holding = false;
-        _holdCtrl.reset();
-        setState(() {});
-      },
-      child: AnimatedBuilder(
-        animation: _holdCtrl,
-        builder: (context, _) {
-          final remaining = (3 - (_holdCtrl.value * 3)).ceil().clamp(1, 3);
-          return Tooltip(
-            message: 'Hold 3 seconds to broadcast SOS distress beacon',
-            child: Material(
-              color: const Color(0xFFD32F2F),
-              elevation: 6,
-              borderRadius: BorderRadius.circular(28),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          CircularProgressIndicator(
-                            value: _holding ? _holdCtrl.value : 0.0,
-                            strokeWidth: 3,
-                            backgroundColor: Colors.white24,
-                            color: Colors.white,
-                          ),
-                          if (_holding)
-                            Text(
-                              '$remaining',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w900,
-                              ),
-                            )
-                          else
-                            const Icon(
-                              Icons.sos,
+        final dockedLeft = _snapRight ? maxLeft : minLeft;
+        final dockedTop =
+            (minTop + usableH * _yFraction).clamp(minTop, maxTop);
+
+        final currentLeft =
+            (_isDragging && _dragLeft != null) ? _dragLeft! : dockedLeft;
+        final currentTop =
+            (_isDragging && _dragTop != null) ? _dragTop! : dockedTop;
+
+        return Stack(
+          children: [
+            AnimatedPositioned(
+              duration: _isDragging
+                  ? Duration.zero
+                  : const Duration(milliseconds: 190),
+              curve: Curves.easeOutCubic,
+              left: currentLeft,
+              top: currentTop,
+              width: _pillWidth,
+              height: _pillHeight,
+              child: Listener(
+                onPointerDown: (e) {
+                  _downGlobal = e.position;
+                  _downAt = DateTime.now();
+                  _isDragging = false;
+                  _firedThisHold = false;
+                  _dragLeft = currentLeft;
+                  _dragTop = currentTop;
+                  if (!widget.isSosActive) {
+                    _holding = true;
+                    _holdCtrl.forward(from: 0.0);
+                  }
+                  setState(() {});
+                },
+                onPointerMove: (e) {
+                  final start = _downGlobal;
+                  if (start == null) return;
+                  if (!_isDragging && (e.position - start).distance > 10.0) {
+                    _isDragging = true;
+                    _holding = false;
+                    _holdCtrl.reset();
+                  }
+                  if (_isDragging) {
+                    _dragLeft =
+                        ((_dragLeft ?? dockedLeft) + e.delta.dx)
+                            .clamp(minLeft, maxLeft);
+                    _dragTop =
+                        ((_dragTop ?? dockedTop) + e.delta.dy)
+                            .clamp(minTop, maxTop);
+                    setState(() {});
+                  }
+                },
+                onPointerUp: (_) {
+                  if (_isDragging) {
+                    final dropLeft = _dragLeft ?? dockedLeft;
+                    final dropTop = _dragTop ?? dockedTop;
+                    final centerX = dropLeft + (_pillWidth / 2);
+                    final nextSnapRight = centerX >= (screenW / 2);
+                    final nextYFraction =
+                        ((dropTop - minTop) / usableH).clamp(0.0, 1.0);
+                    _isDragging = false;
+                    _dragLeft = null;
+                    _dragTop = null;
+                    _snapRight = nextSnapRight;
+                    _yFraction = nextYFraction;
+                    _downGlobal = null;
+                    setState(() {});
+                    widget.onPositionSaved(nextSnapRight, nextYFraction);
+                    return;
+                  }
+
+                  final down = _downAt;
+                  final wasQuickTap = down != null &&
+                      DateTime.now().difference(down).inMilliseconds < 350;
+                  _downGlobal = null;
+                  if (widget.isSosActive) {
+                    _holding = false;
+                    setState(() {});
+                    if (wasQuickTap) {
+                      widget.onStopSos();
+                    }
+                    return;
+                  }
+
+                  if (!_firedThisHold) {
+                    _holdCtrl.reset();
+                  }
+                  _holding = false;
+                  setState(() {});
+                  if (wasQuickTap && !_firedThisHold) {
+                    _showHoldCountdownDialog();
+                  }
+                },
+                onPointerCancel: (_) {
+                  _isDragging = false;
+                  _dragLeft = null;
+                  _dragTop = null;
+                  _downGlobal = null;
+                  _holding = false;
+                  _holdCtrl.reset();
+                  setState(() {});
+                },
+                child: widget.isSosActive
+                    ? Material(
+                        color: const Color(0xFFB71C1C),
+                        elevation: _isDragging ? 10 : 6,
+                        borderRadius: BorderRadius.circular(24),
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.stop_circle_outlined,
                               color: Colors.white,
-                              size: 16,
+                              size: 18,
                             ),
-                        ],
+                            SizedBox(width: 6),
+                            Text(
+                              'STOP SOS',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : AnimatedBuilder(
+                        animation: _holdCtrl,
+                        builder: (context, _) {
+                          final remaining =
+                              (3 - (_holdCtrl.value * 3)).ceil().clamp(1, 3);
+                          return Tooltip(
+                            message:
+                                'Hold 3s for SOS, or drag to snap to any screen edge',
+                            child: Material(
+                              color: _isDragging
+                                  ? const Color(0xFFB71C1C)
+                                  : const Color(0xFFD32F2F),
+                              elevation: _isDragging ? 10 : 6,
+                              borderRadius: BorderRadius.circular(24),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.drag_indicator,
+                                      size: 14,
+                                      color: Colors.white.withValues(alpha: 0.72),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    SizedBox(
+                                      width: 22,
+                                      height: 22,
+                                      child: Stack(
+                                        alignment: Alignment.center,
+                                        children: [
+                                          CircularProgressIndicator(
+                                            value: _holding
+                                                ? _holdCtrl.value
+                                                : 0.0,
+                                            strokeWidth: 2.8,
+                                            backgroundColor: Colors.white24,
+                                            color: Colors.white,
+                                          ),
+                                          if (_holding)
+                                            Text(
+                                              '$remaining',
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.w900,
+                                              ),
+                                            )
+                                          else
+                                            const Icon(
+                                              Icons.sos,
+                                              color: Colors.white,
+                                              size: 14,
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Text(
+                                        _isDragging
+                                            ? 'MOVE SOS'
+                                            : (_holding
+                                                ? 'HOLD ($remaining s)'
+                                                : 'HOLD SOS 3s'),
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w800,
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      _holding ? 'HOLDING ($remaining s)' : 'HOLD SOS 3s',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w800,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                  ],
-                ),
               ),
             ),
-          );
-        },
-      ),
+          ],
+        );
+      },
     );
   }
 }
@@ -749,9 +925,26 @@ class _ChatsAndFriendsPane extends StatelessWidget {
         const SizedBox(height: 6),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-          child: Text(
-            'Friends & Saved Chats',
-            style: theme.textTheme.labelLarge,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Friends & Saved Chats',
+                  style: theme.textTheme.labelLarge,
+                ),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => QrFriendScreen(controller: controller),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.qr_code_2, size: 18),
+                label: const Text('QR Add'),
+              ),
+            ],
           ),
         ),
         if (friends.isEmpty)

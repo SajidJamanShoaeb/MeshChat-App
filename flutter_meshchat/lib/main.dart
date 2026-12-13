@@ -6,6 +6,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'core/theme/app_theme.dart';
 import 'state/app_controller.dart';
+import 'ui/screens/app_lock_screen.dart';
 import 'ui/screens/auth_screen.dart';
 import 'ui/screens/home_shell.dart';
 
@@ -155,7 +156,9 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
       themeMode: widget.controller.themeMode,
       home: widget.controller.account == null
           ? AuthScreen(controller: widget.controller)
-          : HomeShell(controller: widget.controller),
+          : widget.controller.isAppLocked
+              ? AppLockScreen(controller: widget.controller)
+              : HomeShell(controller: widget.controller),
     );
   }
 }

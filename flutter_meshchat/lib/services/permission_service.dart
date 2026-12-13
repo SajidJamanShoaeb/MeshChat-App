@@ -161,6 +161,27 @@ class PermissionService {
     }
   }
 
+  /// Requests camera permission for QR friend scanning on Android.
+  static Future<bool> requestCameraPermission() async {
+    if (kIsWeb || !Platform.isAndroid) {
+      return true;
+    }
+    try {
+      if (await Permission.camera.isGranted) {
+        return true;
+      }
+      final status = await Permission.camera.request();
+      if (status.isGranted) return true;
+      if (status.isPermanentlyDenied) {
+        await openAppSettings();
+        return await Permission.camera.isGranted;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> _saveGrantedFlag(bool value) async {
     try {
       final prefs = await SharedPreferences.getInstance()

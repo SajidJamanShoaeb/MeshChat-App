@@ -211,6 +211,31 @@ class CryptoService {
     return diff == 0;
   }
 
+  static Future<String> hashPinSha256(String pin, String saltBase64) async {
+    final digest = await Sha256().hash(utf8.encode('$saltBase64::pin::$pin'));
+    return base64Encode(digest.bytes);
+  }
+
+  static Future<bool> verifyPinSha256(
+    String pin,
+    String saltBase64,
+    String expectedHashBase64,
+  ) async {
+    if (expectedHashBase64.isEmpty || saltBase64.isEmpty) return false;
+    try {
+      final computed = base64Decode(await hashPinSha256(pin, saltBase64));
+      final expected = base64Decode(expectedHashBase64);
+      if (computed.length != expected.length) return false;
+      var diff = 0;
+      for (var i = 0; i < computed.length; i++) {
+        diff |= computed[i] ^ expected[i];
+      }
+      return diff == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<EcKeyPairBundle> generateEcKeyPair() async {
     try {
       return await Isolate.run(() => _isolateGenerateX25519KeyPair(null))

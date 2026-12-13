@@ -98,156 +98,159 @@ class RichMessageBubble extends StatelessWidget {
     }
     final myReaction = message.reactions[selfUsername.toLowerCase()];
 
+    final threeDotButton = IconButton(
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      visualDensity: VisualDensity.compact,
+      iconSize: 18,
+      tooltip: 'Message options',
+      onPressed: () => _openActionSheet(context),
+      icon: Icon(
+        Icons.more_vert,
+        color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.78),
+      ),
+    );
+
+    final bubble = GestureDetector(
+      onLongPress: () => _openActionSheet(context),
+      onSecondaryTapDown: (_) => _openActionSheet(context),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        margin: const EdgeInsets.only(top: 4, bottom: 2),
+        padding: const EdgeInsets.fromLTRB(12, 9, 12, 8),
+        constraints: const BoxConstraints(maxWidth: 332),
+        decoration: BoxDecoration(
+          color: bg,
+          border: isActiveSearchMatch
+              ? Border.all(color: Colors.amber, width: 2.2)
+              : isSearchMatch
+                  ? Border.all(
+                      color: Colors.amber.withValues(alpha: 0.6),
+                      width: 1.4,
+                    )
+                  : null,
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(16),
+            topRight: const Radius.circular(16),
+            bottomLeft: Radius.circular(isMe ? 16 : 4),
+            bottomRight: Radius.circular(isMe ? 4 : 16),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (showSenderName && !message.isDeleted)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  '@${message.senderId}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: isMe ? fg : theme.colorScheme.primary,
+                  ),
+                ),
+              ),
+            if (!message.isDeleted &&
+                message.replyToPreview != null &&
+                message.replyToPreview!.isNotEmpty)
+              _ReplyQuoteBox(
+                sender: message.replyToSender ?? '',
+                preview: message.replyToPreview!,
+                fg: fg,
+                onTap: message.replyToId != null && onJumpToMessage != null
+                    ? () => onJumpToMessage!(message.replyToId!)
+                    : null,
+              ),
+            if (message.isDeleted)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Text(
+                  message.content,
+                  style: TextStyle(
+                    color: fg,
+                    fontStyle: FontStyle.italic,
+                  ),
+                ),
+              )
+            else ...[
+              _buildKindBody(context, theme, fg, isMe),
+            ],
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerRight,
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 5,
+                children: [
+                  if (message.isPinned && !message.isDeleted)
+                    Icon(
+                      Icons.push_pin,
+                      size: 11,
+                      color: fg.withValues(alpha: 0.8),
+                    ),
+                  if (message.isEdited && !message.isDeleted)
+                    Text(
+                      '(edited)',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontStyle: FontStyle.italic,
+                        color: fg.withValues(alpha: 0.75),
+                      ),
+                    ),
+                  if (message.hopCount > 1)
+                    Text(
+                      '${message.hopCount} hops',
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: fg.withValues(alpha: 0.75),
+                      ),
+                    ),
+                  Text(
+                    timeStr,
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: fg.withValues(alpha: 0.75),
+                    ),
+                  ),
+                  if (isMe) _buildStatusTick(fg),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
     return Align(
       alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
       child: Column(
         crossAxisAlignment:
             isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
         children: [
-          GestureDetector(
-            onLongPress: () => _openActionSheet(context),
-            onSecondaryTapDown: (_) => _openActionSheet(context),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 220),
-              margin: const EdgeInsets.only(top: 4, bottom: 2),
-              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-              constraints: const BoxConstraints(maxWidth: 345),
-              decoration: BoxDecoration(
-                color: bg,
-                border: isActiveSearchMatch
-                    ? Border.all(color: Colors.amber, width: 2.2)
-                    : isSearchMatch
-                        ? Border.all(
-                            color: Colors.amber.withValues(alpha: 0.6),
-                            width: 1.4,
-                          )
-                        : null,
-                borderRadius: BorderRadius.only(
-                  topLeft: const Radius.circular(16),
-                  topRight: const Radius.circular(16),
-                  bottomLeft: Radius.circular(isMe ? 16 : 4),
-                  bottomRight: Radius.circular(isMe ? 4 : 16),
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Flexible(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (showSenderName && !message.isDeleted)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 3),
-                                child: Text(
-                                  '@${message.senderId}',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: isMe
-                                        ? fg
-                                        : theme.colorScheme.primary,
-                                  ),
-                                ),
-                              ),
-                            if (!message.isDeleted &&
-                                message.replyToPreview != null &&
-                                message.replyToPreview!.isNotEmpty)
-                              _ReplyQuoteBox(
-                                sender: message.replyToSender ?? '',
-                                preview: message.replyToPreview!,
-                                fg: fg,
-                                onTap: message.replyToId != null &&
-                                        onJumpToMessage != null
-                                    ? () => onJumpToMessage!(message.replyToId!)
-                                    : null,
-                              ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      SizedBox(
-                        width: 26,
-                        height: 24,
-                        child: IconButton(
-                          padding: EdgeInsets.zero,
-                          iconSize: 16,
-                          tooltip: 'Message options',
-                          onPressed: () => _openActionSheet(context),
-                          icon: Icon(
-                            Icons.more_vert,
-                            color: fg.withValues(alpha: 0.72),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (message.isDeleted)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8, bottom: 2),
-                      child: Text(
-                        message.content,
-                        style: TextStyle(
-                          color: fg,
-                          fontStyle: FontStyle.italic,
-                        ),
-                      ),
-                    )
-                  else ...[
-                    _buildKindBody(context, theme, fg, isMe),
-                  ],
-                  const SizedBox(height: 4),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 5,
-                      children: [
-                        if (message.isPinned && !message.isDeleted)
-                          Icon(
-                            Icons.push_pin,
-                            size: 11,
-                            color: fg.withValues(alpha: 0.8),
-                          ),
-                        if (message.isEdited && !message.isDeleted)
-                          Text(
-                            '(edited)',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontStyle: FontStyle.italic,
-                              color: fg.withValues(alpha: 0.75),
-                            ),
-                          ),
-                        if (message.hopCount > 1)
-                          Text(
-                            '${message.hopCount} hops',
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: fg.withValues(alpha: 0.75),
-                            ),
-                          ),
-                        Text(
-                          timeStr,
-                          style: TextStyle(
-                            fontSize: 10,
-                            color: fg.withValues(alpha: 0.75),
-                          ),
-                        ),
-                        if (isMe) _buildStatusTick(fg),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              if (isMe) ...[
+                threeDotButton,
+                const SizedBox(width: 2),
+              ],
+              Flexible(child: bubble),
+              if (!isMe) ...[
+                const SizedBox(width: 2),
+                threeDotButton,
+              ],
+            ],
           ),
           if (reactionCounts.isNotEmpty && !message.isDeleted)
             Padding(
-              padding: const EdgeInsets.only(bottom: 4),
+              padding: EdgeInsets.only(
+                bottom: 4,
+                left: isMe ? 0 : 4,
+                right: isMe ? 4 : 0,
+              ),
               child: Wrap(
                 spacing: 4,
                 children: reactionCounts.entries.map((e) {
@@ -257,8 +260,8 @@ class RichMessageBubble extends StatelessWidget {
                     onTap: () => onReact(e.key),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
+                        horizontal: 8,
+                        vertical: 3,
                       ),
                       decoration: BoxDecoration(
                         color: mine
@@ -272,9 +275,20 @@ class RichMessageBubble extends StatelessWidget {
                               )
                             : null,
                       ),
-                      child: Text(
-                        e.value > 1 ? '${e.key} ${e.value}' : e.key,
-                        style: const TextStyle(fontSize: 12),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _NativeEmojiText(emoji: e.key, fontSize: 14),
+                          if (e.value > 1) ...[
+                            const SizedBox(width: 4),
+                            Text(
+                              '${e.value}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                   );
@@ -503,7 +517,7 @@ class RichMessageBubble extends StatelessWidget {
                               ? Theme.of(ctx).colorScheme.primaryContainer
                               : Theme.of(ctx).colorScheme.surfaceContainerHighest,
                         ),
-                        child: Text(emoji, style: const TextStyle(fontSize: 22)),
+                        child: _NativeEmojiText(emoji: emoji, fontSize: 22),
                       ),
                     );
                   }).toList(),
@@ -1405,4 +1419,38 @@ Future<void> showMessageInfoDialog(BuildContext context, ChatMessage msg) async 
       ],
     ),
   );
+}
+
+class _NativeEmojiText extends StatelessWidget {
+  final String emoji;
+  final double fontSize;
+
+  const _NativeEmojiText({
+    required this.emoji,
+    this.fontSize = 16,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      emoji,
+      textScaler: TextScaler.noScaling,
+      style: TextStyle(
+        inherit: false,
+        fontSize: fontSize,
+        height: 1.15,
+        color: null,
+        fontFamily: Platform.isWindows
+            ? 'Segoe UI Emoji'
+            : Platform.isLinux
+                ? 'Noto Color Emoji'
+                : null,
+        fontFamilyFallback: const [
+          'Noto Color Emoji',
+          'Segoe UI Emoji',
+          'Apple Color Emoji',
+        ],
+      ),
+    );
+  }
 }

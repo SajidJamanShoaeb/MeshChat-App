@@ -75,12 +75,14 @@ class LocalAccount {
   LocalAccount copyWith({
     String? displayName,
     String? avatarBase64,
+    String? passwordHash,
+    String? passwordSalt,
   }) {
     return LocalAccount(
       username: username,
       displayName: displayName ?? this.displayName,
-      passwordHash: passwordHash,
-      passwordSalt: passwordSalt,
+      passwordHash: passwordHash ?? this.passwordHash,
+      passwordSalt: passwordSalt ?? this.passwordSalt,
       publicKeyBase64: publicKeyBase64,
       privateKeyJson: privateKeyJson,
       avatarBase64: avatarBase64 ?? this.avatarBase64,
@@ -1098,6 +1100,10 @@ class UserMeshSettings {
   final bool tacticalRadarEnabled;
   final bool breadcrumbTrackerEnabled;
   final bool sosBeaconEnabled;
+  final bool appLockEnabled;
+  final String appPinHash;
+  final String appPinSalt;
+  final bool biometricLockEnabled;
 
   const UserMeshSettings({
     this.themeOption = AppThemeOption.system,
@@ -1111,7 +1117,13 @@ class UserMeshSettings {
     this.tacticalRadarEnabled = true,
     this.breadcrumbTrackerEnabled = false,
     this.sosBeaconEnabled = true,
+    this.appLockEnabled = false,
+    this.appPinHash = '',
+    this.appPinSalt = '',
+    this.biometricLockEnabled = false,
   });
+
+  bool get hasAppPin => appPinHash.isNotEmpty && appPinSalt.isNotEmpty;
 
   UserMeshSettings copyWith({
     AppThemeOption? themeOption,
@@ -1125,6 +1137,10 @@ class UserMeshSettings {
     bool? tacticalRadarEnabled,
     bool? breadcrumbTrackerEnabled,
     bool? sosBeaconEnabled,
+    bool? appLockEnabled,
+    String? appPinHash,
+    String? appPinSalt,
+    bool? biometricLockEnabled,
   }) {
     return UserMeshSettings(
       themeOption: themeOption ?? this.themeOption,
@@ -1142,6 +1158,11 @@ class UserMeshSettings {
       breadcrumbTrackerEnabled:
           breadcrumbTrackerEnabled ?? this.breadcrumbTrackerEnabled,
       sosBeaconEnabled: sosBeaconEnabled ?? this.sosBeaconEnabled,
+      appLockEnabled: appLockEnabled ?? this.appLockEnabled,
+      appPinHash: appPinHash ?? this.appPinHash,
+      appPinSalt: appPinSalt ?? this.appPinSalt,
+      biometricLockEnabled:
+          biometricLockEnabled ?? this.biometricLockEnabled,
     );
   }
 }

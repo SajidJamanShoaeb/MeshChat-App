@@ -390,6 +390,60 @@ class PlatformBridge {
     }
   }
 
+  static Future<bool> setTorchEnabled(bool enabled) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('setTorchEnabled', {'enabled': enabled})
+          .timeout(const Duration(seconds: 2));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> startRescueWhistle() async {
+    if (Platform.isAndroid) {
+      await _safeInvoke(_audioChannel, 'startRescueWhistle');
+      return;
+    }
+    if (Platform.isLinux || Platform.isWindows) {
+      await stopSosAlarm();
+      _desktopSosActive = true;
+      _desktopSosSampleIdx = 0;
+      await DesktopAudioBridge.startAudioPlayer(sampleRate: 16000);
+      if (!_desktopSosActive) return;
+      const chunkSamples = 320; // 20ms @ 16kHz
+      const cycleSamples = 27200; // 1.7s cycle
+      const activeSamples = 20800; // 1.3s piercing whistle blast
+      _desktopSosTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
+        if (!_desktopSosActive) return;
+        final buf = ByteData(chunkSamples * 2);
+        for (var i = 0; i < chunkSamples; i++) {
+          final pos = _desktopSosSampleIdx % cycleSamples;
+          var sample = 0;
+          if (pos < activeSamples) {
+            final t = _desktopSosSampleIdx / 16000.0;
+            final warble = (pos % 1600) < 800 ? 3180.0 : 3420.0;
+            final wave = math.sin(2.0 * math.pi * warble * t);
+            sample = (wave * 28000).round().clamp(-32767, 32767);
+          }
+          buf.setInt16(i * 2, sample, Endian.little);
+          _desktopSosSampleIdx++;
+        }
+        unawaited(DesktopAudioBridge.writeAudioPcm(buf.buffer.asUint8List()));
+      });
+    }
+  }
+
+  static Future<void> stopRescueWhistle() async {
+    if (Platform.isAndroid) {
+      await _safeInvoke(_audioChannel, 'stopRescueWhistle');
+      return;
+    }
+    await stopSosAlarm();
+  }
+
   static Future<Uint8List?> getVideoThumbnail(String videoPath) async {
     if (videoPath.isEmpty) return null;
     if (Platform.isAndroid) {

@@ -101,7 +101,7 @@ import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -117,7 +117,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.sin
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
 
     companion object {
         private const val REQ_LOCATION_ENABLE = 4801
@@ -192,6 +192,12 @@ class MainActivity : FlutterActivity() {
     private val sosAlarmRunning = AtomicBoolean(false)
     private var sosAlarmThread: Thread? = null
     private var sosAlarmTrack: AudioTrack? = null
+
+    private val rescueWhistleRunning = AtomicBoolean(false)
+    private var rescueWhistleThread: Thread? = null
+    private var rescueWhistleTrack: AudioTrack? = null
+    private var torchCameraId: String? = null
+    @Volatile private var torchActive: Boolean = false
 
     private var videoCameraSink: EventChannel.EventSink? = null
     private var cameraThread: HandlerThread? = null
@@ -418,6 +424,10 @@ class MainActivity : FlutterActivity() {
                         stopGpsPolling()
                         result.success(true)
                     }
+                    "setTorchEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        result.success(setTorchEnabled(enabled))
+                    }
                     "openMapLocation" -> {
                         val lat = call.argument<Double>("lat") ?: 0.0
                         val lng = call.argument<Double>("lng") ?: 0.0
@@ -541,6 +551,14 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopSosAlarm" -> {
                         stopSosAlarm()
+                        result.success(true)
+                    }
+                    "startRescueWhistle" -> {
+                        startRescueWhistle()
+                        result.success(true)
+                    }
+                    "stopRescueWhistle" -> {
+                        stopRescueWhistle()
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -1414,6 +1432,110 @@ class MainActivity : FlutterActivity() {
             sosAlarmTrack?.release()
         }
         sosAlarmTrack = null
+    }
+
+    private fun setTorchEnabled(enabled: Boolean): Boolean {
+        return runCatching {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
+            var targetId = torchCameraId
+            if (targetId == null) {
+                for (id in cm.cameraIdList) {
+                    val chars = cm.getCameraCharacteristics(id)
+                    val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    val lens = chars.get(CameraCharacteristics.LENS_FACING)
+                    if (hasFlash) {
+                        targetId = id
+                        if (lens == CameraCharacteristics.LENS_FACING_BACK) {
+                            break
+                        }
+                    }
+                }
+                torchCameraId = targetId
+            }
+            val camId = targetId ?: return false
+            cm.setTorchMode(camId, enabled)
+            torchActive = enabled
+            true
+        }.getOrElse { false }
+    }
+
+    private fun startRescueWhistle() {
+        stopRescueWhistle()
+        stopSosAlarm()
+        stopRingAndDialTones()
+        rescueWhistleRunning.set(true)
+
+        val sampleRate = 16000
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        runCatching { track.setVolume(AudioTrack.getMaxVolume()) }
+        rescueWhistleTrack = track
+        runCatching { track.play() }
+
+        rescueWhistleThread = Thread {
+            val chunkSamples = 320
+            val pcm = ShortArray(chunkSamples)
+            var sampleIdx = 0L
+            while (rescueWhistleRunning.get()) {
+                val cyclePos = (sampleIdx % 27200L).toInt()
+                val active = cyclePos < 20800
+                for (i in 0 until chunkSamples) {
+                    pcm[i] = if (active) {
+                        val t = (sampleIdx + i) / sampleRate.toDouble()
+                        val mod = ((cyclePos + i) % 1600) < 800
+                        val freq = if (mod) 3180.0 else 3420.0
+                        val wave = sin(2.0 * PI * freq * t)
+                        (wave * 31000.0).toInt().coerceIn(-32767, 32767).toShort()
+                    } else {
+                        0
+                    }
+                }
+                sampleIdx += chunkSamples
+                val written = runCatching {
+                    track.write(pcm, 0, pcm.size)
+                }.getOrDefault(-1)
+                if (written < 0) break
+            }
+        }.apply {
+            isDaemon = true
+            name = "MeshChatWhistleThread"
+            start()
+        }
+    }
+
+    private fun stopRescueWhistle() {
+        rescueWhistleRunning.set(false)
+        runCatching { rescueWhistleThread?.join(250) }
+        rescueWhistleThread = null
+        runCatching {
+            rescueWhistleTrack?.pause()
+            rescueWhistleTrack?.flush()
+            rescueWhistleTrack?.stop()
+            rescueWhistleTrack?.release()
+        }
+        rescueWhistleTrack = null
     }
 
     @SuppressLint("MissingPermission")
@@ -2476,6 +2598,8 @@ class MainActivity : FlutterActivity() {
         stopCompassSensor()
         stopVideoCamera()
         stopSosAlarm()
+        stopRescueWhistle()
+        if (torchActive) setTorchEnabled(false)
         stopRingAndDialTones()
         stopAudioRecord()
         stopAudioTrack()
