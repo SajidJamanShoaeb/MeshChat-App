@@ -26,6 +26,8 @@ jobs:
           mkdir -p /tmp/meshchat_kt
           cp android/app/src/main/kotlin/com/meshchat/app/MainActivity.kt /tmp/meshchat_kt/ || true
           cp android/app/src/main/kotlin/com/meshchat/app/MeshRelayService.kt /tmp/meshchat_kt/ || true
+          mkdir -p /tmp/meshchat_xml
+          cp -r android/app/src/main/res/xml/. /tmp/meshchat_xml/ || true
           rm -rf android
           flutter create --platforms=android .
           rm -rf android/app/src/main/kotlin/com/example
@@ -33,6 +35,8 @@ jobs:
           mkdir -p android/app/src/main/kotlin/com/meshchat/app
           cp /tmp/meshchat_kt/MainActivity.kt android/app/src/main/kotlin/com/meshchat/app/MainActivity.kt || true
           cp /tmp/meshchat_kt/MeshRelayService.kt android/app/src/main/kotlin/com/meshchat/app/MeshRelayService.kt || true
+          mkdir -p android/app/src/main/res/xml
+          cp -r /tmp/meshchat_xml/. android/app/src/main/res/xml/ || true
           sed -i 's/com\.example\.meshchat/com.meshchat.app/g' android/app/build.gradle.kts
           echo "android.newDsl=false" >> android/gradle.properties
           echo "android.builtInKotlin=false" >> android/gradle.properties

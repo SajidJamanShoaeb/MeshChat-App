@@ -8,6 +8,7 @@ import '../../state/app_controller.dart';
 import '../widgets/identity_badge.dart';
 import '../widgets/user_avatar.dart';
 import 'chat_screen.dart';
+import 'help_about_screen.dart';
 import 'mesh_monitor_screen.dart';
 import 'qr_friend_screen.dart';
 import 'settings_screen.dart';
@@ -44,6 +45,14 @@ class _HomeShellState extends State<HomeShell> {
       _radarFocusLabel = 'SOS ${alert.senderDisplayName} #${alert.shortTag}';
       _tabIndex = 1;
     });
+  }
+
+  void _openHelpAbout() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HelpAboutScreen(controller: widget.controller),
+      ),
+    );
   }
 
   @override
@@ -161,6 +170,14 @@ class _HomeShellState extends State<HomeShell> {
                           label: Text('Settings'),
                         ),
                       ],
+                      trailing: Padding(
+                        padding: const EdgeInsets.only(top: 12, bottom: 12),
+                        child: IconButton(
+                          tooltip: 'Help & User Guide',
+                          icon: const Icon(Icons.help_outline_rounded),
+                          onPressed: _openHelpAbout,
+                        ),
+                      ),
                     ),
                     const VerticalDivider(width: 1),
                     Expanded(child: mainBody),
@@ -198,6 +215,11 @@ class _HomeShellState extends State<HomeShell> {
                     tooltip: 'Scan Wi-Fi Direct & mDNS',
                     icon: const Icon(Icons.wifi_find),
                     onPressed: ctrl.scanMeshNow,
+                  ),
+                  IconButton(
+                    tooltip: 'Help & User Guide',
+                    icon: const Icon(Icons.help_outline_rounded),
+                    onPressed: _openHelpAbout,
                   ),
                 ],
               ),

@@ -7,9 +7,11 @@ import '../../network/platform_bridge.dart';
 import '../../services/app_lock_service.dart';
 import '../../services/storage_manager_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/about_developer_card.dart';
 import '../widgets/identity_badge.dart';
 import '../widgets/network_health_card.dart';
 import '../widgets/user_avatar.dart';
+import 'help_about_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AppController controller;
@@ -37,6 +39,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _checkBiometrics();
     _refreshBatteryStatus();
     _refreshStorage();
+  }
+
+  void _openHelpAbout() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HelpAboutScreen(controller: widget.controller),
+      ),
+    );
   }
 
   Future<void> _checkBiometrics() async {
@@ -981,7 +991,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 6,
+            ),
+            leading: Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: theme.colorScheme.primaryContainer,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(
+                Icons.help_outline_rounded,
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
+            ),
+            title: Text(
+              'Help & User Guide (বাংলা / English)',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            subtitle: const Text(
+              'Step-by-step offline mesh setup, multi-hop relay, radar & SOS manual.',
+            ),
+            trailing: FilledButton.tonalIcon(
+              onPressed: _openHelpAbout,
+              icon: const Icon(Icons.menu_book_rounded, size: 18),
+              label: const Text('Help & Guide'),
+            ),
+            onTap: _openHelpAbout,
+          ),
+        ),
+        const SizedBox(height: 14),
         OutlinedButton.icon(
           style: OutlinedButton.styleFrom(
             foregroundColor: theme.colorScheme.error,
@@ -989,6 +1035,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onPressed: ctrl.logout,
           icon: const Icon(Icons.logout),
           label: const Text('Log Out & Disconnect Wi-Fi Mesh'),
+        ),
+        const SizedBox(height: 16),
+        AboutDeveloperCard(
+          controller: ctrl,
+          compact: true,
+          onOpenGuide: _openHelpAbout,
         ),
       ],
     );
