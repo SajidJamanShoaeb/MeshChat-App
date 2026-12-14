@@ -557,7 +557,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: const Text('Mesh Extender / Repeater Mode'),
                   subtitle: Text(
                     settings.meshExtenderEnabled
-                        ? 'ON: Automatically relays encrypted multi-hop packets for nearby users.'
+                        ? 'ON: Blindly relays encrypted packets for any nearby MeshChat device (strangers included).'
                         : 'OFF: Direct chats only — saves battery & CPU.',
                   ),
                   value: settings.meshExtenderEnabled,
@@ -565,18 +565,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     settings.copyWith(meshExtenderEnabled: v),
                   ),
                 ),
-                const SizedBox(height: 8),
-                Text('Max HopCount TTL: ${settings.hopLimit.clamp(1, 12)} hops (~1 km+ range)'),
-                Slider(
-                  min: 1,
-                  max: 12,
-                  divisions: 11,
-                  label: '${settings.hopLimit.clamp(1, 12)} hops',
-                  value: settings.hopLimit.clamp(1, 12).toDouble(),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Unlimited Multi-Hop Relay'),
+                  subtitle: Text(
+                    settings.isUnlimitedHops
+                        ? 'ON: Unlimited hops via shortest healthy path (5,000-ID 5m loop cache • 50 pkt/s throttle).'
+                        : 'OFF: Capped at ${settings.hopLimit.clamp(1, 100)} hops max.',
+                  ),
+                  value: settings.isUnlimitedHops,
                   onChanged: (v) => ctrl.updateSettings(
-                    settings.copyWith(hopLimit: v.round().clamp(1, 12)),
+                    settings.copyWith(
+                      hopLimit: v ? MeshPacket.unlimitedHopLimit : 25,
+                    ),
                   ),
                 ),
+                if (!settings.isUnlimitedHops) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Custom Max Hop Limit: ${settings.hopLimit.clamp(1, 100)} hops',
+                  ),
+                  Slider(
+                    min: 1,
+                    max: 100,
+                    divisions: 99,
+                    label: '${settings.hopLimit.clamp(1, 100)} hops',
+                    value: settings.hopLimit.clamp(1, 100).toDouble(),
+                    onChanged: (v) => ctrl.updateSettings(
+                      settings.copyWith(hopLimit: v.round().clamp(1, 100)),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

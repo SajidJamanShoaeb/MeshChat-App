@@ -119,6 +119,8 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                           'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
                           'Routes: ${allRoutes.length}  •  '
                           'Packets Relayed: ${engine.packetsRelayed}\n'
+                          'Max Hops: ${controller.settings.isUnlimitedHops ? "Unlimited" : "${controller.settings.hopLimit}"}  •  '
+                          'Relay Queue: ${engine.queuedRelayCount} (50 pkt/s cap)\n'
                           'BLE PHY: ${engine.blePhyLabel}'
                           '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}'
                           '${engine.isWifiGroupOwner ? "  •  Wi-Fi Direct Group Owner" : ""}\n'
@@ -126,7 +128,7 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                           '${engine.isWifiClusterFull ? " (FULL • Secondary Bridge Active)" : ""}  •  '
                           'Bridge: ${engine.clusterBridgeModeLabel}\n'
                           'Presence Interval: ${engine.adaptivePresenceIntervalSec}s  •  '
-                          'Seen LRU: ${engine.seenPacketCacheSize}/${engine.seenPacketCacheCapacity}',
+                          'Seen LRU: ${engine.seenPacketCacheSize}/${engine.seenPacketCacheCapacity} (5m TTL)',
                           style: theme.textTheme.bodySmall,
                         ),
                       ],
@@ -333,8 +335,8 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                     ),
                     subtitle: Text(
                       r.isDirect
-                          ? '@${r.peerId} • Direct Link • 1 hop'
-                          : '@${r.peerId} • Mesh Relay via ${r.viaNodeName ?? "node"} • ${r.hopCount} hops',
+                          ? '@${r.peerId} • Direct ${r.isWifiTransport ? "Wi-Fi" : "BLE"} • 1 hop (${r.rssiDbm} dBm)'
+                          : '@${r.peerId} • ${r.isWifiTransport ? "Wi-Fi" : "BLE"} Relay via ${engine.routeViaSummaryForPeer(r.peerId) ?? r.viaNodeName ?? "node"} • ${r.hopCount} hops (${r.rssiDbm} dBm)',
                     ),
                   ),
                 );

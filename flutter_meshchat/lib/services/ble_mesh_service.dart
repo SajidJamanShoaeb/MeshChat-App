@@ -85,6 +85,15 @@ class BleMeshService {
   String? deviceIdForUsername(String username) =>
       _deviceIdByUsername[username.toLowerCase()];
 
+  int rssiForDevice(String deviceId) =>
+      _peersByDeviceId[deviceId]?.rssi ?? -72;
+
+  int rssiForUsername(String username) {
+    final devId = deviceIdForUsername(username);
+    if (devId == null) return -72;
+    return rssiForDevice(devId);
+  }
+
   List<String> get activeBleOnlyDeviceIds {
     final ids = <String>{
       ..._connectedCentralIds,
@@ -298,17 +307,23 @@ class BleMeshService {
   Future<void> broadcastRawFrameToBleOnlyPeers(
     Map<String, dynamic> frame, {
     Set<String> excludeUsernames = const {},
+    Set<String> excludeDeviceIds = const {},
     bool includeWifiPeers = false,
   }) async {
     if (_selfUsername.isEmpty) return;
+    final normExclUsers =
+        excludeUsernames.map((e) => e.trim().toLowerCase()).toSet();
     final targets = <String>{
       ..._connectedCentralIds,
       ..._incomingPeripheralCentrals,
       ..._peersByDeviceId.keys,
     };
     for (final deviceId in targets) {
+      if (excludeDeviceIds.contains(deviceId)) {
+        continue;
+      }
       final mappedUser = _usernameByDeviceId[deviceId];
-      if (mappedUser != null && excludeUsernames.contains(mappedUser)) {
+      if (mappedUser != null && normExclUsers.contains(mappedUser)) {
         continue;
       }
       if (!includeWifiPeers && _hasWifiRouteForDevice(deviceId)) {

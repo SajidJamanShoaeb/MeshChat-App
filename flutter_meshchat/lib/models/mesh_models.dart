@@ -752,6 +752,8 @@ class RouteAdvertisement {
   final int hopsAway;
   final String viaNodeName;
   final String? ipAddress;
+  final int rssiDbm;
+  final bool isWifiTransport;
   final List<String> pathTrace;
 
   const RouteAdvertisement({
@@ -762,6 +764,8 @@ class RouteAdvertisement {
     required this.hopsAway,
     required this.viaNodeName,
     this.ipAddress,
+    this.rssiDbm = -50,
+    this.isWifiTransport = true,
     this.pathTrace = const [],
   });
 
@@ -783,6 +787,8 @@ class RouteAdvertisement {
         'hopsAway': hopsAway,
         'viaNodeName': viaNodeName,
         'ipAddress': ipAddress,
+        'rssiDbm': rssiDbm,
+        'isWifiTransport': isWifiTransport,
         if (pathTrace.isNotEmpty) 'pathTrace': pathTrace,
       };
 
@@ -795,6 +801,8 @@ class RouteAdvertisement {
         hopsAway: json['hopsAway'] as int? ?? 1,
         viaNodeName: json['viaNodeName'] as String? ?? '',
         ipAddress: json['ipAddress'] as String?,
+        rssiDbm: (json['rssiDbm'] as num?)?.toInt() ?? -50,
+        isWifiTransport: json['isWifiTransport'] as bool? ?? true,
         pathTrace: (json['pathTrace'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
             .toList(),
@@ -802,7 +810,8 @@ class RouteAdvertisement {
 }
 
 class MeshPacket {
-  static const int defaultHopLimit = 12;
+  static const int unlimitedHopLimit = 0;
+  static const int defaultHopLimit = unlimitedHopLimit;
   static const String broadcastTarget = '*';
   static const int maxFrameBytes = 1500000;
 
@@ -883,7 +892,8 @@ class MeshPacket {
 
   String get originPeerId => senderId;
   String get targetPeerId => receiverId;
-  int get hopsTraversed => (hopCount + 1).clamp(1, defaultHopLimit);
+  bool get isUnlimitedHops => maxHops <= 0;
+  int get hopsTraversed => hopCount < 0 ? 1 : hopCount + 1;
   List<String> get effectivePathTrace =>
       pathTrace.isNotEmpty ? pathTrace : visitedNodes;
 
@@ -1187,6 +1197,8 @@ class MeshRouteEntry {
   final String? ipAddress;
   final List<String> pathTrace;
   final int lastUpdatedMs;
+  final int rssiDbm;
+  final bool isWifiTransport;
 
   const MeshRouteEntry({
     required this.peerId,
@@ -1201,6 +1213,8 @@ class MeshRouteEntry {
     this.ipAddress,
     this.pathTrace = const [],
     this.lastUpdatedMs = 0,
+    this.rssiDbm = -50,
+    this.isWifiTransport = true,
   });
 
   String get destinationPeerId => peerId;
@@ -1208,6 +1222,7 @@ class MeshRouteEntry {
       nextHopPeerId.isNotEmpty ? nextHopPeerId : peerId;
   DateTime get lastUpdated =>
       DateTime.fromMillisecondsSinceEpoch(lastUpdatedMs);
+  int get signalScore => (isWifiTransport ? 1000 : 0) + rssiDbm;
 
   String? formatPathSummary({String? localUsername}) {
     final cleaned = pathTrace
@@ -1261,7 +1276,7 @@ class UserMeshSettings {
     this.themeOption = AppThemeOption.system,
     this.meshEnabled = true,
     this.meshExtenderEnabled = true,
-    this.hopLimit = 12,
+    this.hopLimit = MeshPacket.unlimitedHopLimit,
     this.backgroundRunningEnabled = true,
     this.autoPauseBatteryPercent = 20,
     this.windowsMinimizeToTray = true,
@@ -1275,6 +1290,7 @@ class UserMeshSettings {
     this.biometricLockEnabled = false,
   });
 
+  bool get isUnlimitedHops => hopLimit <= 0;
   bool get hasAppPin => appPinHash.isNotEmpty && appPinSalt.isNotEmpty;
 
   UserMeshSettings copyWith({

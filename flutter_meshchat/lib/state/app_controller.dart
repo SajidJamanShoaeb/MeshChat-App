@@ -878,6 +878,8 @@ class AppController extends ChangeNotifier {
     _sosBtnYFraction =
         (double.tryParse(sosYStr ?? '') ?? 0.48).clamp(0.08, 0.88);
 
+    final parsedHopLimit = hopStr == null ? 0 : (int.tryParse(hopStr) ?? 0);
+
     _settings = UserMeshSettings(
       themeOption: AppThemeOption.values.firstWhere(
         (e) => e.name == themeStr,
@@ -885,7 +887,9 @@ class AppController extends ChangeNotifier {
       ),
       meshEnabled: meshStr == null ? true : meshStr == 'true',
       meshExtenderEnabled: extStr == null ? true : extStr == 'true',
-      hopLimit: (int.tryParse(hopStr ?? '12') ?? 12).clamp(1, 12),
+      hopLimit: parsedHopLimit <= 0
+          ? MeshPacket.unlimitedHopLimit
+          : parsedHopLimit.clamp(1, 100),
       backgroundRunningEnabled: bgStr == null ? true : bgStr == 'true',
       windowsMinimizeToTray: trayStr == null ? true : trayStr == 'true',
       offlineGpsEnabled: gpsStr == null ? true : gpsStr == 'true',

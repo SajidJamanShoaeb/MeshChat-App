@@ -9,6 +9,8 @@ class DirectLinkPeer {
   final String publicKeyBase64;
   final String avatarBase64;
   final String? ipAddress;
+  final int rssiDbm;
+  final bool isWifiTransport;
 
   const DirectLinkPeer({
     required this.linkId,
@@ -17,6 +19,8 @@ class DirectLinkPeer {
     required this.publicKeyBase64,
     this.avatarBase64 = '',
     this.ipAddress,
+    this.rssiDbm = -50,
+    this.isWifiTransport = true,
   });
 }
 
@@ -75,17 +79,18 @@ class RelayBlockedDecision extends MeshRoutingDecision {
   });
 }
 
-/// Decentralized Wi-Fi + BLE Mesh Router (up to 12 hops / 1 km+ range):
-/// - O(1) fixed-capacity ring-buffer LRU cache of seen PacketIDs (max 2,000 entries).
+/// Decentralized Wi-Fi + BLE Mesh Router (Unlimited hops across any MeshChat node):
+/// - O(1) fixed-capacity ring-buffer LRU cache of seen PacketIDs (max 5,000 entries, 5m TTL).
+/// - Zero-loop pathTrace + visitedNodes checks using collision-proof peer IDs.
 /// - AODV-inspired on-demand ROUTE_REQ / ROUTE_REP / ROUTE_ERR route discovery.
-/// - Live routing table (primary + backup paths) with targeted unicast forwarding
-///   and automatic self-healing failover.
+/// - Shortest-path route selection (lowest hopCount, tie-broken by Wi-Fi link quality & strongest RSSI).
 class MeshRouter {
   final int maxSeenPackets;
   final int maxRelayBuffer;
   static const int maxHeavyMediaHops = 2;
-  static const int maxSupportedHops = MeshPacket.defaultHopLimit; // 12
-  static const int seenPacketTtlMs = 90 * 1000;
+  static const int unlimitedHops = MeshPacket.unlimitedHopLimit; // 0 = unlimited
+  static const int maxSupportedHops = unlimitedHops;
+  static const int seenPacketTtlMs = 5 * 60 * 1000; // 5-minute TTL
   static const int routeStaleTtlMs = 60 * 1000;
   static const int routeReqCooldownMs = 3000;
 
@@ -101,7 +106,7 @@ class MeshRouter {
   final Map<String, int> _seenTimestamps = <String, int>{};
   int _seenCursor = 0;
 
-  MeshRouter({this.maxSeenPackets = 2000, this.maxRelayBuffer = 120});
+  MeshRouter({this.maxSeenPackets = 5000, this.maxRelayBuffer = 250});
 
   List<DirectLinkPeer> get directLinks => _directLinks.values.toList();
   List<MeshRouteEntry> get allRoutes => _routes.values.toList();
@@ -209,9 +214,53 @@ class MeshRouter {
     return true;
   }
 
+  static bool hasVisitedNode(MeshPacket packet, String peerId) {
+    final norm = peerId.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    for (final v in packet.visitedNodes) {
+      if (v.trim().toLowerCase() == norm) return true;
+    }
+    for (final t in packet.pathTrace) {
+      if (t.trim().toLowerCase() == norm) return true;
+    }
+    return false;
+  }
+
+  static int? resolveEffectiveMaxHops(MeshPacket packet, int maxConfiguredHops) {
+    final pktCap = packet.maxHops > 0 ? packet.maxHops : null;
+    final cfgCap = maxConfiguredHops > 0 ? maxConfiguredHops : null;
+    if (pktCap != null && cfgCap != null) {
+      return pktCap < cfgCap ? pktCap : cfgCap;
+    }
+    return pktCap ?? cfgCap;
+  }
+
+  static int _compareRoutes(MeshRouteEntry a, MeshRouteEntry b) {
+    final hopCmp = a.hopCount.compareTo(b.hopCount);
+    if (hopCmp != 0) return hopCmp;
+    final wifiCmp =
+        (b.isWifiTransport ? 1 : 0).compareTo(a.isWifiTransport ? 1 : 0);
+    if (wifiCmp != 0) return wifiCmp;
+    final rssiCmp = b.rssiDbm.compareTo(a.rssiDbm);
+    if (rssiCmp != 0) return rssiCmp;
+    return b.lastUpdatedMs.compareTo(a.lastUpdatedMs);
+  }
+
   void upsertDiscoveredRoute(MeshRouteEntry candidate) {
     final norm = candidate.peerId.trim().toLowerCase();
     if (norm.isEmpty) return;
+    final linkPeer = _directLinks[candidate.nextHopLinkId];
+    final resolvedWifi = candidate.nextHopLinkId.startsWith('ble:')
+        ? false
+        : (linkPeer?.isWifiTransport ?? candidate.isWifiTransport);
+    final resolvedRssi = linkPeer != null
+        ? (candidate.isDirect
+            ? linkPeer.rssiDbm
+            : (candidate.rssiDbm < linkPeer.rssiDbm
+                ? candidate.rssiDbm
+                : linkPeer.rssiDbm))
+        : candidate.rssiDbm;
+
     final normalizedCandidate = MeshRouteEntry(
       peerId: norm,
       displayName: candidate.displayName.isNotEmpty
@@ -222,13 +271,15 @@ class MeshRouter {
       nextHopLinkId: candidate.nextHopLinkId,
       nextHopPeerId: candidate.nextHopPeerId.trim().toLowerCase(),
       viaNodeName: candidate.viaNodeName,
-      hopCount: candidate.hopCount.clamp(1, maxSupportedHops),
+      hopCount: candidate.hopCount < 1 ? 1 : candidate.hopCount,
       isDirect: candidate.isDirect,
       ipAddress: candidate.ipAddress,
       pathTrace: candidate.pathTrace,
       lastUpdatedMs: candidate.lastUpdatedMs > 0
           ? candidate.lastUpdatedMs
           : DateTime.now().millisecondsSinceEpoch,
+      rssiDbm: resolvedRssi,
+      isWifiTransport: resolvedWifi,
     );
 
     final list = _backupRoutes.putIfAbsent(norm, () => <MeshRouteEntry>[]);
@@ -238,23 +289,20 @@ class MeshRouter {
           r.effectiveNextHopPeerId == normalizedCandidate.effectiveNextHopPeerId,
     );
     list.add(normalizedCandidate);
-    list.sort((a, b) {
-      final hopCmp = a.hopCount.compareTo(b.hopCount);
-      if (hopCmp != 0) return hopCmp;
-      return b.lastUpdatedMs.compareTo(a.lastUpdatedMs);
-    });
-    if (list.length > 4) {
-      list.removeRange(4, list.length);
+    list.sort(_compareRoutes);
+    if (list.length > 6) {
+      list.removeRange(6, list.length);
     }
 
-    final current = _routes[norm];
-    if (current == null ||
-        normalizedCandidate.hopCount < current.hopCount ||
-        (normalizedCandidate.hopCount == current.hopCount &&
-            (normalizedCandidate.isDirect || !current.isDirect)) ||
-        current.nextHopLinkId == normalizedCandidate.nextHopLinkId) {
-      _routes[norm] = normalizedCandidate;
+    MeshRouteEntry? bestLive;
+    for (final r in list) {
+      if (_directLinks.containsKey(r.nextHopLinkId) ||
+          r.nextHopLinkId.startsWith('ble:')) {
+        bestLive = r;
+        break;
+      }
     }
+    _routes[norm] = bestLive ?? list.first;
   }
 
   RouteInvalidationResult invalidateRoute({
@@ -334,8 +382,10 @@ class MeshRouter {
           hopCount: 1,
           isDirect: true,
           ipAddress: direct.ipAddress,
-          pathTrace: [direct.displayName],
+          pathTrace: [direct.username],
           lastUpdatedMs: nowMs,
+          rssiDbm: direct.rssiDbm,
+          isWifiTransport: direct.isWifiTransport,
         ),
       );
     }
@@ -373,8 +423,10 @@ class MeshRouter {
           hopCount: 1,
           isDirect: true,
           ipAddress: direct.ipAddress,
-          pathTrace: [direct.displayName],
+          pathTrace: [direct.username],
           lastUpdatedMs: nowMs,
+          rssiDbm: direct.rssiDbm,
+          isWifiTransport: direct.isWifiTransport,
         ),
       );
     }
@@ -391,9 +443,13 @@ class MeshRouter {
     int maxRoutesToAdvertise = 40,
   }) {
     final candidates = _routes.values
-        .where((r) => r.peerId != localUsername && r.hopCount < hopLimit)
+        .where(
+          (r) =>
+              r.peerId != localUsername &&
+              (hopLimit <= 0 || r.hopCount < hopLimit),
+        )
         .toList()
-      ..sort((a, b) => a.hopCount.compareTo(b.hopCount));
+      ..sort(_compareRoutes);
     final trimmed = candidates.length > maxRoutesToAdvertise
         ? candidates.sublist(0, maxRoutesToAdvertise)
         : candidates;
@@ -408,6 +464,8 @@ class MeshRouter {
             hopsAway: r.hopCount,
             viaNodeName: localDisplayName,
             ipAddress: r.ipAddress,
+            rssiDbm: r.rssiDbm,
+            isWifiTransport: r.isWifiTransport,
             pathTrace: r.pathTrace,
           ),
         )
@@ -423,7 +481,7 @@ class MeshRouter {
       hopCount: 0,
       maxHops: 1,
       visitedNodes: [localUsername],
-      pathTrace: [localDisplayName],
+      pathTrace: [localUsername],
       senderIp: localIp,
       routes: advertised,
     );
@@ -436,7 +494,7 @@ class MeshRouter {
     String localAvatarBase64 = '',
     required String targetPeerId,
     required String? localIp,
-    int hopLimit = maxSupportedHops,
+    int hopLimit = unlimitedHops,
   }) {
     final normTarget = targetPeerId.trim().toLowerCase();
     final packet = MeshPacket(
@@ -447,15 +505,17 @@ class MeshRouter {
       senderAvatarBase64: localAvatarBase64,
       receiverId: normTarget,
       hopCount: 0,
-      maxHops: hopLimit.clamp(1, maxSupportedHops),
+      maxHops: hopLimit <= 0 ? unlimitedHops : hopLimit,
       visitedNodes: [localUsername],
-      pathTrace: [localDisplayName],
+      pathTrace: [localUsername],
       senderIp: localIp,
       metadataJson: jsonEncode({
         'originId': localUsername,
         'targetId': normTarget,
         'reverseIds': [localUsername],
         'hopCount': 0,
+        'minRssiDbm': -45,
+        'allWifi': true,
       }),
     );
     _recordSeen(packet.packetId);
@@ -609,11 +669,17 @@ class MeshRouter {
     final forwardTrace = (meta['forwardTrace'] as List<dynamic>? ?? const [])
         .map((e) => e.toString())
         .toList();
+    final metaRssi = (meta['minRssiDbm'] as num?)?.toInt() ?? -50;
+    final metaAllWifi = meta['allWifi'] as bool? ?? !fromLinkId.startsWith('ble:');
 
     final directPeer = _directLinks[fromLinkId];
     final nextHopPeerId =
         directPeer?.username.toLowerCase() ?? packet.senderId.toLowerCase();
     final nextHopDisplay = directPeer?.displayName ?? packet.senderName;
+    final linkRssi = directPeer?.rssiDbm ?? -50;
+    final bottleneckRssi = metaRssi < linkRssi ? metaRssi : linkRssi;
+    final pathIsWifi =
+        metaAllWifi && (directPeer?.isWifiTransport ?? !fromLinkId.startsWith('ble:'));
 
     if (targetId.isNotEmpty && targetId != localUsername.toLowerCase()) {
       final trace = forwardTrace.isNotEmpty
@@ -628,11 +694,15 @@ class MeshRouter {
           nextHopLinkId: fromLinkId,
           nextHopPeerId: nextHopPeerId,
           viaNodeName: packet.hopsTraversed <= 1 ? null : nextHopDisplay,
-          hopCount: packet.hopsTraversed.clamp(1, maxSupportedHops),
-          isDirect: packet.hopsTraversed <= 1 && directPeer != null && targetId == nextHopPeerId,
+          hopCount: packet.hopsTraversed,
+          isDirect: packet.hopsTraversed <= 1 &&
+              directPeer != null &&
+              targetId == nextHopPeerId,
           ipAddress: packet.hopsTraversed <= 1 ? targetIp : null,
           pathTrace: trace,
           lastUpdatedMs: DateTime.now().millisecondsSinceEpoch,
+          rssiDbm: bottleneckRssi,
+          isWifiTransport: pathIsWifi,
         ),
       );
     }
@@ -644,13 +714,24 @@ class MeshRouter {
     required String localUsername,
     required bool meshExtenderEnabled,
     required bool canRelayForBattery,
-    int maxConfiguredHops = maxSupportedHops,
+    int maxConfiguredHops = unlimitedHops,
+    int linkRssiDbm = -50,
   }) {
     final normLocal = localUsername.trim().toLowerCase();
     final normReceiver = packet.receiverId.trim().toLowerCase();
 
     if (packet.type == MeshPacketType.hello) {
-      return _processHello(fromLinkId, packet, normLocal, maxConfiguredHops);
+      return _processHello(
+        fromLinkId,
+        packet,
+        normLocal,
+        maxConfiguredHops,
+        linkRssiDbm: linkRssiDbm,
+      );
+    }
+
+    if (packet.senderId.trim().toLowerCase() == normLocal) {
+      return DuplicateDroppedDecision();
     }
 
     if (packet.type != MeshPacketType.voicePcm &&
@@ -662,9 +743,16 @@ class MeshRouter {
       _recordSeen(packet.packetId);
     }
 
+    if (hasVisitedNode(packet, normLocal)) {
+      return DuplicateDroppedDecision();
+    }
+
+    final effectiveMax = resolveEffectiveMaxHops(packet, maxConfiguredHops);
+
     // Handle route discovery & presence learning even on intermediate hops.
     if (packet.type == MeshPacketType.routeRep) {
       _cacheRouteFromRouteRep(fromLinkId, packet, normLocal);
+      // Stop-on-delivery when target matches local peer ID
       if (normReceiver == normLocal) {
         return DeliverToLocalDecision(packet);
       }
@@ -679,23 +767,28 @@ class MeshRouter {
       final nextReversePeer =
           reverseQueue.isNotEmpty ? reverseQueue.last : normReceiver;
 
-      final effectiveMax = packet.maxHops < maxConfiguredHops
-          ? packet.maxHops
-          : maxConfiguredHops;
-      if (packet.hopCount >= effectiveMax ||
-          packet.visitedNodes.contains(localUsername)) {
-        return RelayBlockedDecision('ROUTE_REP hop limit / loop');
+      if (effectiveMax != null && packet.hopCount >= effectiveMax) {
+        return RelayBlockedDecision('ROUTE_REP hop limit reached');
       }
 
-      final updatedVisited = [...packet.visitedNodes, localUsername];
+      final updatedVisited = [...packet.visitedNodes, normLocal];
       final updatedTrace = [...packet.effectivePathTrace];
       if (updatedTrace.isEmpty ||
           updatedTrace.last.toLowerCase() != normLocal) {
-        updatedTrace.add(localUsername);
+        updatedTrace.add(normLocal);
       }
+
+      final directPeer = _directLinks[fromLinkId];
+      final prevRssi = (meta['minRssiDbm'] as num?)?.toInt() ?? -50;
+      final hopRssi = directPeer?.rssiDbm ?? linkRssiDbm;
+      final prevAllWifi =
+          meta['allWifi'] as bool? ?? !fromLinkId.startsWith('ble:');
 
       final updatedMeta = Map<String, dynamic>.from(meta);
       updatedMeta['reverseQueue'] = reverseQueue;
+      updatedMeta['minRssiDbm'] = prevRssi < hopRssi ? prevRssi : hopRssi;
+      updatedMeta['allWifi'] =
+          prevAllWifi && (directPeer?.isWifiTransport ?? !fromLinkId.startsWith('ble:'));
 
       final forwarded = packet.copyWith(
         hopCount: packet.hopCount + 1,
@@ -706,7 +799,7 @@ class MeshRouter {
       final targets = resolveOutboundLinks(
         targetPeerId: nextReversePeer,
         excludeLinkId: fromLinkId,
-        visitedNodes: updatedVisited.toSet(),
+        visitedNodes: updatedVisited.map((e) => e.toLowerCase()).toSet(),
       );
       if (targets.isEmpty) {
         return RelayBlockedDecision(
@@ -730,19 +823,24 @@ class MeshRouter {
       if (normReceiver == normLocal || normReceiver == MeshPacket.broadcastTarget) {
         return DeliverToLocalDecision(packet);
       }
-      if (packet.visitedNodes.contains(localUsername) ||
-          packet.hopCount >= maxConfiguredHops) {
-        return RelayBlockedDecision('ROUTE_ERR loop/TTL');
+      if (effectiveMax != null && packet.hopCount >= effectiveMax) {
+        return RelayBlockedDecision('ROUTE_ERR TTL expired');
       }
-      final updatedVisited = [...packet.visitedNodes, localUsername];
+      final updatedVisited = [...packet.visitedNodes, normLocal];
+      final updatedTrace = [...packet.effectivePathTrace];
+      if (updatedTrace.isEmpty ||
+          updatedTrace.last.toLowerCase() != normLocal) {
+        updatedTrace.add(normLocal);
+      }
       final forwarded = packet.copyWith(
         hopCount: packet.hopCount + 1,
         visitedNodes: updatedVisited,
+        pathTrace: updatedTrace,
       );
       final targets = resolveOutboundLinks(
         targetPeerId: normReceiver,
         excludeLinkId: fromLinkId,
-        visitedNodes: updatedVisited.toSet(),
+        visitedNodes: updatedVisited.map((e) => e.toLowerCase()).toSet(),
       );
       if (targets.isEmpty) {
         return DeliverToLocalDecision(packet);
@@ -756,8 +854,14 @@ class MeshRouter {
           ((meta['targetId'] as String?) ?? normReceiver).trim().toLowerCase();
       final originId =
           ((meta['originId'] as String?) ?? packet.senderId).trim().toLowerCase();
-      // Cache reverse path back toward originId via fromLinkId
       final directFrom = _directLinks[fromLinkId];
+      final hopRssi = directFrom?.rssiDbm ?? linkRssiDbm;
+      final metaRssi = (meta['minRssiDbm'] as num?)?.toInt() ?? -50;
+      final bottleneckRssi = metaRssi < hopRssi ? metaRssi : hopRssi;
+      final pathWifi = (meta['allWifi'] as bool? ?? true) &&
+          (directFrom?.isWifiTransport ?? !fromLinkId.startsWith('ble:'));
+
+      // Cache reverse path back toward originId via fromLinkId (regardless of friend status)
       if (originId.isNotEmpty && originId != normLocal) {
         upsertDiscoveredRoute(
           MeshRouteEntry(
@@ -770,37 +874,39 @@ class MeshRouter {
             viaNodeName: packet.hopsTraversed <= 1
                 ? null
                 : (directFrom?.displayName ?? packet.senderName),
-            hopCount: packet.hopsTraversed.clamp(1, maxSupportedHops),
+            hopCount: packet.hopsTraversed,
             isDirect: packet.hopsTraversed <= 1 &&
                 directFrom != null &&
                 directFrom.username.toLowerCase() == originId,
             ipAddress: packet.hopsTraversed <= 1 ? packet.senderIp : null,
             pathTrace: packet.effectivePathTrace,
             lastUpdatedMs: DateTime.now().millisecondsSinceEpoch,
+            rssiDbm: bottleneckRssi,
+            isWifiTransport: pathWifi,
           ),
         );
       }
 
+      // Stop-on-delivery at target node (answer with ROUTE_REP, stop flooding ROUTE_REQ)
       if (targetId == normLocal) {
         return DeliverToLocalDecision(packet);
       }
       final cachedBridge = _routes[targetId];
       if (cachedBridge != null &&
           cachedBridge.nextHopLinkId != fromLinkId &&
-          !packet.visitedNodes.contains(cachedBridge.effectiveNextHopPeerId)) {
-        final effectiveMax = packet.maxHops < maxConfiguredHops
-            ? packet.maxHops
-            : maxConfiguredHops;
-        if (packet.hopsTraversed + cachedBridge.hopCount <= effectiveMax) {
+          !hasVisitedNode(packet, cachedBridge.effectiveNextHopPeerId)) {
+        if (effectiveMax == null ||
+            packet.hopsTraversed + cachedBridge.hopCount <= effectiveMax) {
           // Bridge node can answer ROUTE_REQ on behalf of targetId without flooding further.
           return DeliverToLocalDecision(packet);
         }
       }
-      // Otherwise relay ROUTE_REQ broadcast onward below.
+      // Otherwise propagate ROUTE_REQ onward below with updated bottleneck signal.
     }
 
     final isBroadcastOrGroup = isBroadcastOrGroupType(packet);
 
+    // Stop-on-delivery for targeted unicast packets reaching destination
     if (normReceiver == normLocal) {
       return DeliverToLocalDecision(packet);
     }
@@ -808,7 +914,7 @@ class MeshRouter {
     if (!meshExtenderEnabled) {
       return isBroadcastOrGroup
           ? DeliverToLocalDecision(packet)
-          : RelayBlockedDecision('Mesh Signal Extender OFF');
+          : RelayBlockedDecision('Mesh Extender OFF');
     }
     if (!canRelayForBattery) {
       return isBroadcastOrGroup
@@ -819,14 +925,15 @@ class MeshRouter {
     final heavyMedia = isHeavyMediaPacket(packet.type);
     final hasTargetedUnicastRoute =
         !isBroadcastOrGroup && _routes.containsKey(normReceiver);
-    var effectiveMax =
-        packet.maxHops < maxConfiguredHops ? packet.maxHops : maxConfiguredHops;
-    // Allow cached unicast media transfer across multi-hop route; keep flooded heavy media capped at 2 hops.
-    if (heavyMedia && !hasTargetedUnicastRoute && effectiveMax > maxHeavyMediaHops) {
-      effectiveMax = maxHeavyMediaHops;
+    int? relayHopCap = effectiveMax;
+    // Allow cached unicast media transfer along multi-hop route; cap unrouted media floods at 2 hops.
+    if (heavyMedia &&
+        !hasTargetedUnicastRoute &&
+        (relayHopCap == null || relayHopCap > maxHeavyMediaHops)) {
+      relayHopCap = maxHeavyMediaHops;
     }
 
-    if (packet.hopCount >= effectiveMax) {
+    if (relayHopCap != null && packet.hopCount >= relayHopCap) {
       return isBroadcastOrGroup
           ? DeliverToLocalDecision(packet)
           : RelayBlockedDecision(
@@ -842,25 +949,31 @@ class MeshRouter {
       );
     }
 
-    if (packet.visitedNodes.contains(localUsername)) {
-      return DuplicateDroppedDecision();
+    final nextHop = packet.hopCount + 1;
+    final updatedVisited = [...packet.visitedNodes, normLocal];
+    final updatedTrace = [...packet.effectivePathTrace];
+    if (updatedTrace.isEmpty || updatedTrace.last.toLowerCase() != normLocal) {
+      updatedTrace.add(normLocal);
     }
 
-    final nextHop = packet.hopCount + 1;
-    final updatedVisited = [...packet.visitedNodes, localUsername];
-    final updatedTrace = [...packet.effectivePathTrace];
-    if (packet.type == MeshPacketType.routeReq ||
-        packet.type == MeshPacketType.presence ||
-        packet.type == MeshPacketType.presencePing) {
-      if (updatedTrace.isEmpty ||
-          updatedTrace.last.toLowerCase() != normLocal) {
-        updatedTrace.add(localUsername);
-      }
+    String? nextMetaJson = packet.metadataJson;
+    if (packet.type == MeshPacketType.routeReq) {
+      final meta = Map<String, dynamic>.from(_decodeMeta(packet.metadataJson));
+      final directFrom = _directLinks[fromLinkId];
+      final hopRssi = directFrom?.rssiDbm ?? linkRssiDbm;
+      final prevRssi = (meta['minRssiDbm'] as num?)?.toInt() ?? -50;
+      final prevWifi = meta['allWifi'] as bool? ?? true;
+      meta['minRssiDbm'] = prevRssi < hopRssi ? prevRssi : hopRssi;
+      meta['allWifi'] =
+          prevWifi && (directFrom?.isWifiTransport ?? !fromLinkId.startsWith('ble:'));
+      nextMetaJson = jsonEncode(meta);
     }
+
     final forwarded = packet.copyWith(
       hopCount: nextHop,
       visitedNodes: updatedVisited,
       pathTrace: updatedTrace,
+      metadataJson: nextMetaJson,
     );
     final targets = resolveOutboundLinks(
       targetPeerId: isBroadcastOrGroup
@@ -904,17 +1017,20 @@ class MeshRouter {
     String fromLinkId,
     MeshPacket packet,
     String localUsername,
-    int maxConfiguredHops,
-  ) {
+    int maxConfiguredHops, {
+    int linkRssiDbm = -50,
+  }) {
     var changed = false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final normSender = packet.senderId.trim().toLowerCase();
+    final isWifi = !fromLinkId.startsWith('ble:');
     final prev = _directLinks[fromLinkId];
     if (prev == null ||
         prev.username != normSender ||
         prev.displayName != packet.senderName ||
         prev.avatarBase64 != packet.senderAvatarBase64 ||
-        prev.ipAddress != packet.senderIp) {
+        prev.ipAddress != packet.senderIp ||
+        prev.rssiDbm != linkRssiDbm) {
       _directLinks[fromLinkId] = DirectLinkPeer(
         linkId: fromLinkId,
         username: normSender,
@@ -922,6 +1038,8 @@ class MeshRouter {
         publicKeyBase64: packet.senderPublicKey,
         avatarBase64: packet.senderAvatarBase64,
         ipAddress: packet.senderIp,
+        rssiDbm: linkRssiDbm,
+        isWifiTransport: isWifi,
       );
       changed = true;
     }
@@ -945,8 +1063,10 @@ class MeshRouter {
         hopCount: 1,
         isDirect: true,
         ipAddress: packet.senderIp,
-        pathTrace: [packet.senderName],
+        pathTrace: [normSender],
         lastUpdatedMs: nowMs,
+        rssiDbm: linkRssiDbm,
+        isWifiTransport: isWifi,
       ),
     );
 
@@ -954,33 +1074,36 @@ class MeshRouter {
       final advPeer = adv.peerId.trim().toLowerCase();
       if (advPeer.isEmpty || advPeer == localUsername) continue;
       final candidateHops = adv.hopsAway + 1;
-      if (candidateHops > maxConfiguredHops) continue;
+      if (maxConfiguredHops > 0 && candidateHops > maxConfiguredHops) continue;
 
+      final bottleneckRssi = adv.rssiDbm < linkRssiDbm ? adv.rssiDbm : linkRssiDbm;
+      final pathIsWifi = adv.isWifiTransport && isWifi;
       final current = _routes[advPeer];
       final trace = adv.pathTrace.isNotEmpty
-          ? [packet.senderName, ...adv.pathTrace]
-          : [packet.senderName];
+          ? [normSender, ...adv.pathTrace]
+          : [normSender];
+      final candidate = MeshRouteEntry(
+        peerId: advPeer,
+        displayName: adv.displayName,
+        publicKeyBase64: adv.publicKeyBase64,
+        avatarBase64: adv.avatarBase64,
+        nextHopLinkId: fromLinkId,
+        nextHopPeerId: normSender,
+        viaNodeName: packet.senderName,
+        hopCount: candidateHops,
+        isDirect: false,
+        ipAddress: adv.ipAddress,
+        pathTrace: trace,
+        lastUpdatedMs: nowMs,
+        rssiDbm: bottleneckRssi,
+        isWifiTransport: pathIsWifi,
+      );
       if (current == null ||
-          (!current.isDirect && candidateHops <= current.hopCount) ||
+          (!current.isDirect && _compareRoutes(candidate, current) < 0) ||
           current.nextHopLinkId == fromLinkId) {
         changed = true;
       }
-      upsertDiscoveredRoute(
-        MeshRouteEntry(
-          peerId: advPeer,
-          displayName: adv.displayName,
-          publicKeyBase64: adv.publicKeyBase64,
-          avatarBase64: adv.avatarBase64,
-          nextHopLinkId: fromLinkId,
-          nextHopPeerId: normSender,
-          viaNodeName: packet.senderName,
-          hopCount: candidateHops,
-          isDirect: false,
-          ipAddress: adv.ipAddress,
-          pathTrace: trace,
-          lastUpdatedMs: nowMs,
-        ),
-      );
+      upsertDiscoveredRoute(candidate);
     }
 
     return HelloProcessedDecision(_routes.values.toList(), changed);
