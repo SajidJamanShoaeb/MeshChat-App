@@ -705,7 +705,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (Platform.isAndroid) ...[
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Background Foreground Service'),
+                    title: const Text('Always-On Silent Relay (Low Battery Mode)'),
                     subtitle: Text(
                       settings.disasterRescueModeEnabled
                           ? 'Active Rescue Mode: keeps foreground relay & wake lock alive continuously.'

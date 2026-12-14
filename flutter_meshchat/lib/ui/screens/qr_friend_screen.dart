@@ -627,7 +627,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                       }
                                     }
                                   },
-                                  errorBuilder: (ctx, error) {
+                                  errorBuilder: (ctx, error, child) {
                                     return Center(
                                       child: Padding(
                                         padding: const EdgeInsets.all(16),

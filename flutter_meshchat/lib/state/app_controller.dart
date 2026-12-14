@@ -15,6 +15,7 @@ import '../network/voice_call_engine.dart';
 import '../network/wifi_mesh_engine.dart';
 import '../services/app_lock_service.dart';
 import '../services/notification_sound_service.dart';
+import '../services/permission_service.dart';
 import '../services/storage_manager_service.dart';
 import '../services/survival_tools_service.dart';
 
@@ -37,6 +38,7 @@ class AppController extends ChangeNotifier {
   bool _hasPermissions = true;
   bool _hardwarePromptRunning = false;
   bool _didAutoPromptThisSession = false;
+  bool _shouldShowFirstLaunchRelayPrompt = false;
 
   StreamSubscription<GpsFix>? _gpsSub;
   Timer? _breadcrumbTimer;
@@ -145,6 +147,8 @@ class AppController extends ChangeNotifier {
   bool get sosBtnSnapRight => _sosBtnSnapRight;
   double get sosBtnYFraction => _sosBtnYFraction;
   bool get isAppLocked => _isAppLocked;
+  bool get shouldShowFirstLaunchRelayPrompt =>
+      _shouldShowFirstLaunchRelayPrompt;
   List<BlockedPeer> get blockedPeers => List.unmodifiable(_blockedPeers);
 
   bool isPeerBlocked(String username) =>
@@ -252,6 +256,31 @@ class AppController extends ChangeNotifier {
         }
       }
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
+      if (Platform.isAndroid) {
+        final setupDone =
+            await db.getSetting('first_launch_relay_setup_done') == 'true';
+        final permSnap = await PermissionService.getSilentRelayPermissionSnapshot();
+        final batteryOk = await PlatformBridge.isIgnoringBatteryOptimizations();
+        final allSilentRelayReady = (permSnap['bluetooth'] ?? false) &&
+            (permSnap['nearbyWifi'] ?? false) &&
+            (permSnap['location'] ?? false) &&
+            (permSnap['notifications'] ?? false) &&
+            batteryOk;
+        _shouldShowFirstLaunchRelayPrompt = !setupDone && !allSilentRelayReady;
+        if (_hasPermissions &&
+            _settings.meshEnabled &&
+            _settings.backgroundRunningEnabled) {
+          unawaited(
+            PlatformBridge.startForegroundMesh(
+              peerCount: meshEngine.activeMeshPeerCount,
+              relayedCount: meshEngine.packetsRelayed,
+              extenderOn: _settings.meshExtenderEnabled,
+              rescueMode: _settings.disasterRescueModeEnabled,
+            ),
+          );
+          unawaited(PlatformBridge.registerBleWakeupFilter());
+        }
+      }
       unawaited(StorageManagerService.autoCleanExpiredCache());
       if (_account != null) {
         if (_settings.appLockEnabled &&
@@ -272,6 +301,69 @@ class AppController extends ChangeNotifier {
     } finally {
       notifyListeners();
     }
+  }
+
+  Future<void> activateSilentRelayFromFirstLaunch() async {
+    if (!Platform.isAndroid) {
+      _shouldShowFirstLaunchRelayPrompt = false;
+      notifyListeners();
+      return;
+    }
+    _hardwarePromptRunning = true;
+    try {
+      await PermissionService.requestAllSilentRelayPermissions();
+      _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
+
+      final batteryOk = await PlatformBridge.isIgnoringBatteryOptimizations();
+      if (!batteryOk) {
+        await PlatformBridge.requestIgnoreBatteryOptimizations();
+      }
+
+      _didAutoPromptThisSession = true;
+      await PlatformBridge.ensureHardwareServicesEnabled();
+
+      _settings = _settings.copyWith(
+        meshEnabled: true,
+        meshExtenderEnabled: true,
+        backgroundRunningEnabled: true,
+        internetSosBridgeEnabled: true,
+        messageNotificationsEnabled: true,
+        chatSoundsEnabled: true,
+      );
+      await updateSettings(_settings);
+
+      await PlatformBridge.startForegroundMesh(
+        peerCount: meshEngine.activeMeshPeerCount,
+        relayedCount: meshEngine.packetsRelayed,
+        extenderOn: _settings.meshExtenderEnabled,
+        rescueMode: _settings.disasterRescueModeEnabled,
+      );
+      await PlatformBridge.registerBleWakeupFilter();
+
+      await db.setSetting('first_launch_relay_setup_done', 'true');
+      _shouldShowFirstLaunchRelayPrompt = false;
+      notifyListeners();
+
+      await _syncMeshSafely();
+      if (_account != null && hasPermissions) {
+        await meshEngine.manualScanBurst();
+        unawaited(meshEngine.reconnectSavedFriendsBurst());
+      }
+    } catch (_) {
+      await db.setSetting('first_launch_relay_setup_done', 'true');
+      _shouldShowFirstLaunchRelayPrompt = false;
+      notifyListeners();
+    } finally {
+      _hardwarePromptRunning = false;
+    }
+  }
+
+  Future<void> dismissFirstLaunchRelayPrompt() async {
+    try {
+      await db.setSetting('first_launch_relay_setup_done', 'true');
+    } catch (_) {}
+    _shouldShowFirstLaunchRelayPrompt = false;
+    notifyListeners();
   }
 
   Future<void> requestPermissions() async {

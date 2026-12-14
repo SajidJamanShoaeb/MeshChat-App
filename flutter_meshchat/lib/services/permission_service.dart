@@ -21,6 +21,70 @@ class PermissionService {
     Permission.bluetoothAdvertise,
   ];
 
+  static final List<Permission> _androidSilentRelayPermissions = <Permission>[
+    Permission.bluetoothScan,
+    Permission.bluetoothConnect,
+    Permission.bluetoothAdvertise,
+    Permission.nearbyWifiDevices,
+    Permission.location,
+    Permission.notification,
+  ];
+
+  /// Returns a per-category status snapshot for the first-launch Silent Relay
+  /// onboarding checklist (always true on desktop/web).
+  static Future<Map<String, bool>> getSilentRelayPermissionSnapshot() async {
+    if (kIsWeb || !Platform.isAndroid) {
+      return const {
+        'bluetooth': true,
+        'nearbyWifi': true,
+        'location': true,
+        'notifications': true,
+      };
+    }
+
+    final btOk = await hasBluetoothPermissions();
+    final locOk = await hasLocationPermission();
+    final notifOk = await hasNotificationPermission();
+    var nearbyOk = false;
+    try {
+      nearbyOk = await Permission.nearbyWifiDevices.isGranted
+              .timeout(const Duration(seconds: 2)) ||
+          locOk;
+    } catch (_) {
+      nearbyOk = locOk;
+    }
+    return {
+      'bluetooth': btOk,
+      'nearbyWifi': nearbyOk,
+      'location': locOk,
+      'notifications': notifOk,
+    };
+  }
+
+  /// One-tap request for Bluetooth, Nearby Wi-Fi Devices, Location, and
+  /// Notifications when activating Always-On Silent Relay on first launch.
+  static Future<bool> requestAllSilentRelayPermissions() async {
+    if (kIsWeb || !Platform.isAndroid) {
+      return true;
+    }
+    try {
+      final statuses = await _androidSilentRelayPermissions.request();
+      final grantedNow = await hasMeshPermissions();
+      final anyPermanent =
+          (statuses[Permission.bluetoothScan]?.isPermanentlyDenied ?? false) ||
+              (statuses[Permission.nearbyWifiDevices]?.isPermanentlyDenied ??
+                  false) ||
+              (statuses[Permission.location]?.isPermanentlyDenied ?? false);
+      if (!grantedNow && anyPermanent) {
+        await openAppSettings();
+        return await hasMeshPermissions();
+      }
+      return grantedNow;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Returns true if desktop, or if required Android discovery permissions are granted.
   static Future<bool> hasMeshPermissions() async {
     if (kIsWeb || !Platform.isAndroid) {

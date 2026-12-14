@@ -9,6 +9,7 @@ import 'state/app_controller.dart';
 import 'ui/screens/app_lock_screen.dart';
 import 'ui/screens/auth_screen.dart';
 import 'ui/screens/home_shell.dart';
+import 'ui/widgets/silent_relay_onboarding_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -54,6 +55,9 @@ class MeshChatRootApp extends StatefulWidget {
 
 class _MeshChatRootAppState extends State<MeshChatRootApp>
     with WidgetsBindingObserver, WindowListener, TrayListener {
+  final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
+  bool _firstLaunchDialogOpen = false;
+
   @override
   void initState() {
     super.initState();
@@ -65,6 +69,32 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
     if (Platform.isWindows) {
       trayManager.addListener(this);
       _initSystemTray();
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _maybeShowFirstLaunchRelayDialog();
+    });
+  }
+
+  Future<void> _maybeShowFirstLaunchRelayDialog() async {
+    if (!mounted ||
+        !Platform.isAndroid ||
+        _firstLaunchDialogOpen ||
+        !widget.controller.shouldShowFirstLaunchRelayPrompt) {
+      return;
+    }
+    final navCtx = _navKey.currentContext;
+    if (navCtx == null) return;
+    _firstLaunchDialogOpen = true;
+    try {
+      await showDialog<void>(
+        context: navCtx,
+        barrierDismissible: false,
+        builder: (_) => SilentRelayOnboardingDialog(
+          controller: widget.controller,
+        ),
+      );
+    } finally {
+      _firstLaunchDialogOpen = false;
     }
   }
 
@@ -96,7 +126,12 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   }
 
   void _onChanged() {
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() {});
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _maybeShowFirstLaunchRelayDialog();
+      });
+    }
   }
 
   @override
@@ -149,6 +184,7 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navKey,
       title: 'MeshChat',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),

@@ -35,38 +35,121 @@ jobs:
           cp -r /tmp/meshchat_kt/. android/app/src/main/kotlin/com/meshchat/app/ || true
           mkdir -p android/app/src/main/res/xml
           cp -r /tmp/meshchat_xml/. android/app/src/main/res/xml/ || true
-          sed -i 's/com\.example\.meshchat/com.meshchat.app/g' android/app/build.gradle.kts
-          sed -i 's/JavaVersion\.VERSION_11/JavaVersion.VERSION_17/g' android/app/build.gradle.kts
-          sed -i 's/JVM_11/JVM_17/g' android/app/build.gradle.kts
           echo "android.newDsl=false" >> android/gradle.properties
           echo "android.builtInKotlin=false" >> android/gradle.properties
           echo "flutter.compileSdkVersion=36" >> android/gradle.properties
           echo "flutter.targetSdkVersion=35" >> android/gradle.properties
           echo "flutter.minSdkVersion=26" >> android/gradle.properties
-          sed -i 's/compileSdk = .*/compileSdk = 36/' android/app/build.gradle.kts
-          cat << 'EOF' >> android/app/build.gradle.kts
+          python3 - << 'PY'
+          import pathlib, re
 
-          android {
-              compileOptions {
-                  isCoreLibraryDesugaringEnabled = true
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              kotlinOptions {
-                  jvmTarget = JavaVersion.VERSION_17.toString()
-              }
-              lint {
-                  checkReleaseBuilds = false
-                  abortOnError = false
-              }
-          }
+          p = pathlib.Path("android/app/build.gradle.kts")
+          txt = p.read_text()
 
-          dependencies {
-              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-              implementation("androidx.core:core-ktx:1.15.0")
-              implementation("com.google.android.gms:play-services-location:21.3.0")
-          }
-          EOF
+          # Ensure package/namespace/applicationId & SDK levels
+          txt = re.sub(r'com\.example\.[A-Za-z0-9_]+', 'com.meshchat.app', txt)
+          txt = re.sub(r'compileSdk\s*=\s*[^\n]+', 'compileSdk = 36', txt)
+          txt = re.sub(r'minSdk\s*=\s*[^\n]+', 'minSdk = 26', txt)
+          txt = re.sub(r'targetSdk\s*=\s*[^\n]+', 'targetSdk = 35', txt)
+          txt = txt.replace('JavaVersion.VERSION_11', 'JavaVersion.VERSION_17')
+          txt = txt.replace('JVM_11', 'JVM_17')
+
+          def remove_block(source: str, header_regex: str) -> str:
+              while True:
+                  m = re.search(header_regex, source)
+                  if not m:
+                      return source
+                  brace_start = source.find('{', m.start())
+                  if brace_start == -1:
+                      return source
+                  depth = 0
+                  i = brace_start
+                  while i < len(source):
+                      if source[i] == '{':
+                          depth += 1
+                      elif source[i] == '}':
+                          depth -= 1
+                          if depth == 0:
+                              end = i + 1
+                              if end < len(source) and source[end] == '\n':
+                                  end += 1
+                              source = source[:m.start()] + source[end:]
+                              break
+                      i += 1
+                  else:
+                      return source
+
+          # Strip any deprecated kotlinOptions { ... } or pre-existing kotlin { ... } blocks
+          txt = remove_block(txt, r'[ \t]*kotlinOptions\s*\{')
+          txt = remove_block(txt, r'^kotlin\s*\{')
+
+          # Enable core library desugaring inside compileOptions
+          if 'isCoreLibraryDesugaringEnabled' not in txt:
+              txt = re.sub(
+                  r'(compileOptions\s*\{)',
+                  r'\1\n        isCoreLibraryDesugaringEnabled = true',
+                  txt,
+                  count=1,
+              )
+
+          # Add lint configuration inside the single android { ... } block
+          def find_block_span(source: str, header_regex: str):
+              m = re.search(header_regex, source, re.MULTILINE)
+              if not m:
+                  return None
+              brace_start = source.find('{', m.start())
+              depth = 0
+              for i in range(brace_start, len(source)):
+                  if source[i] == '{':
+                      depth += 1
+                  elif source[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return (m.start(), brace_start, i)
+              return None
+
+          span = find_block_span(txt, r'^android\s*\{')
+          if span and 'lint {' not in txt:
+              _, _, end_brace = span
+              lint_block = (
+                  "\n    lint {\n"
+                  "        checkReleaseBuilds = false\n"
+                  "        abortOnError = false\n"
+                  "    }\n"
+              )
+              txt = txt[:end_brace] + lint_block + txt[end_brace:]
+
+          kotlin_block = (
+              "\nkotlin {\n"
+              "    compilerOptions {\n"
+              "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n"
+              "    }\n"
+              "}\n"
+          )
+
+          span = find_block_span(txt, r'^android\s*\{')
+          if span:
+              insert_at = span[2] + 1
+              txt = txt[:insert_at] + "\n" + kotlin_block + txt[insert_at:]
+          else:
+              txt += kotlin_block
+
+          extra_deps = [
+              'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
+              'implementation("androidx.core:core-ktx:1.15.0")',
+              'implementation("com.google.android.gms:play-services-location:21.3.0")',
+          ]
+          dep_span = find_block_span(txt, r'^dependencies\s*\{')
+          if dep_span:
+              _, _, dep_end = dep_span
+              missing = [f"    {d}\n" for d in extra_deps if d not in txt]
+              if missing:
+                  txt = txt[:dep_end] + "".join(missing) + txt[dep_end:]
+          else:
+              txt += "\ndependencies {\n" + "".join(f"    {d}\n" for d in extra_deps) + "}\n"
+
+          p.write_text(txt)
+          PY
           cat << 'EOF' >> android/build.gradle.kts
 
           subprojects {
