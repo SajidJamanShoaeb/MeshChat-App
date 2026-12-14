@@ -18,11 +18,16 @@ import androidx.core.content.ContextCompat
 class MeshRelayService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastPeerCount: Int = 0
+    private var lastRelayedCount: Int = 0
+    private var lastExtenderOn: Boolean = true
+    private var lastRescueMode: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
             isRunning = false
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -31,14 +36,52 @@ class MeshRelayService : Service() {
         }
 
         ensureChannel()
-        acquireWakeLock()
         isRunning = true
 
-        val peerCount = intent?.getIntExtra(EXTRA_PEER_COUNT, 0) ?: 0
-        val relayedCount = intent?.getIntExtra(EXTRA_RELAYED_COUNT, 0) ?: 0
-        val extenderOn = intent?.getBooleanExtra(EXTRA_EXTENDER_ON, true) ?: true
+        if (action == ACTION_WAKEUP_PULSE) {
+            val reason = intent?.getStringExtra(EXTRA_WAKEUP_REASON).orEmpty()
+            // Short transient 25s wake lock so Wi-Fi Direct / TCP transfer finishes,
+            // then returns smoothly to hardware-offloaded deep sleep.
+            acquireWakeLock(durationMs = 25_000L)
+            val notification = buildNotification(
+                peerCount = lastPeerCount,
+                relayedCount = lastRelayedCount,
+                extenderOn = lastExtenderOn,
+                rescueMode = lastRescueMode,
+                wakeupStatus = if (reason.isNotEmpty()) "Wakeup Transfer ($reason)" else "Wakeup Transfer"
+            )
+            startCompatForeground(notification)
+            return START_STICKY
+        }
 
-        val notification = buildNotification(peerCount, relayedCount, extenderOn)
+        val peerCount = intent?.getIntExtra(EXTRA_PEER_COUNT, lastPeerCount) ?: lastPeerCount
+        val relayedCount = intent?.getIntExtra(EXTRA_RELAYED_COUNT, lastRelayedCount) ?: lastRelayedCount
+        val extenderOn = intent?.getBooleanExtra(EXTRA_EXTENDER_ON, lastExtenderOn) ?: lastExtenderOn
+        val rescueMode = intent?.getBooleanExtra(EXTRA_RESCUE_MODE, lastRescueMode) ?: lastRescueMode
+
+        lastPeerCount = peerCount
+        lastRelayedCount = relayedCount
+        lastExtenderOn = extenderOn
+        lastRescueMode = rescueMode
+
+        if (rescueMode) {
+            acquireWakeLock(durationMs = 12 * 60 * 60 * 1000L)
+        } else {
+            // Normal Everyday Mode: release continuous CPU wake lock so battery drain stays < 2-4%/day.
+            releaseWakeLock()
+        }
+
+        val notification = buildNotification(
+            peerCount = peerCount,
+            relayedCount = relayedCount,
+            extenderOn = extenderOn,
+            rescueMode = rescueMode
+        )
+        startCompatForeground(notification)
+        return START_STICKY
+    }
+
+    private fun startCompatForeground(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
                 this,
@@ -49,7 +92,6 @@ class MeshRelayService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        return START_STICKY
     }
 
     override fun onDestroy() {
@@ -58,7 +100,7 @@ class MeshRelayService : Service() {
         super.onDestroy()
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock(durationMs: Long) {
         runCatching {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -69,9 +111,10 @@ class MeshRelayService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(12 * 60 * 60 * 1000L)
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
             }
+            wakeLock?.acquire(durationMs)
         }
     }
 
@@ -90,7 +133,7 @@ class MeshRelayService : Service() {
             "MeshChat Offline Mesh Background Service",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps offline Wi-Fi Direct, BLE discovery, and incoming call/SOS listeners alive when the screen is locked."
+            description = "Keeps hardware BLE wakeup & emergency SOS listeners alive when the screen is locked."
             setShowBadge(false)
             setSound(null, null)
             enableVibration(false)
@@ -98,7 +141,13 @@ class MeshRelayService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(peerCount: Int, relayedCount: Int, extenderOn: Boolean): Notification {
+    private fun buildNotification(
+        peerCount: Int,
+        relayedCount: Int,
+        extenderOn: Boolean,
+        rescueMode: Boolean,
+        wakeupStatus: String? = null
+    ): Notification {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: Intent()
         val openIntent = PendingIntent.getActivity(
             this,
@@ -112,7 +161,12 @@ class MeshRelayService : Service() {
             Intent(this, MeshRelayService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val role = if (extenderOn) "Mesh Extender ON" else "Direct Mode"
+        val role = when {
+            wakeupStatus != null -> wakeupStatus
+            rescueMode -> "Disaster Rescue Relay"
+            extenderOn -> "BLE Wakeup Standby"
+            else -> "Low-Power Direct Standby"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(applicationInfo.icon)
             .setContentTitle("MeshChat Offline Mesh Active")
@@ -131,20 +185,38 @@ class MeshRelayService : Service() {
         private const val CHANNEL_ID = "meshchat_bg_channel"
         private const val NOTIFICATION_ID = 4102
         const val ACTION_START_OR_UPDATE = "com.meshchat.app.MESH_START_OR_UPDATE"
+        const val ACTION_WAKEUP_PULSE = "com.meshchat.app.MESH_WAKEUP_PULSE"
         const val ACTION_STOP = "com.meshchat.app.MESH_STOP"
         const val EXTRA_PEER_COUNT = "peer_count"
         const val EXTRA_RELAYED_COUNT = "relayed_count"
         const val EXTRA_EXTENDER_ON = "extender_on"
+        const val EXTRA_RESCUE_MODE = "rescue_mode"
+        const val EXTRA_WAKEUP_REASON = "wakeup_reason"
 
         @Volatile
         var isRunning: Boolean = false
 
-        fun startOrUpdate(context: Context, peers: Int, relayed: Int, extenderOn: Boolean) {
+        fun startOrUpdate(
+            context: Context,
+            peers: Int,
+            relayed: Int,
+            extenderOn: Boolean,
+            rescueMode: Boolean = false
+        ) {
             val intent = Intent(context, MeshRelayService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
                 putExtra(EXTRA_PEER_COUNT, peers)
                 putExtra(EXTRA_RELAYED_COUNT, relayed)
                 putExtra(EXTRA_EXTENDER_ON, extenderOn)
+                putExtra(EXTRA_RESCUE_MODE, rescueMode)
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+        }
+
+        fun pulseWakeupTransfer(context: Context, reason: String) {
+            val intent = Intent(context, MeshRelayService::class.java).apply {
+                action = ACTION_WAKEUP_PULSE
+                putExtra(EXTRA_WAKEUP_REASON, reason)
             }
             runCatching { ContextCompat.startForegroundService(context, intent) }
         }

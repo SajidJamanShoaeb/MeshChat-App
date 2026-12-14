@@ -17,6 +17,7 @@ class PlatformBridge {
   static const _compassEvents = EventChannel('meshchat/compass');
   static const _gpsEvents = EventChannel('meshchat/gps');
   static const _videoCameraEvents = EventChannel('meshchat/video_camera');
+  static const _bleWakeupEvents = EventChannel('meshchat/ble_wakeup');
 
   static Timer? _desktopSosTimer;
   static int _desktopSosSampleIdx = 0;
@@ -25,6 +26,14 @@ class PlatformBridge {
   static Stream<Map<dynamic, dynamic>> wifiEventsStream() {
     if (!Platform.isAndroid) return const Stream.empty();
     return _wifiEvents
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .cast<Map<dynamic, dynamic>>();
+  }
+
+  static Stream<Map<dynamic, dynamic>> bleWakeupEventsStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return _bleWakeupEvents
         .receiveBroadcastStream()
         .where((event) => event is Map)
         .cast<Map<dynamic, dynamic>>();
@@ -201,6 +210,48 @@ class PlatformBridge {
     await _safeInvoke(_wifiChannel, 'stopCodedPhyMesh');
   }
 
+  static Future<bool> registerBleWakeupFilter() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('registerBleWakeupFilter')
+          .timeout(const Duration(seconds: 2));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> unregisterBleWakeupFilter() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'unregisterBleWakeupFilter');
+  }
+
+  static Future<bool> emitBleWakeupPulse({
+    required String username,
+    required int flag,
+    int durationMs = 5000,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('emitBleWakeupPulse', {
+            'username': username,
+            'flag': flag,
+            'durationMs': durationMs,
+          })
+          .timeout(const Duration(seconds: 2));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> stopBleWakeupPulse() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'stopBleWakeupPulse');
+  }
+
   static Future<Map<String, dynamic>> startWifiAware({
     required String username,
     int port = 45454,
@@ -228,12 +279,14 @@ class PlatformBridge {
     required int peerCount,
     required int relayedCount,
     required bool extenderOn,
+    bool rescueMode = false,
   }) async {
     if (!Platform.isAndroid) return;
     await _safeInvoke(_serviceChannel, 'startForegroundMesh', {
       'peerCount': peerCount,
       'relayedCount': relayedCount,
       'extenderOn': extenderOn,
+      'rescueMode': rescueMode,
     });
   }
 

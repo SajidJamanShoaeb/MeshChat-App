@@ -5,7 +5,9 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.AdvertisingSet
 import android.bluetooth.le.AdvertisingSetCallback
 import android.bluetooth.le.AdvertisingSetParameters
@@ -168,6 +170,10 @@ class MainActivity : FlutterFragmentActivity() {
     private var codedScanCallback: ScanCallback? = null
     private var codedAdvertisingActive = false
     private var codedScanningActive = false
+    private var bleWakeupFilterRegistered = false
+    private var bleWakeupPendingIntent: android.app.PendingIntent? = null
+    private var wakeupAdvCallback: AdvertiseCallback? = null
+    private val wakeupAdvStopRunnable = Runnable { stopBleWakeupPulse() }
 
     private var awareSession: WifiAwareSession? = null
     private var awarePublishSession: PublishDiscoverySession? = null
@@ -317,6 +323,17 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             })
 
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/ble_wakeup")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    BleWakeupReceiver.attachEventSink(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    BleWakeupReceiver.attachEventSink(null)
+                }
+            })
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/wifi_p2p")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -396,6 +413,23 @@ class MainActivity : FlutterFragmentActivity() {
                         stopCodedPhyMesh()
                         result.success(true)
                     }
+                    "registerBleWakeupFilter" -> {
+                        result.success(registerBleWakeupFilter())
+                    }
+                    "unregisterBleWakeupFilter" -> {
+                        unregisterBleWakeupFilter()
+                        result.success(true)
+                    }
+                    "emitBleWakeupPulse" -> {
+                        val username = call.argument<String>("username").orEmpty()
+                        val flag = call.argument<Int>("flag") ?: BleWakeupReceiver.FLAG_CHAT
+                        val durationMs = call.argument<Int>("durationMs") ?: 5000
+                        result.success(emitBleWakeupPulse(username, flag, durationMs.toLong()))
+                    }
+                    "stopBleWakeupPulse" -> {
+                        stopBleWakeupPulse()
+                        result.success(true)
+                    }
                     "startWifiAware" -> {
                         val username = call.argument<String>("username").orEmpty()
                         val port = call.argument<Int>("port") ?: 45454
@@ -472,7 +506,8 @@ class MainActivity : FlutterFragmentActivity() {
                         val peers = call.argument<Int>("peerCount") ?: 0
                         val relayed = call.argument<Int>("relayedCount") ?: 0
                         val extenderOn = call.argument<Boolean>("extenderOn") ?: true
-                        MeshRelayService.startOrUpdate(this, peers, relayed, extenderOn)
+                        val rescueMode = call.argument<Boolean>("rescueMode") ?: false
+                        MeshRelayService.startOrUpdate(this, peers, relayed, extenderOn, rescueMode)
                         result.success(true)
                     }
                     "stopForegroundMesh" -> {
@@ -1064,6 +1099,99 @@ class MainActivity : FlutterFragmentActivity() {
         codedScanCallback = null
         codedAdvertisingActive = false
         codedScanningActive = false
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerBleWakeupFilter(): Boolean {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter ?: return false
+        if (!adapter.isEnabled) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val scanner = adapter.bluetoothLeScanner ?: return false
+        val pi = BleWakeupReceiver.buildPendingIntent(applicationContext)
+        bleWakeupPendingIntent = pi
+        val filters = BleWakeupReceiver.buildHardwareOffloadFilters()
+        val settings = BleWakeupReceiver.buildLowPowerSettings()
+        return runCatching {
+            runCatching { scanner.stopScan(pi) }
+            scanner.startScan(filters, settings, pi)
+            bleWakeupFilterRegistered = true
+            true
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun unregisterBleWakeupFilter() {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val scanner = bm?.adapter?.bluetoothLeScanner
+        val pi = bleWakeupPendingIntent ?: BleWakeupReceiver.buildPendingIntent(applicationContext)
+        runCatching { scanner?.stopScan(pi) }
+        bleWakeupFilterRegistered = false
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun emitBleWakeupPulse(username: String, flag: Int, durationMs: Long): Boolean {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter ?: return false
+        if (!adapter.isEnabled) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val advertiser = adapter.bluetoothLeAdvertiser ?: return false
+        stopBleWakeupPulse()
+
+        val cleanTag = username.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "").take(8)
+        val tagBytes = cleanTag.toByteArray(Charsets.UTF_8)
+        val payload = ByteArray(2 + tagBytes.size)
+        payload[0] = BleWakeupReceiver.MAGIC_BYTE
+        payload[1] = flag.coerceIn(1, 4).toByte()
+        if (tagBytes.isNotEmpty()) {
+            System.arraycopy(tagBytes, 0, payload, 2, tagBytes.size)
+        }
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(
+                if (flag >= BleWakeupReceiver.FLAG_CALL) {
+                    AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+                } else {
+                    AdvertiseSettings.ADVERTISE_MODE_BALANCED
+                }
+            )
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setConnectable(true)
+            .setTimeout(durationMs.toInt().coerceIn(1500, 12000))
+            .build()
+
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(BleWakeupReceiver.SERVICE_UUID))
+            .addManufacturerData(BleWakeupReceiver.MESH_COMPANY_ID, payload)
+            .build()
+
+        val cb = object : AdvertiseCallback() {}
+        wakeupAdvCallback = cb
+        return runCatching {
+            advertiser.startAdvertising(settings, data, cb)
+            mainHandler.postDelayed(wakeupAdvStopRunnable, durationMs.coerceIn(1500L, 12000L))
+            true
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopBleWakeupPulse() {
+        mainHandler.removeCallbacks(wakeupAdvStopRunnable)
+        val cb = wakeupAdvCallback ?: return
+        wakeupAdvCallback = null
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        runCatching { bm?.adapter?.bluetoothLeAdvertiser?.stopAdvertising(cb) }
     }
 
     @SuppressLint("MissingPermission")
@@ -2791,6 +2919,7 @@ class MainActivity : FlutterFragmentActivity() {
         stopAudioTrack()
         removeWifiDirectGroup()
         stopCodedPhyMesh()
+        stopBleWakeupPulse()
         stopWifiAware()
         if (multicastLock?.isHeld == true) {
             runCatching { multicastLock?.release() }

@@ -705,12 +705,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Background Foreground Service'),
-                    subtitle: const Text(
-                      'Keeps discovery & incoming SOS listeners alive via "MeshChat Offline Mesh Active" notification when locked.',
+                    subtitle: Text(
+                      settings.disasterRescueModeEnabled
+                          ? 'Active Rescue Mode: keeps foreground relay & wake lock alive continuously.'
+                          : 'Normal Everyday Mode (<2–4%/day): CPU sleeps on hardware BLE wakeup filter until incoming message/call/SOS.',
                     ),
                     value: settings.backgroundRunningEnabled,
                     onChanged: (v) => ctrl.updateSettings(
                       settings.copyWith(backgroundRunningEnabled: v),
+                    ),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Disaster / Active Rescue Mode'),
+                    subtitle: const Text(
+                      'Forces continuous active multi-hop relaying & wake-lock during blackouts. Auto-reverts to Normal Mode below 20% battery unless charging.',
+                    ),
+                    value: settings.disasterRescueModeEnabled,
+                    onChanged: (v) => ctrl.updateSettings(
+                      settings.copyWith(
+                        disasterRescueModeEnabled: v,
+                        backgroundRunningEnabled:
+                            v ? true : settings.backgroundRunningEnabled,
+                      ),
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -756,6 +773,72 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ],
+                const Divider(height: 20),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Emergency-Only Internet SOS Bridge'),
+                  subtitle: Text(
+                    ctrl.meshEngine.internetSosBridgeConnected
+                        ? 'Connected: bridges signed SOS alerts only between isolated offline clusters (never chats or media).'
+                        : 'Bridges signed SOS alerts only when internet is temporarily available (never sends chats, photos, or peer lists).',
+                  ),
+                  value: settings.internetSosBridgeEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(internetSosBridgeEnabled: v),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.notifications_active_outlined,
+                      color: theme.colorScheme.primary,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Notifications & Sounds',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Incoming Message Notifications'),
+                  subtitle: const Text(
+                    'Show heads-up system notifications when new messages arrive while outside the conversation.',
+                  ),
+                  value: settings.messageNotificationsEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(messageNotificationsEnabled: v),
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Notification & Chat Sounds'),
+                  subtitle: const Text(
+                    'Play notification chimes and Messenger/WhatsApp-style soft send & receive chat pops.',
+                  ),
+                  value: settings.chatSoundsEnabled,
+                  onChanged: (v) => ctrl.updateSettings(
+                    settings.copyWith(chatSoundsEnabled: v),
+                  ),
+                ),
               ],
             ),
           ),

@@ -272,6 +272,18 @@ class BleMeshService {
     }
   }
 
+  /// Pauses continuous active BLE scanning when Normal Everyday Background Mode
+  /// relies on hardware-offloaded PendingIntent scan filters.
+  Future<void> enterStandby() async {
+    if (_scanning) {
+      await stopScan();
+    }
+  }
+
+  Future<void> resumeActive() async {
+    await ensureScanningAlive();
+  }
+
   void injectExternalBlePeer({
     required String deviceId,
     required String username,

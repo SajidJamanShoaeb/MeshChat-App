@@ -16,6 +16,7 @@ import '../core/location/offline_location_helper.dart';
 import '../core/media/image_compression_service.dart';
 import '../models/mesh_models.dart';
 import '../services/ble_mesh_service.dart';
+import '../services/internet_sos_bridge_service.dart';
 import '../services/voice_note_service.dart';
 import 'mesh_router.dart';
 import 'platform_bridge.dart';
@@ -127,11 +128,16 @@ class WifiMeshEngine extends ChangeNotifier {
   static const int maxClusterClients = 8;
   static const int maxRelayPacketsPerSec = 50;
   static const int maxRelayIngressQueue = 250;
+  static const int wakeFlagChat = 1;
+  static const int wakeFlagMedia = 2;
+  static const int wakeFlagCall = 3;
+  static const int wakeFlagSos = 4;
 
   final LocalDatabase db;
   final VoiceCallEngine voiceCallEngine;
   final MeshRouter _router = MeshRouter();
   late final BleMeshService _bleService;
+  late final InternetSosBridgeService _internetSosBridge;
 
   ServerSocket? _serverSocket;
   RawDatagramSocket? _udpSocket;
@@ -200,8 +206,15 @@ class WifiMeshEngine extends ChangeNotifier {
   final Map<String, SosAlertInfo> _activeSosAlerts = {};
   Timer? _gpsSyncTimer;
   Timer? _sosBroadcastTimer;
+  Timer? _wakeupWindowTimer;
+  StreamSubscription<Map<dynamic, dynamic>>? _bleWakeupSub;
+  final Set<String> _knownActiveNeighborIds = {};
+  bool _isLowPowerStandby = false;
+  bool _isInWakeupTransferWindow = false;
+  bool _isBatteryRevertCheckRunning = false;
   bool _isSelfSosActive = false;
   String? _activeSelfSosAlertId;
+  SosScope _activeSelfSosScope = SosScope.friendsOnly;
 
   LocalAccount? _account;
   UserMeshSettings _settings = const UserMeshSettings();
@@ -220,6 +233,8 @@ class WifiMeshEngine extends ChangeNotifier {
   Function()? onStoriesUpdated;
   Function(SosAlertInfo alert)? onSosAlertReceived;
   Function(String senderUsername)? onSosStopReceived;
+  Function(IncomingNotificationEvent event)? onIncomingMessageNotification;
+  Function(int batteryPercent)? onBatteryAutoRevertRescueMode;
 
   WifiMeshEngine({required this.db, required this.voiceCallEngine}) {
     voiceCallEngine.onSendTcpVoicePcm = _sendVoicePcmOverTcp;
@@ -233,11 +248,21 @@ class WifiMeshEngine extends ChangeNotifier {
       onFrameReceived: _onBleFrameReceived,
       hasWifiRouteForPeer: _hasWifiRouteForPeer,
     );
+    _internetSosBridge = InternetSosBridgeService(
+      onRemoteSosPacket: (packet) => unawaited(_handleRemoteInternetSosPacket(packet)),
+      onTelemetry: (msg) {
+        _appendEvent(msg);
+        notifyListeners();
+      },
+    );
   }
 
   bool get isRunning => _isRunning;
   bool get hasTcpServerBound => _serverSocket != null;
   bool get hasUdpSocketBound => _udpSocket != null;
+  bool get internetSosBridgeConnected => _internetSosBridge.isConnected;
+  bool get isLowPowerStandby => _isLowPowerStandby;
+  SosScope get activeSelfSosScope => _activeSelfSosScope;
   Set<String> get blockedUsernames => Set.unmodifiable(_blockedUsernames);
   bool isPeerBlocked(String username) =>
       _blockedUsernames.contains(username.trim().toLowerCase());
@@ -638,15 +663,34 @@ class WifiMeshEngine extends ChangeNotifier {
       );
     }
 
+    _internetSosBridge.configure(
+      enabled: settings.meshEnabled && settings.internetSosBridgeEnabled,
+      localDeviceId: _localDeviceId.isNotEmpty ? _localDeviceId : account.username,
+    );
+
+    final shouldStandby = Platform.isAndroid &&
+        !_isAppForeground &&
+        !settings.disasterRescueModeEnabled &&
+        !_isInWakeupTransferWindow &&
+        !_isSelfSosActive;
+
+    if (shouldStandby) {
+      await _enterLowPowerStandby();
+    } else {
+      await _exitLowPowerStandby(account);
+    }
+
     if (Platform.isAndroid) {
       if (settings.backgroundRunningEnabled) {
         await PlatformBridge.startForegroundMesh(
           peerCount: _router.directLinks.length,
           relayedCount: _packetsRelayed,
           extenderOn: settings.meshExtenderEnabled,
+          rescueMode: settings.disasterRescueModeEnabled,
         );
       } else {
         await PlatformBridge.stopForegroundMesh();
+        await PlatformBridge.unregisterBleWakeupFilter();
       }
     }
   }
@@ -700,6 +744,10 @@ class WifiMeshEngine extends ChangeNotifier {
       await PlatformBridge.discoverDnsSd();
       _p2pEventSub?.cancel();
       _p2pEventSub = PlatformBridge.wifiEventsStream().listen(_onAndroidP2pEvent);
+      _bleWakeupSub?.cancel();
+      _bleWakeupSub =
+          PlatformBridge.bleWakeupEventsStream().listen(_onHardwareBleWakeupEvent);
+      await PlatformBridge.unregisterBleWakeupFilter();
 
       final caps = await PlatformBridge.getBlePhyCapabilities();
       final codedRes = await PlatformBridge.startCodedPhyMesh(account.username);
@@ -720,6 +768,22 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     }
 
+    _isLowPowerStandby = false;
+    _startPeriodicMeshTimers();
+
+    await _sendUdpPresenceBeacon();
+    unawaited(_probeSubnetGatewaysTcp());
+    unawaited(reconnectSavedFriendsBurst());
+    unawaited(_flushPendingRelayQueue());
+
+    _appendEvent(
+      'Mesh Node started (@${account.username} • ID $_localDeviceId) • $_localIp:$meshTcpPort',
+    );
+    notifyListeners();
+  }
+
+  void _startPeriodicMeshTimers() {
+    if (!_isRunning) return;
     _beaconTimer?.cancel();
     _beaconTickCount = 0;
     _beaconTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
@@ -755,16 +819,111 @@ class WifiMeshEngine extends ChangeNotifier {
       const Duration(seconds: 15),
       (_) => unawaited(syncOwnGpsToMesh()),
     );
+  }
 
-    await _sendUdpPresenceBeacon();
+  Future<void> _enterLowPowerStandby() async {
+    if (!Platform.isAndroid || !_isRunning || _isLowPowerStandby) return;
+    _isLowPowerStandby = true;
+    _beaconTimer?.cancel();
+    _beaconTimer = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = null;
+    _gpsSyncTimer?.cancel();
+    _gpsSyncTimer = null;
+
+    await _bleService.enterStandby();
+    await PlatformBridge.stopCodedPhyMesh();
+    final armed = await PlatformBridge.registerBleWakeupFilter();
+    _statusBanner = armed
+        ? 'BLE Hardware Wakeup Standby (<2–4%/day)'
+        : 'Low-Power Background Standby';
+    _appendEvent('Entered Normal Everyday Low-Power Standby (BLE HW Filter: $armed)');
+    notifyListeners();
+  }
+
+  Future<void> _exitLowPowerStandby(LocalAccount account) async {
+    if (!_isRunning || !_isLowPowerStandby) return;
+    _isLowPowerStandby = false;
+    await PlatformBridge.unregisterBleWakeupFilter();
+    await _ensurePersistentListenersAlive();
+    _startPeriodicMeshTimers();
+    unawaited(_bleService.resumeActive());
+    if (Platform.isAndroid) {
+      unawaited(PlatformBridge.startCodedPhyMesh(account.username));
+    }
+    _statusBanner = Platform.isAndroid
+        ? (_settings.disasterRescueModeEnabled
+            ? 'Disaster Active Rescue Relay Mode'
+            : 'Android Wi-Fi Direct + BLE GATT Mesh Active')
+        : 'Desktop BLE GATT + Wi-Fi mDNS Mesh Active';
+    unawaited(_sendUdpPresenceBeacon());
     unawaited(_probeSubnetGatewaysTcp());
     unawaited(reconnectSavedFriendsBurst());
+    unawaited(_flushPendingOutbox());
     unawaited(_flushPendingRelayQueue());
-
-    _appendEvent(
-      'Mesh Node started (@${account.username} • ID $_localDeviceId) • $_localIp:$meshTcpPort',
-    );
     notifyListeners();
+  }
+
+  void _onHardwareBleWakeupEvent(Map<dynamic, dynamic> event) {
+    final account = _account;
+    if (account == null || !_isRunning) return;
+    final kind = (event['kind'] as String? ?? 'chat').toUpperCase();
+    final peerTag = (event['peerTag'] as String? ?? '').trim();
+    _appendEvent(
+      'Hardware BLE Wakeup ($kind${peerTag.isNotEmpty ? " from @$peerTag" : ""}) -> waking transport',
+    );
+    unawaited(_wakeForTransferWindow(account, kind: kind));
+  }
+
+  Future<void> _wakeForTransferWindow(
+    LocalAccount account, {
+    required String kind,
+  }) async {
+    _isInWakeupTransferWindow = true;
+    await _exitLowPowerStandby(account);
+    _wakeupWindowTimer?.cancel();
+    _wakeupWindowTimer = Timer(const Duration(seconds: 25), () async {
+      _wakeupWindowTimer = null;
+      _isInWakeupTransferWindow = false;
+      if (_isRunning &&
+          Platform.isAndroid &&
+          !_isAppForeground &&
+          !_settings.disasterRescueModeEnabled &&
+          !_isSelfSosActive) {
+        await _enterLowPowerStandby();
+      }
+    });
+  }
+
+  void _emitWakeupPulseForFlag(int flag, {int durationMs = 4500}) {
+    final self = _account;
+    if (!Platform.isAndroid || self == null) return;
+    unawaited(
+      PlatformBridge.emitBleWakeupPulse(
+        username: self.username,
+        flag: flag,
+        durationMs: durationMs,
+      ),
+    );
+  }
+
+  void _notifyNeighborInRange(String username, {bool forceFlush = false}) {
+    final self = _account;
+    if (self == null || !_isRunning) return;
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty ||
+        norm == self.username.toLowerCase() ||
+        isPeerBlocked(norm)) {
+      return;
+    }
+    final isNewlyInRange = _knownActiveNeighborIds.add(norm);
+    if (isNewlyInRange || forceFlush) {
+      _appendEvent('Data-Mule range sync triggered for @$norm');
+      unawaited(_flushPendingOutbox());
+      unawaited(_flushPendingRelayQueue());
+    }
   }
 
   Future<void> _ensurePersistentListenersAlive() async {
@@ -788,12 +947,20 @@ class WifiMeshEngine extends ChangeNotifier {
     _gpsSyncTimer = null;
     _sosBroadcastTimer?.cancel();
     _sosBroadcastTimer = null;
+    _wakeupWindowTimer?.cancel();
+    _wakeupWindowTimer = null;
+    _isInWakeupTransferWindow = false;
+    _isLowPowerStandby = false;
     _isSelfSosActive = false;
     _activeSelfSosAlertId = null;
     _activeSosAlerts.clear();
     _radarPeerPins.clear();
+    _knownActiveNeighborIds.clear();
     await _p2pEventSub?.cancel();
     _p2pEventSub = null;
+    await _bleWakeupSub?.cancel();
+    _bleWakeupSub = null;
+    unawaited(_internetSosBridge.disconnect());
 
     if (self != null) {
       await _broadcastPeerOfflineGoodbye(self);
@@ -870,6 +1037,8 @@ class WifiMeshEngine extends ChangeNotifier {
     _udpSocket = null;
 
     if (Platform.isAndroid) {
+      await PlatformBridge.unregisterBleWakeupFilter();
+      await PlatformBridge.stopBleWakeupPulse();
       await PlatformBridge.stopCodedPhyMesh();
       await PlatformBridge.stopWifiAware();
       await PlatformBridge.removeWifiDirectGroup();
@@ -971,6 +1140,24 @@ class WifiMeshEngine extends ChangeNotifier {
 
     if (Platform.isAndroid) {
       unawaited(_evaluateDynamicGroupOwnerElection());
+      if (_settings.disasterRescueModeEnabled && !_isBatteryRevertCheckRunning) {
+        _isBatteryRevertCheckRunning = true;
+        unawaited(() async {
+          try {
+            final telem = await PlatformBridge.getBatteryTelemetry();
+            final pct = (telem['batteryPercent'] as num?)?.toInt() ?? 100;
+            final charging = telem['isCharging'] as bool? ?? false;
+            if (!charging && pct > 0 && pct < 20) {
+              _appendEvent(
+                'Battery at $pct% (<20%) — auto-reverting Rescue Mode to Normal Low-Power Mode',
+              );
+              onBatteryAutoRevertRescueMode?.call(pct);
+            }
+          } finally {
+            _isBatteryRevertCheckRunning = false;
+          }
+        }());
+      }
     }
 
     await _flushPendingOutbox();
@@ -1688,6 +1875,7 @@ class WifiMeshEngine extends ChangeNotifier {
       final prevDisc = _discoveredPeers.remove(norm);
       _peerLastSeen.remove(norm);
       _lockedWifiPeers.remove(norm);
+      _knownActiveNeighborIds.remove(norm);
       final wasGo = _activeWifiGroupOwnerUsername == norm;
       if (wasGo) {
         _activeWifiGroupOwnerUsername = null;
@@ -1943,6 +2131,7 @@ class WifiMeshEngine extends ChangeNotifier {
       unawaited(_bleService.connectAndHandshake(peer.deviceId, force: false));
       unawaited(_evaluateDynamicGroupOwnerElection());
     }
+    _notifyNeighborInRange(peer.username);
     unawaited(_flushPendingRelayQueue());
     notifyListeners();
   }
@@ -2254,6 +2443,19 @@ class WifiMeshEngine extends ChangeNotifier {
       onMessagesUpdated?.call(senderId);
       onPeersUpdated?.call();
       _appendEvent('BLE Message received from @$senderId');
+      if (existingPeer?.isMuted != true) {
+        onIncomingMessageNotification?.call(
+          IncomingNotificationEvent(
+            conversationKey: senderId,
+            senderUsername: senderId,
+            senderDisplayName: senderName,
+            isGroup: false,
+            title: senderName,
+            body: body,
+            kind: MessageKind.text,
+          ),
+        );
+      }
 
       await _bleService.sendJsonFrame(
         frame.deviceId,
@@ -2548,6 +2750,7 @@ class WifiMeshEngine extends ChangeNotifier {
                   transportTag: 'Wi-Fi',
                   tcpPort: port,
                 );
+                _notifyNeighborInRange(username);
                 notifyListeners();
                 unawaited(_connectTcp(host, port));
               }
@@ -2613,6 +2816,16 @@ class WifiMeshEngine extends ChangeNotifier {
                 final ts = parts.length >= 10
                     ? (int.tryParse(parts[9]) ?? DateTime.now().millisecondsSinceEpoch)
                     : DateTime.now().millisecondsSinceEpoch;
+                final scope = parts.length >= 11
+                    ? SosScope.fromWire(parts[10])
+                    : SosScope.publicAll;
+                final targets = parts.length >= 12
+                    ? parts[11]
+                        .split(',')
+                        .map((e) => e.trim().toLowerCase())
+                        .where((e) => e.isNotEmpty)
+                        .toList()
+                    : const <String>[];
                 if (sender.isNotEmpty &&
                     sender != self.username.toLowerCase() &&
                     !isPeerBlocked(sender)) {
@@ -2631,6 +2844,8 @@ class WifiMeshEngine extends ChangeNotifier {
                       timestampMs: ts,
                       viaPath: sender,
                       hopCount: 1,
+                      sosScope: scope,
+                      targetFriendIds: targets,
                     ),
                   );
                 }
@@ -2718,6 +2933,7 @@ class WifiMeshEngine extends ChangeNotifier {
                       markAsFriend: false,
                     ),
                   );
+                  _notifyNeighborInRange(username);
                   notifyListeners();
                   if (!hasTcp) {
                     unawaited(_connectTcp(effectiveIp, meshTcpPort));
@@ -3311,6 +3527,9 @@ class WifiMeshEngine extends ChangeNotifier {
           unawaited(syncOwnGpsToMesh(force: true));
         }
       }
+      if (packet.senderId.isNotEmpty) {
+        _notifyNeighborInRange(packet.senderId);
+      }
     } else if (decision is DeliverToLocalDecision) {
       await _handleLocalDelivery(self, decision.packet, fromLinkId);
       if (isEphemeral) {
@@ -3371,6 +3590,13 @@ class WifiMeshEngine extends ChangeNotifier {
       }
       if (isBroadcastOrGroup && packet.type != MeshPacketType.routeReq) {
         await _handleLocalDelivery(self, packet, fromLinkId);
+      }
+      if (packet.type == MeshPacketType.sosAlert ||
+          packet.type == MeshPacketType.sosStop) {
+        if (packet.type == MeshPacketType.sosAlert) {
+          _emitWakeupPulseForFlag(wakeFlagSos, durationMs: 6000);
+        }
+        unawaited(_internetSosBridge.publishSosPacket(packet));
       }
       if (!isEphemeral) {
         _packetsRelayed++;
@@ -3501,6 +3727,15 @@ class WifiMeshEngine extends ChangeNotifier {
 
     if (packet.type == MeshPacketType.sosAlert) {
       final meta = _decodeMetadata(packet.metadataJson);
+      final rawTargets = meta['targetFriendIds'];
+      final targetIds = rawTargets is List
+          ? rawTargets
+              .map((e) => e.toString().trim().toLowerCase())
+              .where((e) => e.isNotEmpty)
+              .toList()
+          : const <String>[];
+      _emitWakeupPulseForFlag(wakeFlagSos, durationMs: 6000);
+      unawaited(_internetSosBridge.publishSosPacket(packet));
       await _handleIncomingSosAlert(
         self: self,
         alertId: (meta['alertId'] as String?) ?? packet.packetId,
@@ -3516,11 +3751,14 @@ class WifiMeshEngine extends ChangeNotifier {
         timestampMs: (meta['timestampMs'] as num?)?.toInt() ?? packet.timestamp,
         viaPath: packet.visitedNodes.join(' -> '),
         hopCount: packet.hopsTraversed,
+        sosScope: SosScope.fromWire(meta['sosScope'] as String?),
+        targetFriendIds: targetIds,
       );
       return;
     }
 
     if (packet.type == MeshPacketType.sosStop) {
+      unawaited(_internetSosBridge.publishSosPacket(packet));
       _handleIncomingSosStop(packet.senderId.trim().toLowerCase());
       return;
     }
@@ -3905,6 +4143,23 @@ class WifiMeshEngine extends ChangeNotifier {
       }
       onMessagesUpdated?.call(convKey);
       onPeersUpdated?.call();
+      if (existingPeer?.isMuted != true) {
+        onIncomingMessageNotification?.call(
+          IncomingNotificationEvent(
+            conversationKey: convKey,
+            senderUsername: packet.senderId,
+            senderDisplayName: packet.senderName.isNotEmpty
+                ? packet.senderName
+                : packet.senderId,
+            isGroup: false,
+            title: packet.senderName.isNotEmpty
+                ? packet.senderName
+                : '@${packet.senderId}',
+            body: _previewForKind(msgKind, body),
+            kind: msgKind,
+          ),
+        );
+      }
     } else if (packet.type == MeshPacketType.callOffer ||
         packet.type == MeshPacketType.videoCallOffer) {
       final isVideo = packet.type == MeshPacketType.videoCallOffer;
@@ -4782,6 +5037,26 @@ class WifiMeshEngine extends ChangeNotifier {
     _sendAck(self, packet, '');
     onMessagesUpdated?.call(groupKey);
     onGroupsUpdated?.call();
+    if (existing?.isMuted != true) {
+      final resolvedGroupName = packet.groupName.isNotEmpty
+          ? packet.groupName
+          : (existing?.groupName ?? 'Mesh Group');
+      final senderLabel = packet.senderName.isNotEmpty
+          ? packet.senderName
+          : '@${packet.senderId}';
+      onIncomingMessageNotification?.call(
+        IncomingNotificationEvent(
+          conversationKey: groupKey,
+          senderUsername: packet.senderId,
+          senderDisplayName: senderLabel,
+          groupName: resolvedGroupName,
+          isGroup: true,
+          title: '$resolvedGroupName ($senderLabel)',
+          body: _previewForKind(kind, previewText),
+          kind: kind,
+        ),
+      );
+    }
     notifyListeners();
   }
 
@@ -5004,6 +5279,22 @@ class WifiMeshEngine extends ChangeNotifier {
         );
         onMessagesUpdated?.call(convKey);
         onPeersUpdated?.call();
+        final senderLabel =
+            packet.senderName.isNotEmpty ? packet.senderName : '@${packet.senderId}';
+        onIncomingMessageNotification?.call(
+          IncomingNotificationEvent(
+            conversationKey: convKey,
+            senderUsername: packet.senderId,
+            senderDisplayName: senderLabel,
+            groupName: transfer.groupName,
+            isGroup: transfer.groupId.isNotEmpty,
+            title: transfer.groupId.isNotEmpty
+                ? '${transfer.groupName.isNotEmpty ? transfer.groupName : "Mesh Group"} ($senderLabel)'
+                : senderLabel,
+            body: _previewForKind(transfer.kind, transfer.fileName),
+            kind: transfer.kind,
+          ),
+        );
       } else if (transfer.receivedChunks % 2 == 0 ||
           transfer.receivedChunks == 1) {
         notifyListeners();
@@ -5511,6 +5802,7 @@ class WifiMeshEngine extends ChangeNotifier {
         notifyListeners();
         return;
       }
+      _emitWakeupPulseForFlag(wakeFlagMedia, durationMs: 5500);
 
       for (var i = 0; i < totalChunks; i++) {
         final start = i * chunkBytes;
@@ -5790,7 +6082,14 @@ class WifiMeshEngine extends ChangeNotifier {
         replyToPreview: replyToPreview,
         metadataJson: metadataJson,
       );
-      if (ok) return;
+      if (ok) {
+        _emitWakeupPulseForFlag(
+          (kind == MessageKind.image || kind == MessageKind.audio)
+              ? wakeFlagMedia
+              : wakeFlagChat,
+        );
+        return;
+      }
     }
 
     // Only use BLE GATT fallback when NO Wi-Fi LAN (10.42.0.x / wifiIp) route exists,
@@ -5841,6 +6140,7 @@ class WifiMeshEngine extends ChangeNotifier {
           );
           onMessagesUpdated?.call(targetPeerId);
           _appendEvent('BLE Message sent to @$targetPeerId');
+          _emitWakeupPulseForFlag(wakeFlagChat);
           notifyListeners();
           return;
         }
@@ -6525,6 +6825,11 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     if (anyDispatched) {
+      _emitWakeupPulseForFlag(
+        (kind == MessageKind.image || kind == MessageKind.audio)
+            ? wakeFlagMedia
+            : wakeFlagChat,
+      );
       await db.updateMessageDelivery(
         messageId: id,
         status: DeliveryStatus.sent,
@@ -7172,6 +7477,9 @@ class WifiMeshEngine extends ChangeNotifier {
       'voiceUdpPort': port,
     };
 
+    // Emit urgent CALL BLE wakeup pulse so nearby sleeping phones wake immediately.
+    _emitWakeupPulseForFlag(wakeFlagCall, durationMs: 7000);
+
     // High-priority CALL_INVITE: retry 3 times over 1.5 seconds (0ms, 500ms, 1000ms)
     unawaited(() async {
       for (var attempt = 0; attempt < 3; attempt++) {
@@ -7677,30 +7985,46 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> triggerSos({
     GpsFix? currentFix,
     required int batteryPercent,
+    SosScope scope = SosScope.friendsOnly,
   }) async {
     final self = _account;
     if (self == null) return;
     _activeSelfSosAlertId ??= const Uuid().v4();
+    _activeSelfSosScope = scope;
     _isSelfSosActive = true;
     if (currentFix != null) {
       _latestOwnGps = currentFix;
     }
+    if (_isLowPowerStandby) {
+      await _exitLowPowerStandby(self);
+    }
 
-    await _broadcastSosPacket(batteryPercent: batteryPercent);
+    await _broadcastSosPacket(batteryPercent: batteryPercent, scope: scope);
     _sosBroadcastTimer?.cancel();
     _sosBroadcastTimer = Timer.periodic(const Duration(seconds: 12), (_) async {
       if (!_isSelfSosActive) return;
       final telem = await PlatformBridge.getBatteryTelemetry();
       final pct = (telem['batteryPercent'] as num?)?.toInt() ?? batteryPercent;
-      await _broadcastSosPacket(batteryPercent: pct);
+      await _broadcastSosPacket(
+        batteryPercent: pct,
+        scope: _activeSelfSosScope,
+      );
     });
-    _appendEvent('EMERGENCY SOS BEACON ACTIVE (multi-hop broadcast)');
+    _appendEvent(
+      scope == SosScope.publicAll
+          ? 'PUBLIC DISASTER SOS BEACON ACTIVE (multi-hop + nearby broadcast)'
+          : 'EMERGENCY SOS BEACON ACTIVE (Saved Friends only, silent multi-hop relay)',
+    );
     notifyListeners();
   }
 
-  Future<void> _broadcastSosPacket({required int batteryPercent}) async {
+  Future<void> _broadcastSosPacket({
+    required int batteryPercent,
+    SosScope? scope,
+  }) async {
     final self = _account;
     if (self == null) return;
+    final effectiveScope = scope ?? _activeSelfSosScope;
     final fix = _latestOwnGps ?? _relayedPhoneGps;
     final now = DateTime.now().millisecondsSinceEpoch;
     final alertId = _activeSelfSosAlertId ?? const Uuid().v4();
@@ -7708,6 +8032,16 @@ class WifiMeshEngine extends ChangeNotifier {
     final lng = fix?.lng ?? 0.0;
     final acc = fix?.accuracy ?? 0.0;
     final alt = fix?.altitude ?? 0.0;
+
+    List<String> targetFriendIds = const [];
+    if (effectiveScope == SosScope.friendsOnly) {
+      final peers = await db.getPeers(self.username);
+      targetFriendIds = peers
+          .where((p) => p.isFriend)
+          .map((p) => p.username.trim().toLowerCase())
+          .where((u) => u.isNotEmpty)
+          .toList();
+    }
 
     final pkt = await _signPacket(
       self,
@@ -7731,10 +8065,15 @@ class WifiMeshEngine extends ChangeNotifier {
           'altitude': alt,
           'batteryPercent': batteryPercent,
           'timestampMs': now,
+          'sosScope': effectiveScope.wireValue,
+          if (targetFriendIds.isNotEmpty) 'targetFriendIds': targetFriendIds,
         }),
       ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
+    _emitWakeupPulseForFlag(wakeFlagSos, durationMs: 7000);
+    unawaited(_internetSosBridge.publishSosPacket(pkt));
+
     final bytes = pkt.toJsonBytes();
     for (final linkId in _activeSockets.keys.toList()) {
       _sendFrame(linkId, bytes);
@@ -7748,7 +8087,7 @@ class WifiMeshEngine extends ChangeNotifier {
     final sock = _udpSocket;
     if (sock != null) {
       final udpStr =
-          'SOS|$alertId|${self.username}|${self.displayName}|$lat|$lng|$acc|$alt|$batteryPercent|$now';
+          'SOS|$alertId|${self.username}|${self.displayName}|$lat|$lng|$acc|$alt|$batteryPercent|$now|${effectiveScope.wireValue}|${targetFriendIds.join(',')}';
       final udpPayload = utf8.encode(udpStr);
       final targets = <String>{
         multicastGroup,
@@ -7793,6 +8132,7 @@ class WifiMeshEngine extends ChangeNotifier {
       ),
     );
     _router.markPacketSeenLocally(pkt.packetId);
+    unawaited(_internetSosBridge.publishSosPacket(pkt));
     final bytes = pkt.toJsonBytes();
     for (final linkId in _activeSockets.keys.toList()) {
       _sendFrame(linkId, bytes);
@@ -7816,7 +8156,50 @@ class WifiMeshEngine extends ChangeNotifier {
       } catch (_) {}
     }
     _appendEvent('Emergency SOS Beacon Stopped');
+    if (Platform.isAndroid &&
+        !_isAppForeground &&
+        !_settings.disasterRescueModeEnabled &&
+        !_isInWakeupTransferWindow) {
+      await _enterLowPowerStandby();
+    }
     notifyListeners();
+  }
+
+  Future<void> _handleRemoteInternetSosPacket(MeshPacket packet) async {
+    final self = _account;
+    if (self == null || !_isRunning) return;
+    if (packet.type != MeshPacketType.sosAlert &&
+        packet.type != MeshPacketType.sosStop) {
+      return;
+    }
+    final senderNorm = packet.senderId.trim().toLowerCase();
+    if (senderNorm.isEmpty ||
+        senderNorm == self.username.toLowerCase() ||
+        isPeerBlocked(senderNorm)) {
+      return;
+    }
+    if (_router.hasSeenRecently(packet.packetId)) return;
+    if (!await _verifyIncomingPacketSignature(self, packet)) return;
+    _router.markPacketSeenLocally(packet.packetId);
+
+    // Re-inject bridged SOS into local offline cluster
+    final bytes = packet.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, bytes);
+    }
+    if (_bleService.hasOpenBleOnlyLink) {
+      unawaited(
+        _bleService.broadcastRawFrameToBleOnlyPeers({
+          't': 'mesh_pkt',
+          'pkt': packet.toJson(),
+        }),
+      );
+    }
+    if (packet.type == MeshPacketType.sosAlert) {
+      _emitWakeupPulseForFlag(wakeFlagSos, durationMs: 6000);
+    }
+    _appendEvent('Internet SOS Bridge relayed ${packet.type.name} from @$senderNorm');
+    await _handleLocalDelivery(self, packet, 'internet_sos_bridge');
   }
 
   Future<void> _handleIncomingSosAlert({
@@ -7834,11 +8217,25 @@ class WifiMeshEngine extends ChangeNotifier {
     required int timestampMs,
     required String viaPath,
     required int hopCount,
+    SosScope sosScope = SosScope.friendsOnly,
+    List<String> targetFriendIds = const [],
   }) async {
     if (senderUsername.isEmpty || senderUsername == self.username.toLowerCase()) {
       return;
     }
     final existingPeer = await db.getPeer(self.username, senderUsername);
+    final isSavedFriend = existingPeer?.isFriend == true;
+    final normSelf = self.username.trim().toLowerCase();
+    final explicitlyTargeted = targetFriendIds.contains(normSelf);
+    if (sosScope == SosScope.friendsOnly &&
+        !isSavedFriend &&
+        !explicitlyTargeted) {
+      _appendEvent(
+        'Relayed Friends-Only SOS silently (${hopCount} hop)',
+      );
+      return;
+    }
+
     final resolvedPubKey = senderPublicKeyBase64.isNotEmpty
         ? senderPublicKeyBase64
         : (existingPeer?.publicKeyBase64 ?? '');
@@ -7860,6 +8257,8 @@ class WifiMeshEngine extends ChangeNotifier {
       timestampMs: timestampMs,
       viaPath: viaPath,
       hopCount: hopCount,
+      sosScope: sosScope,
+      targetFriendIds: targetFriendIds,
       isMuted: wasAlreadyMuted,
       isSelf: false,
     );
@@ -7883,8 +8282,9 @@ class WifiMeshEngine extends ChangeNotifier {
       );
     }
 
+    final scopeLabel = sosScope == SosScope.publicAll ? 'PUBLIC SOS' : 'FRIEND SOS';
     _appendEvent(
-      '🚨 SOS ALERT from @$senderUsername ($batteryPercent% bat, ${hopCount} hop)',
+      '🚨 $scopeLabel from @$senderUsername ($batteryPercent% bat, ${hopCount} hop)',
     );
     if (!wasAlreadyMuted) {
       onSosAlertReceived?.call(alert);

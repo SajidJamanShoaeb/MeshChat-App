@@ -1255,18 +1255,58 @@ class MeshRouteEntry {
       );
 }
 
+enum SosScope {
+  friendsOnly,
+  publicAll;
+
+  String get wireValue =>
+      this == SosScope.publicAll ? 'PUBLIC_ALL' : 'FRIENDS_ONLY';
+
+  static SosScope fromWire(String? raw) {
+    final norm = (raw ?? '').trim().toUpperCase();
+    if (norm == 'PUBLIC_ALL') return SosScope.publicAll;
+    return SosScope.friendsOnly;
+  }
+}
+
+class IncomingNotificationEvent {
+  final String conversationKey;
+  final String senderUsername;
+  final String senderDisplayName;
+  final String groupName;
+  final bool isGroup;
+  final String title;
+  final String body;
+  final MessageKind kind;
+
+  const IncomingNotificationEvent({
+    required this.conversationKey,
+    required this.senderUsername,
+    required this.senderDisplayName,
+    this.groupName = '',
+    this.isGroup = false,
+    required this.title,
+    required this.body,
+    required this.kind,
+  });
+}
+
 class UserMeshSettings {
   final AppThemeOption themeOption;
   final bool meshEnabled;
   final bool meshExtenderEnabled;
   final int hopLimit;
   final bool backgroundRunningEnabled;
+  final bool disasterRescueModeEnabled;
   final int autoPauseBatteryPercent;
   final bool windowsMinimizeToTray;
   final bool offlineGpsEnabled;
   final bool tacticalRadarEnabled;
   final bool breadcrumbTrackerEnabled;
   final bool sosBeaconEnabled;
+  final bool internetSosBridgeEnabled;
+  final bool messageNotificationsEnabled;
+  final bool chatSoundsEnabled;
   final bool appLockEnabled;
   final String appPinHash;
   final String appPinSalt;
@@ -1278,12 +1318,16 @@ class UserMeshSettings {
     this.meshExtenderEnabled = true,
     this.hopLimit = MeshPacket.unlimitedHopLimit,
     this.backgroundRunningEnabled = true,
+    this.disasterRescueModeEnabled = false,
     this.autoPauseBatteryPercent = 20,
     this.windowsMinimizeToTray = true,
     this.offlineGpsEnabled = true,
     this.tacticalRadarEnabled = true,
     this.breadcrumbTrackerEnabled = false,
     this.sosBeaconEnabled = true,
+    this.internetSosBridgeEnabled = true,
+    this.messageNotificationsEnabled = true,
+    this.chatSoundsEnabled = true,
     this.appLockEnabled = false,
     this.appPinHash = '',
     this.appPinSalt = '',
@@ -1299,12 +1343,16 @@ class UserMeshSettings {
     bool? meshExtenderEnabled,
     int? hopLimit,
     bool? backgroundRunningEnabled,
+    bool? disasterRescueModeEnabled,
     int? autoPauseBatteryPercent,
     bool? windowsMinimizeToTray,
     bool? offlineGpsEnabled,
     bool? tacticalRadarEnabled,
     bool? breadcrumbTrackerEnabled,
     bool? sosBeaconEnabled,
+    bool? internetSosBridgeEnabled,
+    bool? messageNotificationsEnabled,
+    bool? chatSoundsEnabled,
     bool? appLockEnabled,
     String? appPinHash,
     String? appPinSalt,
@@ -1317,6 +1365,8 @@ class UserMeshSettings {
       hopLimit: hopLimit ?? this.hopLimit,
       backgroundRunningEnabled:
           backgroundRunningEnabled ?? this.backgroundRunningEnabled,
+      disasterRescueModeEnabled:
+          disasterRescueModeEnabled ?? this.disasterRescueModeEnabled,
       autoPauseBatteryPercent:
           autoPauseBatteryPercent ?? this.autoPauseBatteryPercent,
       windowsMinimizeToTray:
@@ -1326,6 +1376,11 @@ class UserMeshSettings {
       breadcrumbTrackerEnabled:
           breadcrumbTrackerEnabled ?? this.breadcrumbTrackerEnabled,
       sosBeaconEnabled: sosBeaconEnabled ?? this.sosBeaconEnabled,
+      internetSosBridgeEnabled:
+          internetSosBridgeEnabled ?? this.internetSosBridgeEnabled,
+      messageNotificationsEnabled:
+          messageNotificationsEnabled ?? this.messageNotificationsEnabled,
+      chatSoundsEnabled: chatSoundsEnabled ?? this.chatSoundsEnabled,
       appLockEnabled: appLockEnabled ?? this.appLockEnabled,
       appPinHash: appPinHash ?? this.appPinHash,
       appPinSalt: appPinSalt ?? this.appPinSalt,
@@ -1577,6 +1632,8 @@ class SosAlertInfo {
   final int timestampMs;
   final String viaPath;
   final int hopCount;
+  final SosScope sosScope;
+  final List<String> targetFriendIds;
   final bool isMuted;
   final bool isSelf;
 
@@ -1595,10 +1652,13 @@ class SosAlertInfo {
     required this.timestampMs,
     this.viaPath = '',
     this.hopCount = 1,
+    this.sosScope = SosScope.friendsOnly,
+    this.targetFriendIds = const [],
     this.isMuted = false,
     this.isSelf = false,
   });
 
+  bool get isPublicSos => sosScope == SosScope.publicAll;
   bool get hasValidCoordinates => lat != 0.0 || lng != 0.0;
 
   String get shortTag => IdentityTagHelper.shortHexTag(
@@ -1621,6 +1681,8 @@ class SosAlertInfo {
     int? timestampMs,
     String? viaPath,
     int? hopCount,
+    SosScope? sosScope,
+    List<String>? targetFriendIds,
     bool? isMuted,
   }) {
     return SosAlertInfo(
@@ -1638,6 +1700,8 @@ class SosAlertInfo {
       timestampMs: timestampMs ?? this.timestampMs,
       viaPath: viaPath ?? this.viaPath,
       hopCount: hopCount ?? this.hopCount,
+      sosScope: sosScope ?? this.sosScope,
+      targetFriendIds: targetFriendIds ?? this.targetFriendIds,
       isMuted: isMuted ?? this.isMuted,
       isSelf: isSelf,
     );

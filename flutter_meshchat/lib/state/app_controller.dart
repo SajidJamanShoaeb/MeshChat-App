@@ -14,6 +14,7 @@ import '../network/platform_bridge.dart';
 import '../network/voice_call_engine.dart';
 import '../network/wifi_mesh_engine.dart';
 import '../services/app_lock_service.dart';
+import '../services/notification_sound_service.dart';
 import '../services/storage_manager_service.dart';
 import '../services/survival_tools_service.dart';
 
@@ -47,6 +48,8 @@ class AppController extends ChangeNotifier {
   bool _isAppLocked = false;
   DateTime? _backgroundedAt;
   final SurvivalToolsService survivalTools = SurvivalToolsService();
+  final NotificationSoundService _notificationSound = NotificationSoundService();
+  Function(String conversationKey)? onNotificationOpenConversation;
 
   AppController() {
     voiceCallEngine = VoiceCallEngine()..addListener(notifyListeners);
@@ -64,11 +67,33 @@ class AppController extends ChangeNotifier {
         }
       }
     };
+    meshEngine.onIncomingMessageNotification = _handleIncomingMessageNotification;
+    meshEngine.onBatteryAutoRevertRescueMode = (pct) {
+      if (_settings.disasterRescueModeEnabled) {
+        unawaited(
+          updateSettings(_settings.copyWith(disasterRescueModeEnabled: false)),
+        );
+      }
+    };
     meshEngine.onSosAlertReceived = (alert) {
       if (_settings.sosBeaconEnabled &&
           voiceCallEngine.state.phase == VoiceCallPhase.idle) {
         _isSosAlarmPlaying = true;
         unawaited(PlatformBridge.startSosAlarm());
+        if (!_isForeground && _settings.messageNotificationsEnabled) {
+          final kindLabel =
+              alert.isPublicSos ? 'Public Disaster SOS' : 'Emergency SOS';
+          unawaited(
+            _notificationSound.showMessageNotification(
+              conversationKey: 'sos:${alert.senderUsername}',
+              title: '🚨 $kindLabel: ${alert.taggedDisplayName}',
+              body:
+                  'Battery ${alert.batteryPercent}% • ${alert.hopCount} hop • Tap to open Tactical Radar',
+              showBanner: true,
+              playChime: false,
+            ),
+          );
+        }
         notifyListeners();
       }
     };
@@ -205,6 +230,15 @@ class AppController extends ChangeNotifier {
 
   Future<void> initialize() async {
     try {
+      unawaited(
+        _notificationSound.initialize(
+          onTapNotification: (payload) {
+            if (payload != null && payload.isNotEmpty) {
+              unawaited(openConversationFromNotification(payload));
+            }
+          },
+        ),
+      );
       await _loadSettings().timeout(const Duration(seconds: 3));
       final activeUsername = await db
           .getSetting('active_username')
@@ -530,6 +564,7 @@ class AppController extends ChangeNotifier {
     _activeMessageLimit = 80;
     _totalActiveMessagesCount = 0;
     meshEngine.setActiveChatPeer(peerUsername);
+    unawaited(_notificationSound.cancelNotificationForConversation(peerUsername));
     notifyListeners();
     if (_account != null) {
       await db.clearUnread(_account!.username, peerUsername);
@@ -558,6 +593,7 @@ class AppController extends ChangeNotifier {
     _totalActiveMessagesCount = 0;
     final convKey = 'group:$groupId';
     meshEngine.setActiveChatPeer(convKey);
+    unawaited(_notificationSound.cancelNotificationForConversation(convKey));
     notifyListeners();
     if (_account != null) {
       await db.clearGroupUnread(_account!.username, groupId);
@@ -565,6 +601,52 @@ class AppController extends ChangeNotifier {
       await _reloadMessages(convKey);
       unawaited(meshEngine.markConversationRead(convKey));
     }
+  }
+
+  void _handleIncomingMessageNotification(IncomingNotificationEvent event) {
+    if (_account == null) return;
+    final isViewingSameChat = _isForeground &&
+        ((_selectedPeerUsername != null &&
+                _selectedPeerUsername == event.conversationKey) ||
+            (_selectedGroupId != null &&
+                'group:$_selectedGroupId' == event.conversationKey));
+    if (isViewingSameChat) {
+      unawaited(
+        _notificationSound.playInChatPop(enabled: _settings.chatSoundsEnabled),
+      );
+      return;
+    }
+    unawaited(
+      _notificationSound.showMessageNotification(
+        conversationKey: event.conversationKey,
+        title: event.title,
+        body: event.body,
+        showBanner: _settings.messageNotificationsEnabled,
+        playChime: _settings.chatSoundsEnabled,
+      ),
+    );
+  }
+
+  Future<void> playSendPopSound() async {
+    await _notificationSound.playInChatPop(enabled: _settings.chatSoundsEnabled);
+  }
+
+  Future<void> openConversationFromNotification(String payload) async {
+    if (_account == null || payload.isEmpty) return;
+    if (payload.startsWith('sos:')) {
+      onNotificationOpenConversation?.call(payload);
+      return;
+    }
+    if (payload.startsWith('group:')) {
+      final groupId = payload.substring('group:'.length);
+      if (groupId.isNotEmpty) {
+        await openGroupChat(groupId);
+        onNotificationOpenConversation?.call(payload);
+      }
+      return;
+    }
+    await openChat(payload);
+    onNotificationOpenConversation?.call(payload);
   }
 
   void closeChat() {
@@ -816,6 +898,10 @@ class AppController extends ChangeNotifier {
       updated.backgroundRunningEnabled.toString(),
     );
     await db.setSetting(
+      'disaster_rescue_mode_enabled',
+      updated.disasterRescueModeEnabled.toString(),
+    );
+    await db.setSetting(
       'windows_minimize_to_tray',
       updated.windowsMinimizeToTray.toString(),
     );
@@ -834,6 +920,18 @@ class AppController extends ChangeNotifier {
     await db.setSetting(
       'sos_beacon_enabled',
       updated.sosBeaconEnabled.toString(),
+    );
+    await db.setSetting(
+      'internet_sos_bridge_enabled',
+      updated.internetSosBridgeEnabled.toString(),
+    );
+    await db.setSetting(
+      'message_notifications_enabled',
+      updated.messageNotificationsEnabled.toString(),
+    );
+    await db.setSetting(
+      'chat_sounds_enabled',
+      updated.chatSoundsEnabled.toString(),
     );
     await db.setSetting(
       'app_lock_enabled',
@@ -862,11 +960,15 @@ class AppController extends ChangeNotifier {
     final extStr = await db.getSetting('mesh_extender_enabled');
     final hopStr = await db.getSetting('hop_limit');
     final bgStr = await db.getSetting('background_running_enabled');
+    final rescueStr = await db.getSetting('disaster_rescue_mode_enabled');
     final trayStr = await db.getSetting('windows_minimize_to_tray');
     final gpsStr = await db.getSetting('offline_gps_enabled');
     final radarStr = await db.getSetting('tactical_radar_enabled');
     final crumbStr = await db.getSetting('breadcrumb_tracker_enabled');
     final sosStr = await db.getSetting('sos_beacon_enabled');
+    final bridgeStr = await db.getSetting('internet_sos_bridge_enabled');
+    final notifStr = await db.getSetting('message_notifications_enabled');
+    final soundStr = await db.getSetting('chat_sounds_enabled');
     final sosRightStr = await db.getSetting('sos_btn_snap_right');
     final sosYStr = await db.getSetting('sos_btn_y_fraction');
     final lockEnabledStr = await db.getSetting('app_lock_enabled');
@@ -891,11 +993,15 @@ class AppController extends ChangeNotifier {
           ? MeshPacket.unlimitedHopLimit
           : parsedHopLimit.clamp(1, 100),
       backgroundRunningEnabled: bgStr == null ? true : bgStr == 'true',
+      disasterRescueModeEnabled: rescueStr == null ? false : rescueStr == 'true',
       windowsMinimizeToTray: trayStr == null ? true : trayStr == 'true',
       offlineGpsEnabled: gpsStr == null ? true : gpsStr == 'true',
       tacticalRadarEnabled: radarStr == null ? true : radarStr == 'true',
       breadcrumbTrackerEnabled: crumbStr == null ? false : crumbStr == 'true',
       sosBeaconEnabled: sosStr == null ? true : sosStr == 'true',
+      internetSosBridgeEnabled: bridgeStr == null ? true : bridgeStr == 'true',
+      messageNotificationsEnabled: notifStr == null ? true : notifStr == 'true',
+      chatSoundsEnabled: soundStr == null ? true : soundStr == 'true',
       appLockEnabled: lockEnabledStr == null ? false : lockEnabledStr == 'true',
       appPinHash: pinHashStr ?? '',
       appPinSalt: pinSaltStr ?? '',
@@ -1228,7 +1334,9 @@ class AppController extends ChangeNotifier {
     final self = _account;
     final shouldPollGps = self != null &&
         _settings.offlineGpsEnabled &&
-        (_isForeground || _settings.backgroundRunningEnabled);
+        (_isForeground ||
+            (_settings.backgroundRunningEnabled &&
+                _settings.disasterRescueModeEnabled));
 
     if (!shouldPollGps) {
       await _stopGpsAndBreadcrumbs();
@@ -1359,7 +1467,9 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> triggerSos() async {
+  Future<void> triggerSos({
+    SosScope scope = SosScope.friendsOnly,
+  }) async {
     if (!_settings.sosBeaconEnabled) return;
     final telem = await PlatformBridge.getBatteryTelemetry();
     final batteryPct = (telem['batteryPercent'] as num?)?.toInt() ?? 100;
@@ -1373,6 +1483,7 @@ class AppController extends ChangeNotifier {
     await meshEngine.triggerSos(
       currentFix: fix,
       batteryPercent: batteryPct,
+      scope: scope,
     );
     notifyListeners();
   }

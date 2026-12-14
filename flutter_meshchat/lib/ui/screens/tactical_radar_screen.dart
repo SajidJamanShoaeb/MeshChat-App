@@ -505,6 +505,19 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
                       settings.copyWith(sosBeaconEnabled: v),
                     ),
                   ),
+                  if (settings.sosBeaconEnabled) ...[
+                    const SizedBox(height: 6),
+                    _PublicDisasterSosButton(
+                      isSelfSosActive: ctrl.isSelfSosActive,
+                      isPublicActive: ctrl.isSelfSosActive &&
+                          ctrl.meshEngine.activeSelfSosScope ==
+                              SosScope.publicAll,
+                      onTriggerPublicSos: () =>
+                          ctrl.triggerSos(scope: SosScope.publicAll),
+                      onStopSos: ctrl.stopSos,
+                    ),
+                    const SizedBox(height: 4),
+                  ],
                 ],
               ),
             ),
@@ -1042,3 +1055,154 @@ class _TacticalRadarPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _TacticalRadarPainter oldDelegate) => true;
 }
+
+class _PublicDisasterSosButton extends StatefulWidget {
+  final bool isSelfSosActive;
+  final bool isPublicActive;
+  final Future<void> Function() onTriggerPublicSos;
+  final Future<void> Function() onStopSos;
+
+  const _PublicDisasterSosButton({
+    required this.isSelfSosActive,
+    required this.isPublicActive,
+    required this.onTriggerPublicSos,
+    required this.onStopSos,
+  });
+
+  @override
+  State<_PublicDisasterSosButton> createState() =>
+      _PublicDisasterSosButtonState();
+}
+
+class _PublicDisasterSosButtonState extends State<_PublicDisasterSosButton>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _holdCtrl;
+  bool _holding = false;
+  bool _fired = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _holdCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 3),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && !_fired) {
+          _fired = true;
+          _holding = false;
+          widget.onTriggerPublicSos();
+          if (mounted) setState(() {});
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _holdCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.isPublicActive) {
+      return SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.red.shade900,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: widget.onStopSos,
+          icon: const Icon(Icons.stop_circle_outlined),
+          label: const Text('Stop Public Disaster SOS Broadcast'),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onLongPressStart: (_) {
+        _fired = false;
+        setState(() => _holding = true);
+        _holdCtrl.forward(from: 0);
+      },
+      onLongPressEnd: (_) {
+        if (!_fired) {
+          _holdCtrl.reset();
+          setState(() => _holding = false);
+        }
+      },
+      onLongPressCancel: () {
+        _holdCtrl.reset();
+        setState(() => _holding = false);
+      },
+      child: AnimatedBuilder(
+        animation: _holdCtrl,
+        builder: (context, _) {
+          return Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: _holding
+                  ? Colors.red.shade800
+                  : Colors.red.shade700.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: Colors.red.shade700.withValues(alpha: 0.65),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.campaign_rounded,
+                      size: 18,
+                      color: _holding ? Colors.white : Colors.red.shade700,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _holding
+                            ? 'Hold to Broadcast Public Disaster SOS...'
+                            : 'Hold 3s: Public Disaster SOS (Alert Everyone Nearby)',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                          color: _holding ? Colors.white : Colors.red.shade800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Unlike the floating SOS button (Friends-Only), this alerts every nearby MeshChat device & rescue cluster.',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: _holding
+                        ? Colors.white70
+                        : Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                if (_holding) ...[
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: _holdCtrl.value,
+                      backgroundColor: Colors.white24,
+                      valueColor:
+                          const AlwaysStoppedAnimation<Color>(Colors.amber),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+

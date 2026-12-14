@@ -244,6 +244,7 @@ class _ChatScreenState extends State<ChatScreen> {
         replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     }
+    unawaited(widget.controller.playSendPopSound());
   }
 
   Future<void> _pickAndSendVideo() async {
@@ -285,6 +286,8 @@ class _ChatScreenState extends State<ChatScreen> {
           );
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    } else if (err == null) {
+      unawaited(widget.controller.playSendPopSound());
     }
   }
 
@@ -313,6 +316,8 @@ class _ChatScreenState extends State<ChatScreen> {
           );
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    } else if (err == null) {
+      unawaited(widget.controller.playSendPopSound());
     }
   }
 
@@ -411,6 +416,7 @@ class _ChatScreenState extends State<ChatScreen> {
         replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     }
+    unawaited(ctrl.playSendPopSound());
   }
 
   Future<void> _showCreatePollDialog() async {
@@ -518,6 +524,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             allowMultiple: multi,
                           );
                         }
+                        unawaited(widget.controller.playSendPopSound());
                       }
                     : null,
                 child: const Text('Send Poll'),
@@ -1098,6 +1105,7 @@ class _ChatScreenState extends State<ChatScreen> {
         replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     }
+    unawaited(widget.controller.playSendPopSound());
   }
 
   String _previewForReply(ChatMessage msg) {
@@ -1923,5 +1931,6 @@ class _ChatScreenState extends State<ChatScreen> {
         replyToPreview: reply != null ? _previewForReply(reply) : null,
       );
     }
+    unawaited(widget.controller.playSendPopSound());
   }
 }

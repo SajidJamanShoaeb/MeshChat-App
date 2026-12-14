@@ -33,9 +33,22 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void initState() {
     super.initState();
+    widget.controller.onNotificationOpenConversation = (payload) {
+      if (!mounted) return;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      setState(() {
+        _tabIndex = payload.startsWith('sos:') ? 1 : 0;
+      });
+    };
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.controller.ensureZeroFrictionStart();
     });
+  }
+
+  @override
+  void dispose() {
+    widget.controller.onNotificationOpenConversation = null;
+    super.dispose();
   }
 
   void _openRadarOnAlert(SosAlertInfo alert) {
@@ -395,16 +408,49 @@ class _SosAlertBannerState extends State<_SosAlertBanner>
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            widget.alerts.length > 1
-                                ? 'SOS DISTRESS (${widget.alerts.length} active): ${primary.senderDisplayName} #${primary.shortTag}'
-                                : 'SOS DISTRESS: ${primary.senderDisplayName} #${primary.shortTag} (@${primary.senderUsername})',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w800,
-                              fontSize: 13.5,
-                            ),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: primary.isPublicSos
+                                      ? Colors.amber.shade300
+                                      : Colors.white24,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  primary.isPublicSos
+                                      ? 'PUBLIC DISASTER SOS'
+                                      : 'FRIENDS-ONLY SOS',
+                                  style: TextStyle(
+                                    color: primary.isPublicSos
+                                        ? Colors.black87
+                                        : Colors.white,
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 10,
+                                    letterSpacing: 0.4,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                widget.alerts.length > 1
+                                    ? 'SOS DISTRESS (${widget.alerts.length} active): ${primary.senderDisplayName} #${primary.shortTag}'
+                                    : 'SOS DISTRESS: ${primary.senderDisplayName} #${primary.shortTag} (@${primary.senderUsername})',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ],
                           ),
+                          const SizedBox(height: 2),
                           Text(
                             '${primary.message} • $coordsText$batText • ${OfflineLocationHelper.formatAge(primary.timestampMs)}',
                             style: const TextStyle(
@@ -559,14 +605,16 @@ class _DraggableSosHoldOverlayState extends State<_DraggableSosHoldOverlay>
               children: [
                 Icon(Icons.sos, color: Colors.white, size: 28),
                 SizedBox(width: 10),
-                Text(
-                  'Trigger SOS Distress?',
-                  style: TextStyle(color: Colors.white),
+                Expanded(
+                  child: Text(
+                    'Trigger Friends-Only SOS?',
+                    style: TextStyle(color: Colors.white),
+                  ),
                 ),
               ],
             ),
             content: Text(
-              'Broadcasting emergency SOS packet with GPS coordinates & battery level across all mesh hops in $secondsLeft s...\n\nTip: Drag the circular SOS button anywhere on screen so it stays out of your way.',
+              'Alerting Saved Friends with your GPS & battery level across all mesh hops (stranger nodes relay silently without sounding an alarm) in $secondsLeft s...\n\nNeed to alert everyone nearby? Use "Public Disaster SOS" inside Tactical Radar.',
               style: const TextStyle(color: Colors.white),
             ),
             actions: [
