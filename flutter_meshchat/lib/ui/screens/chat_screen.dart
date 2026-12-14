@@ -58,6 +58,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _typingIdleTimer;
   DateTime? _lastTypingSentAt;
   bool _dragCancellingVoice = false;
+  bool _wasShowingTypingBubble = false;
 
   StreamSubscription<double>? _compassSub;
   StreamSubscription<GpsFix>? _gpsSub;
@@ -83,6 +84,8 @@ class _ChatScreenState extends State<ChatScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.peer?.username != widget.peer?.username ||
         oldWidget.group?.groupId != widget.group?.groupId) {
+      _typingIdleTimer?.cancel();
+      _lastTypingSentAt = null;
       _replyingTo = null;
       _editingMessage = null;
       _searchVisible = false;
@@ -97,6 +100,9 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    if (_typingIdleTimer?.isActive == true) {
+      unawaited(widget.controller.sendTyping(_conversationKey, false));
+    }
     _typingIdleTimer?.cancel();
     _compassSub?.cancel();
     _gpsSub?.cancel();
@@ -191,8 +197,13 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       _typingIdleTimer?.cancel();
       _typingIdleTimer = Timer(const Duration(milliseconds: 2500), () {
+        _lastTypingSentAt = null;
         unawaited(widget.controller.sendTyping(_conversationKey, false));
       });
+    } else if (_lastTypingSentAt != null) {
+      _typingIdleTimer?.cancel();
+      _lastTypingSentAt = null;
+      unawaited(widget.controller.sendTyping(_conversationKey, false));
     }
   }
 
@@ -1101,6 +1112,22 @@ class _ChatScreenState extends State<ChatScreen> {
     };
   }
 
+  String _formatLastSeen(int lastSeenMs) {
+    if (lastSeenMs <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
+    final now = DateTime.now();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final today = DateTime(now.year, now.month, now.day);
+    final seenDay = DateTime(dt.year, dt.month, dt.day);
+    final diffDays = today.difference(seenDay).inDays;
+    if (diffDays == 0) return '$hh:$mm';
+    if (diffDays == 1) return 'Yesterday $hh:$mm';
+    final dd = dt.day.toString().padLeft(2, '0');
+    final mo = dt.month.toString().padLeft(2, '0');
+    return '$dd/$mo $hh:$mm';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -1114,6 +1141,33 @@ class _ChatScreenState extends State<ChatScreen> {
         !_isGroup && widget.controller.meshEngine.isPeerTyping(peer!.username);
     final groupTyping =
         _isGroup ? widget.controller.meshEngine.groupTypingSummary(group!.groupId) : null;
+    final groupTypers = _isGroup
+        ? widget.controller.meshEngine.groupTypingSenders(group!.groupId)
+        : const <String>[];
+    final showTypingBubble = isPeerTyping || groupTyping != null;
+    final typingSenderLabel = _isGroup && groupTypers.isNotEmpty
+        ? (groupTypers.length == 1
+            ? '@${groupTypers.first}'
+            : groupTypers.map((u) => '@$u').join(', '))
+        : null;
+    final liveViaSummary = peer != null
+        ? (widget.controller.meshEngine.routeViaSummaryForPeer(peer.username) ??
+            peer.viaPeerName)
+        : null;
+    if (showTypingBubble && !_wasShowingTypingBubble) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollCtrl.hasClients) return;
+        final pos = _scrollCtrl.position;
+        if (pos.maxScrollExtent - pos.pixels < 160) {
+          _scrollCtrl.animateTo(
+            pos.maxScrollExtent,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      });
+    }
+    _wasShowingTypingBubble = showTypingBubble;
 
     final pinnedMessages =
         messages.where((m) => m.isPinned && !m.isDeleted).toList();
@@ -1208,19 +1262,24 @@ class _ChatScreenState extends State<ChatScreen> {
                                     ? '${group.members.length} members • @${group.members.take(4).join(", @")}${group.members.length > 4 ? "…" : ""}'
                                     : peer!.reachability ==
                                             PeerReachability.directWifi
-                                        ? '@${peer.username} • Online (Wi-Fi Direct)'
+                                        ? '@${peer.username} • Online (Wi-Fi)'
                                         : peer.reachability ==
                                                 PeerReachability.meshRelay
-                                            ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
-                                            : '@${peer.username} • Offline (Queued on send)',
+                                            ? '@${peer.username} • Online • ${peer.hopCount} ${peer.hopCount == 1 ? "hop" : "hops"} away${liveViaSummary != null && liveViaSummary.isNotEmpty ? " (via $liveViaSummary)" : ""}'
+                                            : '@${peer.username} • Offline${peer.lastSeenMs > 0 ? " • Last seen ${_formatLastSeen(peer.lastSeenMs)}" : " (Queued on send)"}',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: (isPeerTyping || groupTyping != null)
                               ? AppTheme.meshAccentMint
-                              : theme.colorScheme.onSurfaceVariant,
+                              : peer?.reachability == PeerReachability.meshRelay
+                                  ? AppTheme.meshAccentMint
+                                  : theme.colorScheme.onSurfaceVariant,
                           fontStyle: (isPeerTyping || groupTyping != null)
                               ? FontStyle.italic
                               : FontStyle.normal,
-                          fontWeight: (isPeerTyping || groupTyping != null)
+                          fontWeight: (isPeerTyping ||
+                                  groupTyping != null ||
+                                  peer?.reachability ==
+                                      PeerReachability.meshRelay)
                               ? FontWeight.w600
                               : FontWeight.normal,
                         ),
@@ -1486,22 +1545,36 @@ class _ChatScreenState extends State<ChatScreen> {
         const Divider(height: 1),
         Expanded(
           child: messages.isEmpty
-              ? Center(
-                  child: Text(
-                    group != null
-                        ? 'End-to-End Encrypted Group Mesh\nSend a message, voice note, poll, location, or media to ${group.groupName}'
-                        : 'End-to-End Encrypted over Wi-Fi\nSend a message, voice note, location, or media to @${peer!.username}',
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+              ? Column(
+                  children: [
+                    Expanded(
+                      child: Center(
+                        child: Text(
+                          group != null
+                              ? 'End-to-End Encrypted Group Mesh\nSend a message, voice note, poll, location, or media to ${group.groupName}'
+                              : 'End-to-End Encrypted over Wi-Fi\nSend a message, voice note, location, or media to @${peer!.username}',
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                    if (showTypingBubble)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                        child: TypingIndicatorBubble(
+                          senderLabel: typingSenderLabel,
+                        ),
+                      ),
+                  ],
                 )
               : ListView.builder(
                   controller: _scrollCtrl,
                   padding: const EdgeInsets.all(14),
                   itemCount: messages.length +
-                      (widget.controller.hasMoreOlderMessages ? 1 : 0),
+                      (widget.controller.hasMoreOlderMessages ? 1 : 0) +
+                      (showTypingBubble ? 1 : 0),
                   itemBuilder: (context, index) {
                     final hasLoadHeader = widget.controller.hasMoreOlderMessages;
                     if (hasLoadHeader && index == 0) {
@@ -1518,7 +1591,13 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       );
                     }
-                    final msg = messages[hasLoadHeader ? index - 1 : index];
+                    final msgIndex = hasLoadHeader ? index - 1 : index;
+                    if (showTypingBubble && msgIndex == messages.length) {
+                      return TypingIndicatorBubble(
+                        senderLabel: typingSenderLabel,
+                      );
+                    }
+                    final msg = messages[msgIndex];
                     return KeyedSubtree(
                       key: _keyForMessage(msg.id),
                       child: RichMessageBubble(
@@ -1824,6 +1903,7 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _replyingTo = null);
     _msgCtrl.clear();
     _typingIdleTimer?.cancel();
+    _lastTypingSentAt = null;
     unawaited(widget.controller.sendTyping(_conversationKey, false));
 
     if (_isGroup) {

@@ -1573,3 +1573,121 @@ class _NativeEmojiText extends StatelessWidget {
     );
   }
 }
+
+class TypingIndicatorBubble extends StatefulWidget {
+  final String? senderLabel;
+
+  const TypingIndicatorBubble({
+    super.key,
+    this.senderLabel,
+  });
+
+  @override
+  State<TypingIndicatorBubble> createState() => _TypingIndicatorBubbleState();
+}
+
+class _TypingIndicatorBubbleState extends State<TypingIndicatorBubble>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dotColor = theme.colorScheme.onSurfaceVariant;
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.only(top: 4, bottom: 4),
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+        constraints: const BoxConstraints(maxWidth: 240),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest,
+          borderRadius: const BorderRadius.only(
+            topLeft: Radius.circular(16),
+            topRight: Radius.circular(16),
+            bottomLeft: Radius.circular(4),
+            bottomRight: Radius.circular(16),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (widget.senderLabel != null && widget.senderLabel!.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  widget.senderLabel!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+              ),
+            AnimatedBuilder(
+              animation: _controller,
+              builder: (context, _) {
+                final t = _controller.value;
+                return SizedBox(
+                  height: 16,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: List.generate(3, (index) {
+                      final phase = (t - index * 0.18) % 1.0;
+                      // Smooth half-sine pulse during active window [0.0, 0.55]
+                      final wave = phase < 0.55
+                          ? math.sin((phase / 0.55) * math.pi)
+                          : 0.0;
+                      final dy = -4.5 * wave;
+                      final scale = 0.88 + (0.18 * wave);
+                      final alpha = 0.42 + (0.58 * wave);
+
+                      return Padding(
+                        padding: EdgeInsets.only(right: index < 2 ? 5 : 0),
+                        child: Transform.translate(
+                          offset: Offset(0, dy),
+                          child: Transform.scale(
+                            scale: scale,
+                            child: Container(
+                              width: 7.5,
+                              height: 7.5,
+                              decoration: BoxDecoration(
+                                color: dotColor.withValues(alpha: alpha),
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+

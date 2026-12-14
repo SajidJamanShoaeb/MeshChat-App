@@ -13,8 +13,13 @@ enum DeliveryStatus { pending, sent, delivered, read }
 enum MeshPacketType {
   hello,
   presence,
+  presencePing,
   heartbeat,
   peerOffline,
+  routeReq,
+  routeRep,
+  routeErr,
+  pingCheck,
   text,
   image,
   videoStart,
@@ -747,6 +752,7 @@ class RouteAdvertisement {
   final int hopsAway;
   final String viaNodeName;
   final String? ipAddress;
+  final List<String> pathTrace;
 
   const RouteAdvertisement({
     required this.peerId,
@@ -756,6 +762,7 @@ class RouteAdvertisement {
     required this.hopsAway,
     required this.viaNodeName,
     this.ipAddress,
+    this.pathTrace = const [],
   });
 
   String get shortTag => IdentityTagHelper.shortHexTag(
@@ -776,6 +783,7 @@ class RouteAdvertisement {
         'hopsAway': hopsAway,
         'viaNodeName': viaNodeName,
         'ipAddress': ipAddress,
+        if (pathTrace.isNotEmpty) 'pathTrace': pathTrace,
       };
 
   factory RouteAdvertisement.fromJson(Map<String, dynamic> json) =>
@@ -787,11 +795,14 @@ class RouteAdvertisement {
         hopsAway: json['hopsAway'] as int? ?? 1,
         viaNodeName: json['viaNodeName'] as String? ?? '',
         ipAddress: json['ipAddress'] as String?,
+        pathTrace: (json['pathTrace'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(),
       );
 }
 
 class MeshPacket {
-  static const int defaultHopLimit = 5;
+  static const int defaultHopLimit = 12;
   static const String broadcastTarget = '*';
   static const int maxFrameBytes = 1500000;
 
@@ -805,6 +816,7 @@ class MeshPacket {
   final int hopCount;
   final int maxHops;
   final List<String> visitedNodes;
+  final List<String> pathTrace;
   final String encryptedPayload;
   final String iv;
   final String ackForPacketId;
@@ -841,6 +853,7 @@ class MeshPacket {
     this.hopCount = 0,
     this.maxHops = defaultHopLimit,
     this.visitedNodes = const [],
+    this.pathTrace = const [],
     this.encryptedPayload = '',
     this.iv = '',
     this.ackForPacketId = '',
@@ -870,14 +883,18 @@ class MeshPacket {
 
   String get originPeerId => senderId;
   String get targetPeerId => receiverId;
-  int get hopsTraversed => (hopCount + 1).clamp(1, 10);
+  int get hopsTraversed => (hopCount + 1).clamp(1, defaultHopLimit);
+  List<String> get effectivePathTrace =>
+      pathTrace.isNotEmpty ? pathTrace : visitedNodes;
 
   MeshPacket copyWith({
     int? hopCount,
     List<String>? visitedNodes,
+    List<String>? pathTrace,
     String? metadataJson,
     String? senderSigningKey,
     String? signatureBase64,
+    String? receiverId,
   }) {
     return MeshPacket(
       packetId: packetId,
@@ -886,10 +903,11 @@ class MeshPacket {
       senderName: senderName,
       senderPublicKey: senderPublicKey,
       senderAvatarBase64: senderAvatarBase64,
-      receiverId: receiverId,
+      receiverId: receiverId ?? this.receiverId,
       hopCount: hopCount ?? this.hopCount,
       maxHops: maxHops,
       visitedNodes: visitedNodes ?? this.visitedNodes,
+      pathTrace: pathTrace ?? this.pathTrace,
       encryptedPayload: encryptedPayload,
       iv: iv,
       ackForPacketId: ackForPacketId,
@@ -932,6 +950,7 @@ class MeshPacket {
         'hopCount': hopCount,
         'maxHops': maxHops,
         'visitedNodes': visitedNodes,
+        if (pathTrace.isNotEmpty) 'pathTrace': pathTrace,
         'encryptedPayload': encryptedPayload,
         'iv': iv,
         'ackForPacketId': ackForPacketId,
@@ -1003,6 +1022,9 @@ class MeshPacket {
         hopCount: raw['hopCount'] as int? ?? 0,
         maxHops: raw['maxHops'] as int? ?? defaultHopLimit,
         visitedNodes: (raw['visitedNodes'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(),
+        pathTrace: (raw['pathTrace'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
             .toList(),
         encryptedPayload: raw['encryptedPayload'] as String? ?? '',
@@ -1150,16 +1172,21 @@ class DiscoveredServicePeer {
   }
 }
 
+typedef MeshRoute = MeshRouteEntry;
+
 class MeshRouteEntry {
   final String peerId;
   final String displayName;
   final String publicKeyBase64;
   final String avatarBase64;
   final String nextHopLinkId;
+  final String nextHopPeerId;
   final String? viaNodeName;
   final int hopCount;
   final bool isDirect;
   final String? ipAddress;
+  final List<String> pathTrace;
+  final int lastUpdatedMs;
 
   const MeshRouteEntry({
     required this.peerId,
@@ -1167,11 +1194,40 @@ class MeshRouteEntry {
     required this.publicKeyBase64,
     this.avatarBase64 = '',
     required this.nextHopLinkId,
+    this.nextHopPeerId = '',
     this.viaNodeName,
     required this.hopCount,
     required this.isDirect,
     this.ipAddress,
+    this.pathTrace = const [],
+    this.lastUpdatedMs = 0,
   });
+
+  String get destinationPeerId => peerId;
+  String get effectiveNextHopPeerId =>
+      nextHopPeerId.isNotEmpty ? nextHopPeerId : peerId;
+  DateTime get lastUpdated =>
+      DateTime.fromMillisecondsSinceEpoch(lastUpdatedMs);
+
+  String? formatPathSummary({String? localUsername}) {
+    final cleaned = pathTrace
+        .map((e) => e.trim())
+        .where(
+          (e) =>
+              e.isNotEmpty &&
+              (localUsername == null ||
+                  e.toLowerCase() != localUsername.toLowerCase()) &&
+              e.toLowerCase() != peerId.toLowerCase(),
+        )
+        .toList();
+    if (cleaned.isNotEmpty) {
+      return cleaned.join(' → ');
+    }
+    if (viaNodeName != null && viaNodeName!.trim().isNotEmpty) {
+      return viaNodeName!.trim();
+    }
+    return null;
+  }
 
   String get shortTag => IdentityTagHelper.shortHexTag(
         publicKeyBase64: publicKeyBase64,
@@ -1205,7 +1261,7 @@ class UserMeshSettings {
     this.themeOption = AppThemeOption.system,
     this.meshEnabled = true,
     this.meshExtenderEnabled = true,
-    this.hopLimit = 5,
+    this.hopLimit = 12,
     this.backgroundRunningEnabled = true,
     this.autoPauseBatteryPercent = 20,
     this.windowsMinimizeToTray = true,

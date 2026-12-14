@@ -1374,16 +1374,35 @@ class _FriendTile extends StatelessWidget {
 
   const _FriendTile({required this.peer, required this.controller});
 
+  String _formatLastSeenShort(int lastSeenMs) {
+    if (lastSeenMs <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
+    final now = DateTime.now();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final today = DateTime(now.year, now.month, now.day);
+    final seenDay = DateTime(dt.year, dt.month, dt.day);
+    final diffDays = today.difference(seenDay).inDays;
+    if (diffDays == 0) return '$hh:$mm';
+    if (diffDays == 1) return 'Yesterday $hh:$mm';
+    final dd = dt.day.toString().padLeft(2, '0');
+    final mo = dt.month.toString().padLeft(2, '0');
+    return '$dd/$mo $hh:$mm';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final selected = controller.selectedPeerUsername == peer.username;
     final isRelay = peer.reachability == PeerReachability.meshRelay;
     final isTyping = controller.meshEngine.isPeerTyping(peer.username);
+    final liveVia =
+        controller.meshEngine.routeViaSummaryForPeer(peer.username) ??
+            peer.viaPeerName;
     final statusLabel = !peer.isActiveOnline
         ? 'Offline'
         : isRelay
-            ? '${peer.hopCount} hops'
+            ? '${peer.hopCount} ${peer.hopCount == 1 ? "hop" : "hops"}'
             : 'Online';
 
     return Card(
@@ -1454,16 +1473,14 @@ class _FriendTile extends StatelessWidget {
           isTyping
               ? 'typing...'
               : peer.lastMessagePreview.isNotEmpty
-                  ? (isRelay &&
-                          peer.viaPeerName != null &&
-                          peer.viaPeerName!.isNotEmpty
-                      ? '${peer.lastMessagePreview} • via ${peer.viaPeerName}'
+                  ? (isRelay && liveVia != null && liveVia.isNotEmpty
+                      ? '${peer.lastMessagePreview} • via $liveVia'
                       : peer.lastMessagePreview)
                   : (isRelay
-                      ? '@${peer.username} • ${peer.hopCount} hops${peer.viaPeerName != null && peer.viaPeerName!.isNotEmpty ? " • via ${peer.viaPeerName}" : ""}'
+                      ? '@${peer.username} • Online • ${peer.hopCount} ${peer.hopCount == 1 ? "hop" : "hops"} away${liveVia != null && liveVia.isNotEmpty ? " (via $liveVia)" : ""}'
                       : peer.isActiveOnline
                           ? '@${peer.username} • Online (Wi-Fi)'
-                          : '@${peer.username} • Offline (Queued on send)'),
+                          : '@${peer.username} • Offline${peer.lastSeenMs > 0 ? " • Last seen ${_formatLastSeenShort(peer.lastSeenMs)}" : " (Queued on send)"}'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: isTyping

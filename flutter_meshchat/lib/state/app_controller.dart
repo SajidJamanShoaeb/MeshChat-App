@@ -546,6 +546,7 @@ class AppController extends ChangeNotifier {
       final peer = selectedPeer;
       if (peer != null) {
         unawaited(meshEngine.ensureFriendConnected(peer));
+        unawaited(meshEngine.probePeerReachability(peer.username));
       }
     }
   }
@@ -884,7 +885,7 @@ class AppController extends ChangeNotifier {
       ),
       meshEnabled: meshStr == null ? true : meshStr == 'true',
       meshExtenderEnabled: extStr == null ? true : extStr == 'true',
-      hopLimit: int.tryParse(hopStr ?? '5') ?? 5,
+      hopLimit: (int.tryParse(hopStr ?? '12') ?? 12).clamp(1, 12),
       backgroundRunningEnabled: bgStr == null ? true : bgStr == 'true',
       windowsMinimizeToTray: trayStr == null ? true : trayStr == 'true',
       offlineGpsEnabled: gpsStr == null ? true : gpsStr == 'true',

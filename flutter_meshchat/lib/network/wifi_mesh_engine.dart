@@ -85,6 +85,24 @@ class _LockedWifiTarget {
   });
 }
 
+class _PendingAckTrack {
+  final String packetId;
+  final String targetPeerId;
+  final String nextHopLinkId;
+  final String nextHopPeerId;
+  final MeshPacket packet;
+  final int attempts;
+
+  const _PendingAckTrack({
+    required this.packetId,
+    required this.targetPeerId,
+    required this.nextHopLinkId,
+    required this.nextHopPeerId,
+    required this.packet,
+    this.attempts = 0,
+  });
+}
+
 class WifiMeshEngine extends ChangeNotifier {
   static const int meshTcpPort = 45454;
   static const int meshUdpPort = 45454;
@@ -147,7 +165,12 @@ class WifiMeshEngine extends ChangeNotifier {
   final Set<String> _blockedUsernames = {};
   final List<String> _events = [];
   final Map<String, int> _typingExpiryMs = {};
+  final Map<String, Timer> _typingExpiryTimers = {};
   final Map<String, int> _lastTypingSentMs = {};
+  final Map<String, Timer> _pendingAckTimers = {};
+  final Map<String, _PendingAckTrack> _pendingAckTracks = {};
+  final Map<String, List<Completer<bool>>> _pendingRouteDiscoveries = {};
+  final Map<String, Timer> _probeOfflineTimers = {};
 
   // Offline GPS Relay, Tactical Radar Pins & Emergency SOS State
   GpsFix? _latestOwnGps;
@@ -263,6 +286,12 @@ class WifiMeshEngine extends ChangeNotifier {
       ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
   }
   List<MeshRouteEntry> get activeRoutes => _router.allRoutes;
+  MeshRouteEntry? getRouteForPeer(String username) => _router.getRoute(username);
+  String? routeViaSummaryForPeer(String username) {
+    final route = _router.getRoute(username);
+    if (route == null) return null;
+    return route.formatPathSummary(localUsername: _account?.username);
+  }
   List<String> get recentEvents => List.unmodifiable(_events);
   double? transferProgressFor(String messageId) => _transferProgress[messageId];
 
@@ -284,6 +313,46 @@ class WifiMeshEngine extends ChangeNotifier {
     if (typers.isEmpty) return null;
     if (typers.length == 1) return '${typers.first} typing...';
     return '${typers.length} typing...';
+  }
+
+  List<String> groupTypingSenders(String groupId) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final prefix = 'group:$groupId|';
+    final typers = <String>[];
+    for (final e in _typingExpiryMs.entries) {
+      if (e.key.startsWith(prefix) && e.value > now) {
+        typers.add(e.key.substring(prefix.length));
+      }
+    }
+    return typers;
+  }
+
+  void _scheduleTypingExpiry(String key, int durationMs) {
+    _typingExpiryTimers[key]?.cancel();
+    _typingExpiryTimers[key] = Timer(Duration(milliseconds: durationMs), () {
+      _typingExpiryTimers.remove(key);
+      final exp = _typingExpiryMs[key];
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (exp != null && exp <= now) {
+        _typingExpiryMs.remove(key);
+        notifyListeners();
+      }
+    });
+  }
+
+  void _clearTypingForSender(String senderUsername, {String groupId = ''}) {
+    final norm = senderUsername.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    var removed = _typingExpiryMs.remove(norm) != null;
+    _typingExpiryTimers.remove(norm)?.cancel();
+    if (groupId.isNotEmpty) {
+      final gKey = 'group:$groupId|$norm';
+      if (_typingExpiryMs.remove(gKey) != null) removed = true;
+      _typingExpiryTimers.remove(gKey)?.cancel();
+    }
+    if (removed) {
+      notifyListeners();
+    }
   }
 
   void setActiveChatPeer(String? username) {
@@ -710,6 +779,26 @@ class WifiMeshEngine extends ChangeNotifier {
     _wifiDirectPassphrase = null;
     _wifiDirectGwIp = null;
     _wifiAwareActive = false;
+    for (final t in _typingExpiryTimers.values) {
+      t.cancel();
+    }
+    _typingExpiryTimers.clear();
+    _typingExpiryMs.clear();
+    for (final t in _pendingAckTimers.values) {
+      t.cancel();
+    }
+    _pendingAckTimers.clear();
+    _pendingAckTracks.clear();
+    for (final t in _probeOfflineTimers.values) {
+      t.cancel();
+    }
+    _probeOfflineTimers.clear();
+    for (final waiters in _pendingRouteDiscoveries.values) {
+      for (final c in waiters) {
+        if (!c.isCompleted) c.complete(false);
+      }
+    }
+    _pendingRouteDiscoveries.clear();
     _router.clear();
 
     try {
@@ -848,6 +937,7 @@ class WifiMeshEngine extends ChangeNotifier {
             hopsAway: r.hopCount,
             viaNodeName: self.displayName,
             ipAddress: r.ipAddress,
+            pathTrace: r.pathTrace,
           ),
         )
         .toList();
@@ -862,8 +952,9 @@ class WifiMeshEngine extends ChangeNotifier {
         senderAvatarBase64: activeMeshPeerCount > 30 ? '' : self.avatarBase64,
         receiverId: MeshPacket.broadcastTarget,
         hopCount: 0,
-        maxHops: _settings.hopLimit,
+        maxHops: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
         visitedNodes: [self.username],
+        pathTrace: [self.displayName],
         senderIp: _localIp,
         senderDeviceId: _localDeviceId,
         routes: advRoutes,
@@ -1817,37 +1908,80 @@ class WifiMeshEngine extends ChangeNotifier {
         _recordPeerHeartbeat(pkt.senderId);
       }
 
-      final isBroadcastOrGroup = pkt.receiverId == MeshPacket.broadcastTarget ||
-          pkt.receiverId == 'ALL' ||
-          pkt.type == MeshPacketType.presence ||
-          pkt.type == MeshPacketType.groupCreate ||
-          pkt.type == MeshPacketType.groupMsg ||
-          pkt.type == MeshPacketType.storyPost ||
-          pkt.type == MeshPacketType.storyView ||
-          pkt.type == MeshPacketType.peerGpsSync ||
-          pkt.type == MeshPacketType.sosAlert ||
-          pkt.type == MeshPacketType.sosStop;
+      final isBroadcastOrGroup = MeshRouter.isBroadcastOrGroupType(pkt);
+      final bleLinkId = 'ble:${frame.deviceId}';
 
-      if (pkt.receiverId == self.username || isBroadcastOrGroup) {
-        await _handleLocalDelivery(self, pkt, 'ble:${frame.deviceId}');
+      if (pkt.type == MeshPacketType.routeRep) {
+        final meta = _decodeMetadata(pkt.metadataJson);
+        final targetId =
+            ((meta['targetId'] as String?) ?? pkt.senderId).trim().toLowerCase();
+        final forwardTrace = (meta['forwardTrace'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList();
+        if (targetId.isNotEmpty && targetId != self.username.toLowerCase()) {
+          _router.upsertDiscoveredRoute(
+            MeshRouteEntry(
+              peerId: targetId,
+              displayName: (meta['targetName'] as String?) ?? pkt.senderName,
+              publicKeyBase64:
+                  (meta['targetPublicKey'] as String?) ?? pkt.senderPublicKey,
+              avatarBase64: (meta['targetAvatarBase64'] as String?) ??
+                  pkt.senderAvatarBase64,
+              nextHopLinkId: bleLinkId,
+              nextHopPeerId: pkt.senderId.toLowerCase(),
+              viaNodeName: pkt.hopsTraversed <= 1 ? null : pkt.senderName,
+              hopCount: pkt.hopsTraversed.clamp(1, MeshRouter.maxSupportedHops),
+              isDirect: false,
+              pathTrace:
+                  forwardTrace.isNotEmpty ? forwardTrace : pkt.effectivePathTrace,
+              lastUpdatedMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          );
+        }
+      } else if (pkt.type == MeshPacketType.routeErr) {
+        final meta = _decodeMetadata(pkt.metadataJson);
+        final brokenTarget =
+            (meta['targetId'] as String? ?? '').trim().toLowerCase();
+        final brokenNext =
+            (meta['brokenNextHop'] as String? ?? '').trim().toLowerCase();
+        if (brokenTarget.isNotEmpty) {
+          _router.invalidateRoute(
+            destinationPeerId: brokenTarget,
+            brokenNextHopPeerId: brokenNext.isNotEmpty ? brokenNext : null,
+            brokenLinkId: bleLinkId,
+          );
+        }
+      }
+
+      if (pkt.receiverId.toLowerCase() == self.username.toLowerCase() ||
+          isBroadcastOrGroup) {
+        await _handleLocalDelivery(self, pkt, bleLinkId);
       }
 
       // Bridge Relay (crosses multi-cluster Wi-Fi Direct boundaries): BLE -> Wi-Fi TCP and BLE -> other BLE-only links
       final heavyMedia = MeshRouter.isHeavyMediaPacket(pkt.type);
+      final isRouteReqHandledHere = pkt.type == MeshPacketType.routeReq &&
+          ((_decodeMetadata(pkt.metadataJson)['targetId'] as String? ?? '')
+                  .trim()
+                  .toLowerCase() ==
+              self.username.toLowerCase());
       var effectiveMax = pkt.maxHops < _settings.hopLimit
           ? pkt.maxHops
           : _settings.hopLimit;
       if (heavyMedia && effectiveMax > MeshRouter.maxHeavyMediaHops) {
         effectiveMax = MeshRouter.maxHeavyMediaHops;
       }
-      if (_settings.meshExtenderEnabled &&
+      if (!isRouteReqHandledHere &&
+          _settings.meshExtenderEnabled &&
           pkt.hopCount < effectiveMax &&
-          (pkt.receiverId != self.username || isBroadcastOrGroup)) {
+          (pkt.receiverId.toLowerCase() != self.username.toLowerCase() ||
+              isBroadcastOrGroup)) {
         final forwarded = pkt.copyWith(
           hopCount: pkt.hopCount + 1,
           visitedNodes: [...pkt.visitedNodes, self.username],
+          pathTrace: [...pkt.effectivePathTrace, self.displayName],
         );
-        final visited = forwarded.visitedNodes.toSet();
+        final visited = forwarded.visitedNodes.map((e) => e.toLowerCase()).toSet();
         final tcpTargets = _router
             .resolveOutboundLinks(
               targetPeerId: isBroadcastOrGroup
@@ -1864,10 +1998,10 @@ class WifiMeshEngine extends ChangeNotifier {
             if (_sendFrame(l, bytes)) relayed = true;
           }
         }
-        if (!heavyMedia) {
+        if (!heavyMedia && (isBroadcastOrGroup || !relayed)) {
           await _bleService.broadcastRawFrameToBleOnlyPeers(
             {'t': 'mesh_pkt', 'pkt': forwarded.toJson()},
-            excludeUsernames: visited,
+            excludeUsernames: forwarded.visitedNodes.toSet(),
           );
         }
         if (relayed) {
@@ -2836,8 +2970,16 @@ class WifiMeshEngine extends ChangeNotifier {
     if (session != null) {
       session.closed = true;
     }
+    final brokenTracks = _pendingAckTracks.values
+        .where((t) => t.nextHopLinkId == linkId)
+        .toList();
     final updatedRoutes = _router.unregisterLink(linkId);
     await _syncRoutesToDb(updatedRoutes);
+    for (final track in brokenTracks) {
+      _pendingAckTimers.remove(track.packetId)?.cancel();
+      _pendingAckTracks.remove(track.packetId);
+      unawaited(_handleAckTimeoutOrBrokenLink(track));
+    }
     notifyListeners();
   }
 
@@ -2994,16 +3136,7 @@ class WifiMeshEngine extends ChangeNotifier {
       maxConfiguredHops: _settings.hopLimit,
     );
 
-    final isBroadcastOrGroup = packet.receiverId == MeshPacket.broadcastTarget ||
-        packet.receiverId == 'ALL' ||
-        packet.type == MeshPacketType.presence ||
-        packet.type == MeshPacketType.groupCreate ||
-        packet.type == MeshPacketType.groupMsg ||
-        packet.type == MeshPacketType.storyPost ||
-        packet.type == MeshPacketType.storyView ||
-        packet.type == MeshPacketType.peerGpsSync ||
-        packet.type == MeshPacketType.sosAlert ||
-        packet.type == MeshPacketType.sosStop;
+    final isBroadcastOrGroup = MeshRouter.isBroadcastOrGroupType(packet);
 
     if (decision is HelloProcessedDecision) {
       final helloMeta = _decodeMetadata(packet.metadataJson);
@@ -3043,6 +3176,12 @@ class WifiMeshEngine extends ChangeNotifier {
         decision.activeRoutes,
         markDirectAsFriends: true,
       );
+      if (packet.senderId.isNotEmpty) {
+        _completeRouteWaiters(packet.senderId);
+      }
+      for (final adv in packet.routes) {
+        if (adv.peerId.isNotEmpty) _completeRouteWaiters(adv.peerId);
+      }
       if (decision.topologyChanged) {
         _appendEvent('Routes updated (${decision.activeRoutes.length} reachable)');
         await _broadcastHelloToAll();
@@ -3074,6 +3213,7 @@ class WifiMeshEngine extends ChangeNotifier {
       }
       if (!heavyMedia &&
           isBroadcastOrGroup &&
+          packet.type != MeshPacketType.routeReq &&
           _settings.meshExtenderEnabled &&
           canRelay &&
           packet.hopCount < effectiveMax &&
@@ -3082,6 +3222,7 @@ class WifiMeshEngine extends ChangeNotifier {
         final forwarded = packet.copyWith(
           hopCount: packet.hopCount + 1,
           visitedNodes: [...packet.visitedNodes, self.username],
+          pathTrace: [...packet.effectivePathTrace, self.displayName],
         );
         await _bleService.broadcastRawFrameToBleOnlyPeers(
           {'t': 'mesh_pkt', 'pkt': forwarded.toJson()},
@@ -3090,18 +3231,22 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     } else if (decision is ForwardPacketDecision) {
       final bytes = decision.forwardedPacket.toJsonBytes();
+      var anyTcpForwarded = false;
       for (final targetLink in decision.targetLinkIds) {
-        _sendFrame(targetLink, bytes);
+        if (_sendFrame(targetLink, bytes)) anyTcpForwarded = true;
       }
       if (_bleService.activeBleOnlyDeviceIds.isNotEmpty &&
           !isEphemeral &&
-          !MeshRouter.isHeavyMediaPacket(packet.type)) {
+          (isBroadcastOrGroup || !anyTcpForwarded)) {
         await _bleService.broadcastRawFrameToBleOnlyPeers(
           {'t': 'mesh_pkt', 'pkt': decision.forwardedPacket.toJson()},
           excludeUsernames: decision.forwardedPacket.visitedNodes.toSet(),
         );
       }
-      if (isBroadcastOrGroup) {
+      if (packet.type == MeshPacketType.routeRep) {
+        unawaited(_syncRoutesToDb(_router.allRoutes));
+      }
+      if (isBroadcastOrGroup && packet.type != MeshPacketType.routeReq) {
         await _handleLocalDelivery(self, packet, fromLinkId);
       }
       if (!isEphemeral) {
@@ -3113,6 +3258,19 @@ class WifiMeshEngine extends ChangeNotifier {
         return;
       }
     } else if (decision is RelayBlockedDecision) {
+      if (decision.missingRouteTargetPeerId != null &&
+          decision.missingRouteTargetPeerId!.isNotEmpty) {
+        final missing = decision.missingRouteTargetPeerId!;
+        unawaited(
+          _sendRouteErrUpstream(
+            self,
+            fromLinkId: fromLinkId,
+            targetPeerId: missing,
+            originPeerId: packet.senderId,
+          ),
+        );
+        unawaited(discoverRouteToPeer(missing));
+      }
       if (!isEphemeral) {
         if (decision.storedForForward &&
             !MeshRouter.isHeavyMediaPacket(packet.type)) {
@@ -3178,10 +3336,32 @@ class WifiMeshEngine extends ChangeNotifier {
           ? 'group:$groupId|${packet.senderId.trim().toLowerCase()}'
           : packet.senderId.trim().toLowerCase();
       if (active) {
-        _typingExpiryMs[key] = DateTime.now().millisecondsSinceEpoch + 4500;
+        _typingExpiryMs[key] = DateTime.now().millisecondsSinceEpoch + 3100;
+        _scheduleTypingExpiry(key, 3150);
       } else {
         _typingExpiryMs.remove(key);
+        _typingExpiryTimers.remove(key)?.cancel();
       }
+      return;
+    }
+
+    if (packet.type == MeshPacketType.routeReq) {
+      await _handleIncomingRouteReq(self, packet, fromLinkId);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.routeRep) {
+      await _handleIncomingRouteRep(self, packet);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.routeErr) {
+      await _handleIncomingRouteErr(self, packet);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.pingCheck) {
+      await _handleIncomingPingCheck(self, packet, fromLinkId);
       return;
     }
 
@@ -3216,7 +3396,8 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
 
-    if (packet.type == MeshPacketType.presence) {
+    if (packet.type == MeshPacketType.presence ||
+        packet.type == MeshPacketType.presencePing) {
       await _handleIncomingPresence(self, packet, directSocketIp);
       return;
     }
@@ -3227,13 +3408,53 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     if (packet.type == MeshPacketType.groupMsg) {
+      _clearTypingForSender(packet.senderId, groupId: packet.groupId);
       await _handleIncomingGroupMessage(self, packet);
       return;
     }
 
     if (packet.type == MeshPacketType.ack) {
+      final ackId = packet.ackForPacketId;
+      _pendingAckTimers.remove(ackId)?.cancel();
+      _pendingAckTracks.remove(ackId);
+      final senderNorm = packet.senderId.trim().toLowerCase();
+      _completeRouteWaiters(senderNorm);
+
+      if (ackId.startsWith('ping_')) {
+        final trace = packet.effectivePathTrace
+            .where(
+              (e) =>
+                  e.toLowerCase() != self.username.toLowerCase() &&
+                  e.toLowerCase() != senderNorm,
+            )
+            .toList();
+        final hops = packet.hopsTraversed.clamp(1, MeshRouter.maxSupportedHops);
+        final via = hops > 1
+            ? (trace.isNotEmpty
+                ? trace.join(' → ')
+                : (packet.visitedNodes.length > 1
+                    ? packet.visitedNodes.last
+                    : null))
+            : null;
+        await _upsertPeerReachability(
+          username: senderNorm,
+          displayName: packet.senderName.isNotEmpty ? packet.senderName : senderNorm,
+          publicKey: packet.senderPublicKey,
+          signingPublicKeyBase64: packet.senderSigningKey,
+          avatarBase64: packet.senderAvatarBase64,
+          reachability: hops > 1
+              ? PeerReachability.meshRelay
+              : PeerReachability.directWifi,
+          hopCount: hops,
+          viaPeerName: via,
+          wifiIp: hops <= 1 ? directSocketIp : null,
+          notifyUi: true,
+        );
+        return;
+      }
+
       await db.updateMessageDelivery(
-        messageId: packet.ackForPacketId,
+        messageId: ackId,
         status: DeliveryStatus.delivered,
         hopCount: packet.hopsTraversed,
         viaPath: packet.visitedNodes.join(' -> '),
@@ -3413,6 +3634,7 @@ class WifiMeshEngine extends ChangeNotifier {
         packet.type == MeshPacketType.image ||
         packet.type == MeshPacketType.voiceNote ||
         packet.type == MeshPacketType.pollCreate) {
+      _clearTypingForSender(packet.senderId, groupId: packet.groupId);
       _removedFriendIds.remove(packet.senderId);
       var msgKind = MessageKind.text;
       if (packet.type == MeshPacketType.image) {
@@ -3676,6 +3898,461 @@ class WifiMeshEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _completeRouteWaiters(String peerId, [bool found = true]) {
+    final norm = peerId.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    _probeOfflineTimers.remove(norm)?.cancel();
+    final waiters = _pendingRouteDiscoveries.remove(norm);
+    if (waiters != null) {
+      for (final c in waiters) {
+        if (!c.isCompleted) c.complete(found);
+      }
+    }
+  }
+
+  Future<bool> discoverRouteToPeer(
+    String targetPeerId, {
+    Duration timeout = const Duration(seconds: 4),
+    bool force = false,
+  }) async {
+    final self = _account;
+    final norm = targetPeerId.trim().toLowerCase();
+    if (self == null || norm.isEmpty || norm == self.username.toLowerCase()) {
+      return false;
+    }
+
+    final hasNeighbors =
+        _activeSockets.isNotEmpty || _bleService.hasOpenBleOnlyLink;
+    if (!hasNeighbors) {
+      return _router.getRoute(norm) != null;
+    }
+
+    final completer = Completer<bool>();
+    _pendingRouteDiscoveries
+        .putIfAbsent(norm, () => <Completer<bool>>[])
+        .add(completer);
+
+    if (_router.shouldBroadcastRouteReq(norm, force: force)) {
+      final req = await _signPacket(
+        self,
+        _router.buildRouteReqPacket(
+          localUsername: self.username,
+          localDisplayName: self.displayName,
+          localPublicKey: self.publicKeyBase64,
+          localAvatarBase64: self.avatarBase64,
+          targetPeerId: norm,
+          localIp: _localIp,
+          hopLimit: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
+        ),
+      );
+      final bytes = req.toJsonBytes();
+      for (final linkId in _activeSockets.keys.toList()) {
+        _sendFrame(linkId, bytes);
+      }
+      if (_bleService.hasOpenBleOnlyLink) {
+        unawaited(
+          _bleService.broadcastRawFrameToBleOnlyPeers({
+            't': 'mesh_pkt',
+            'pkt': req.toJson(),
+          }),
+        );
+      }
+      _appendEvent(
+        'ROUTE_REQ broadcast for @$norm (max ${_settings.hopLimit} hops)',
+      );
+    }
+
+    try {
+      return await completer.future.timeout(timeout, onTimeout: () {
+        _pendingRouteDiscoveries[norm]?.remove(completer);
+        return _router.getRoute(norm) != null;
+      });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> probePeerReachability(
+    String targetPeerId, {
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final self = _account;
+    final norm = targetPeerId.trim().toLowerCase();
+    if (self == null || norm.isEmpty || norm == self.username.toLowerCase()) {
+      return false;
+    }
+
+    // Cancel any older offline timer for this peer
+    _probeOfflineTimers.remove(norm)?.cancel();
+
+    // Send targeted PING_CHECK if a route already exists
+    final existingLinks = _router
+        .resolveOutboundLinks(targetPeerId: norm)
+        .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+        .toList();
+    if (existingLinks.isNotEmpty) {
+      final ping = await _signPacket(
+        self,
+        MeshPacket(
+          packetId: 'ping_${const Uuid().v4()}',
+          type: MeshPacketType.pingCheck,
+          senderId: self.username,
+          senderName: self.displayName,
+          senderPublicKey: self.publicKeyBase64,
+          senderAvatarBase64: self.avatarBase64,
+          receiverId: norm,
+          hopCount: 0,
+          maxHops: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
+          visitedNodes: [self.username],
+          pathTrace: [self.displayName],
+          senderIp: _localIp,
+        ),
+      );
+      _router.markPacketSeenLocally(ping.packetId);
+      final bytes = ping.toJsonBytes();
+      for (final l in existingLinks) {
+        _sendFrame(l, bytes);
+      }
+    }
+
+    // Also broadcast a fresh ROUTE_REQ if route is missing, multi-hop, or stale (>5s)
+    final staleOrMultiHop =
+        _router.isRouteStaleOrMissing(norm, maxAgeMs: 5000) ||
+            (_router.getRoute(norm)?.hopCount ?? 0) > 1;
+    final found = await discoverRouteToPeer(
+      norm,
+      timeout: timeout,
+      force: staleOrMultiHop,
+    );
+
+    if (!found) {
+      final lastSeen = _peerLastSeen[norm];
+      final freshHeartbeat = lastSeen != null &&
+          DateTime.now().difference(lastSeen).inSeconds <= 4;
+      if (!freshHeartbeat) {
+        await _markPeerOffline(
+          norm,
+          reason: 'Multi-hop reachability probe timed out (4s)',
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _handleIncomingRouteReq(
+    LocalAccount self,
+    MeshPacket packet,
+    String fromLinkId,
+  ) async {
+    final meta = _decodeMetadata(packet.metadataJson);
+    final normSelf = self.username.toLowerCase();
+    final targetId =
+        ((meta['targetId'] as String?) ?? packet.receiverId).trim().toLowerCase();
+    final originId =
+        ((meta['originId'] as String?) ?? packet.senderId).trim().toLowerCase();
+    if (originId.isEmpty || originId == normSelf) return;
+
+    final reverseQueue = packet.visitedNodes
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
+    List<String> forwardTrace;
+    String repTargetName = self.displayName;
+    String repTargetPubKey = self.publicKeyBase64;
+    String repTargetAvatar = self.avatarBase64;
+    String? repTargetIp = _localIp;
+
+    if (targetId == normSelf) {
+      forwardTrace = [
+        ...packet.effectivePathTrace,
+        self.displayName,
+      ];
+    } else {
+      final cached = _router.getRoute(targetId);
+      if (cached == null) return;
+      forwardTrace = [
+        ...packet.effectivePathTrace,
+        if (cached.pathTrace.isNotEmpty) ...cached.pathTrace else cached.displayName,
+      ];
+      repTargetName = cached.displayName;
+      repTargetPubKey = cached.publicKeyBase64;
+      repTargetAvatar = cached.avatarBase64;
+      repTargetIp = cached.ipAddress;
+    }
+
+    final nextReverse =
+        reverseQueue.isNotEmpty ? reverseQueue.last : originId;
+    final reply = await _signPacket(
+      self,
+      MeshPacket(
+        type: MeshPacketType.routeRep,
+        senderId: targetId == normSelf ? self.username : targetId,
+        senderName: repTargetName,
+        senderPublicKey: repTargetPubKey,
+        senderAvatarBase64: repTargetAvatar,
+        receiverId: originId,
+        hopCount: 0,
+        maxHops: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
+        visitedNodes: [self.username],
+        pathTrace: [self.displayName],
+        senderIp: repTargetIp,
+        metadataJson: jsonEncode({
+          'originId': originId,
+          'targetId': targetId,
+          'targetName': repTargetName,
+          'targetPublicKey': repTargetPubKey,
+          'targetAvatarBase64': repTargetAvatar,
+          'targetIp': repTargetIp,
+          'forwardTrace': forwardTrace,
+          'reverseQueue': reverseQueue,
+        }),
+      ),
+    );
+    _router.markPacketSeenLocally(reply.packetId);
+    final bytes = reply.toJsonBytes();
+    var sent = false;
+    if (fromLinkId.isNotEmpty &&
+        !fromLinkId.startsWith('ble:') &&
+        _sendFrame(fromLinkId, bytes)) {
+      sent = true;
+    } else {
+      for (final l in _router.resolveOutboundLinks(targetPeerId: nextReverse)) {
+        if (_sendFrame(l, bytes)) sent = true;
+      }
+    }
+    if (!sent && _bleService.hasOpenBleOnlyLink) {
+      unawaited(
+        _bleService.broadcastRawFrameToBleOnlyPeers({
+          't': 'mesh_pkt',
+          'pkt': reply.toJson(),
+        }),
+      );
+    }
+  }
+
+  Future<void> _handleIncomingRouteRep(
+    LocalAccount self,
+    MeshPacket packet,
+  ) async {
+    final meta = _decodeMetadata(packet.metadataJson);
+    final targetId =
+        ((meta['targetId'] as String?) ?? packet.senderId).trim().toLowerCase();
+    if (targetId.isEmpty || targetId == self.username.toLowerCase()) return;
+
+    final route = _router.getRoute(targetId);
+    final hops = route?.hopCount ?? packet.hopsTraversed;
+    final viaSummary =
+        route?.formatPathSummary(localUsername: self.username) ??
+            (packet.visitedNodes.length > 1 ? packet.visitedNodes.last : null);
+    _recordPeerHeartbeat(targetId);
+    await _upsertPeerReachability(
+      username: targetId,
+      displayName: route?.displayName ??
+          (packet.senderName.isNotEmpty ? packet.senderName : targetId),
+      publicKey: route?.publicKeyBase64 ?? packet.senderPublicKey,
+      avatarBase64: route?.avatarBase64 ?? packet.senderAvatarBase64,
+      reachability:
+          hops > 1 ? PeerReachability.meshRelay : PeerReachability.directWifi,
+      hopCount: hops,
+      viaPeerName: hops > 1 ? viaSummary : null,
+      wifiIp: route?.ipAddress,
+      notifyUi: true,
+    );
+    _completeRouteWaiters(targetId);
+    _appendEvent(
+      'ROUTE_REP cached: @$targetId in $hops hop${hops == 1 ? '' : 's'}${viaSummary != null ? ' via $viaSummary' : ''}',
+    );
+    await _flushPendingOutbox();
+    await _flushPendingRelayQueue();
+    notifyListeners();
+  }
+
+  Future<void> _handleIncomingRouteErr(
+    LocalAccount self,
+    MeshPacket packet,
+  ) async {
+    final meta = _decodeMetadata(packet.metadataJson);
+    final brokenTarget =
+        (meta['targetId'] as String? ?? '').trim().toLowerCase();
+    final brokenNextHop =
+        (meta['brokenNextHop'] as String? ?? '').trim().toLowerCase();
+    if (brokenTarget.isEmpty) return;
+
+    final res = _router.invalidateRoute(
+      destinationPeerId: brokenTarget,
+      brokenNextHopPeerId: brokenNextHop.isNotEmpty ? brokenNextHop : null,
+    );
+    _appendEvent(
+      res.promotedBackup != null
+          ? 'ROUTE_ERR: switched @$brokenTarget to backup route (${res.promotedBackup!.hopCount} hops)'
+          : 'ROUTE_ERR: route to @$brokenTarget lost — rediscovering...',
+    );
+    if (res.promotedBackup != null) {
+      await _syncRoutesToDb(_router.allRoutes);
+      await _flushPendingOutbox();
+      await _flushPendingRelayQueue();
+    } else {
+      final recovered = await discoverRouteToPeer(
+        brokenTarget,
+        timeout: const Duration(seconds: 4),
+        force: true,
+      );
+      if (!recovered) {
+        await _markPeerOffline(
+          brokenTarget,
+          reason: 'ROUTE_ERR confirmed path unavailable',
+        );
+      }
+    }
+  }
+
+  Future<void> _handleIncomingPingCheck(
+    LocalAccount self,
+    MeshPacket packet,
+    String fromLinkId,
+  ) async {
+    final senderNorm = packet.senderId.trim().toLowerCase();
+    if (senderNorm.isEmpty || senderNorm == self.username.toLowerCase()) return;
+    _sendAck(self, packet, fromLinkId);
+  }
+
+  Future<void> _sendRouteErrUpstream(
+    LocalAccount self, {
+    required String fromLinkId,
+    required String targetPeerId,
+    required String originPeerId,
+    String? brokenNextHop,
+  }) async {
+    final normOrigin = originPeerId.trim().toLowerCase();
+    if (normOrigin.isEmpty || normOrigin == self.username.toLowerCase()) return;
+    final errPkt = await _signPacket(
+      self,
+      MeshPacket(
+        type: MeshPacketType.routeErr,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        receiverId: normOrigin,
+        hopCount: 0,
+        maxHops: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
+        visitedNodes: [self.username],
+        metadataJson: jsonEncode({
+          'targetId': targetPeerId.trim().toLowerCase(),
+          if (brokenNextHop != null) 'brokenNextHop': brokenNextHop,
+          'reportedBy': self.username,
+        }),
+      ),
+    );
+    _router.markPacketSeenLocally(errPkt.packetId);
+    final bytes = errPkt.toJsonBytes();
+    if (fromLinkId.isNotEmpty &&
+        !fromLinkId.startsWith('ble:') &&
+        _sendFrame(fromLinkId, bytes)) {
+      return;
+    }
+    for (final l in _router.resolveOutboundLinks(targetPeerId: normOrigin)) {
+      _sendFrame(l, bytes);
+    }
+  }
+
+  void _scheduleMultiHopAckWatch(
+    MeshPacket packet,
+    String nextHopLinkId, {
+    int attempts = 0,
+  }) {
+    if (packet.packetId.isEmpty ||
+        packet.type == MeshPacketType.ack ||
+        packet.type == MeshPacketType.typing) {
+      return;
+    }
+    final target = packet.receiverId.trim().toLowerCase();
+    if (target.isEmpty || target == MeshPacket.broadcastTarget) return;
+    final route = _router.getRoute(target);
+    if (route == null || (route.isDirect && attempts == 0)) {
+      // Watch direct routes too only on retry; always watch multi-hop routes (>1 hop)
+      if (route == null || route.hopCount <= 1) return;
+    }
+    final track = _PendingAckTrack(
+      packetId: packet.packetId,
+      targetPeerId: target,
+      nextHopLinkId: nextHopLinkId,
+      nextHopPeerId: route.effectiveNextHopPeerId,
+      packet: packet,
+      attempts: attempts,
+    );
+    _pendingAckTracks[packet.packetId] = track;
+    _pendingAckTimers.remove(packet.packetId)?.cancel();
+    _pendingAckTimers[packet.packetId] = Timer(
+      const Duration(seconds: 3),
+      () => unawaited(_handleAckTimeoutOrBrokenLink(track)),
+    );
+  }
+
+  Future<void> _handleAckTimeoutOrBrokenLink(_PendingAckTrack track) async {
+    _pendingAckTimers.remove(track.packetId);
+    final active = _pendingAckTracks.remove(track.packetId);
+    if (active == null) return;
+
+    final invalidation = _router.invalidateRoute(
+      destinationPeerId: track.targetPeerId,
+      brokenNextHopPeerId: track.nextHopPeerId,
+      brokenLinkId: track.nextHopLinkId,
+    );
+    _appendEvent(
+      invalidation.promotedBackup != null
+          ? 'Self-healing reroute for @${track.targetPeerId} -> backup hop ${invalidation.promotedBackup!.effectiveNextHopPeerId}'
+          : 'No 3s ACK from @${track.targetPeerId} via ${track.nextHopPeerId} — probing backup path...',
+    );
+
+    if (invalidation.promotedBackup != null && track.attempts < 2) {
+      final backupLink = invalidation.promotedBackup!.nextHopLinkId;
+      if (_sendFrame(backupLink, track.packet.toJsonBytes())) {
+        _scheduleMultiHopAckWatch(
+          track.packet,
+          backupLink,
+          attempts: track.attempts + 1,
+        );
+        return;
+      }
+    }
+
+    if (track.attempts < 2) {
+      final discovered = await discoverRouteToPeer(
+        track.targetPeerId,
+        timeout: const Duration(seconds: 3),
+        force: true,
+      );
+      if (discovered) {
+        final newLinks = _router
+            .resolveOutboundLinks(targetPeerId: track.targetPeerId)
+            .where(
+              (l) => _activeSockets[l] != null && !_activeSockets[l]!.closed,
+            )
+            .toList();
+        if (newLinks.isNotEmpty &&
+            _sendFrame(newLinks.first, track.packet.toJsonBytes())) {
+          _scheduleMultiHopAckWatch(
+            track.packet,
+            newLinks.first,
+            attempts: track.attempts + 1,
+          );
+          return;
+        }
+      }
+    }
+
+    await _markPeerOffline(
+      track.targetPeerId,
+      reason: 'Multi-hop route timed out without ACK',
+    );
+    await _enqueuePendingRelayPacket(
+      track.packet,
+      targetPeerId: track.targetPeerId,
+    );
+  }
+
   Future<void> _handleIncomingPresence(
     LocalAccount self,
     MeshPacket packet,
@@ -3687,14 +4364,23 @@ class WifiMeshEngine extends ChangeNotifier {
       _peerElectionIds[sender] = packet.senderDeviceId;
     }
 
-    final hops = packet.hopsTraversed;
-    final viaName =
-        packet.visitedNodes.length > 1 ? packet.visitedNodes.last : null;
+    final hops = packet.hopsTraversed.clamp(1, MeshRouter.maxSupportedHops);
+    final traceNames = packet.effectivePathTrace
+        .where(
+          (e) =>
+              e.toLowerCase() != self.username.toLowerCase() &&
+              e.toLowerCase() != sender,
+        )
+        .toList();
+    final viaName = traceNames.isNotEmpty
+        ? traceNames.join(' → ')
+        : (packet.visitedNodes.length > 1 ? packet.visitedNodes.last : null);
     final directIp =
         hops <= 1 && directSocketIp != null && _isValidIpv4(directSocketIp)
             ? directSocketIp
             : null;
     _recordPeerHeartbeat(sender, wifiIp: directIp);
+    _completeRouteWaiters(sender);
     _mergeDiscoveredPeer(
       username: sender,
       displayName: packet.senderName.isNotEmpty ? packet.senderName : sender,
@@ -3736,13 +4422,22 @@ class WifiMeshEngine extends ChangeNotifier {
       final remoteId = adv.peerId.trim().toLowerCase();
       if (remoteId.isEmpty || remoteId == self.username) continue;
       final totalHops = adv.hopsAway + hops;
-      if (totalHops > _settings.hopLimit) continue;
+      if (totalHops > _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops)) {
+        continue;
+      }
       _recordPeerHeartbeat(remoteId);
+      _completeRouteWaiters(remoteId);
       final prevRemote = await db.getPeer(self.username, remoteId);
       final hasDirectRoute =
           prevRemote?.reachability == PeerReachability.directWifi &&
               _hasWifiRouteForPeer(remoteId);
       if (hasDirectRoute) continue;
+
+      final senderLabel =
+          packet.senderName.isNotEmpty ? packet.senderName : sender;
+      final advTrace = adv.pathTrace.isNotEmpty
+          ? '$senderLabel → ${adv.pathTrace.join(' → ')}'
+          : senderLabel;
 
       final wrote = await _upsertPeerReachability(
         username: remoteId,
@@ -3752,7 +4447,7 @@ class WifiMeshEngine extends ChangeNotifier {
         avatarBase64: adv.avatarBase64,
         reachability: PeerReachability.meshRelay,
         hopCount: totalHops,
-        viaPeerName: packet.senderName.isNotEmpty ? packet.senderName : sender,
+        viaPeerName: advTrace,
         wifiIp: prevRemote?.effectiveWifiIp,
         bleDeviceId: prevRemote?.effectiveBleDeviceId,
         markAsFriend: prevRemote?.isFriend ?? false,
@@ -3952,6 +4647,7 @@ class WifiMeshEngine extends ChangeNotifier {
     String? directSocketIp,
   ) async {
     _removedFriendIds.remove(packet.senderId);
+    _clearTypingForSender(packet.senderId, groupId: packet.groupId);
     final msgId = packet.packetId;
     final convKey = packet.groupId.isNotEmpty
         ? 'group:${packet.groupId}'
@@ -4870,14 +5566,14 @@ class WifiMeshEngine extends ChangeNotifier {
         lastIpAddress: wifiIp,
         deviceAddress: peer?.deviceAddress,
         lastMessagePreview: _previewForKind(kind, displayContent),
-        lastSeenMs: now,
+        lastSeenMs: (peer?.isActiveOnline == true) ? now : (peer?.lastSeenMs ?? 0),
         isMuted: peer?.isMuted ?? false,
       ),
     );
     onMessagesUpdated?.call(targetPeerId);
     onPeersUpdated?.call();
 
-    // Ensure a live TCP link exists to locked Wi-Fi IP before sending
+    // Ensure a live TCP link exists to locked Wi-Fi IP or discover a multi-hop route
     var links = _router
         .resolveOutboundLinks(targetPeerId: targetPeerId)
         .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
@@ -4895,6 +5591,23 @@ class WifiMeshEngine extends ChangeNotifier {
           .resolveOutboundLinks(targetPeerId: targetPeerId)
           .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
           .toList();
+    }
+
+    if (links.isEmpty && (_activeSockets.isNotEmpty || _bleService.hasOpenBleOnlyLink)) {
+      final discovered = await discoverRouteToPeer(
+        targetPeerId,
+        timeout: const Duration(milliseconds: 1400),
+      );
+      if (discovered) {
+        route = _router.getRoute(targetPeerId);
+        if (targetPubKey.isEmpty) {
+          targetPubKey = route?.publicKeyBase64 ?? '';
+        }
+        links = _router
+            .resolveOutboundLinks(targetPeerId: targetPeerId)
+            .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+            .toList();
+      }
     }
 
     final pktType = _packetTypeForMessageKind(kind);
@@ -5091,11 +5804,16 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     }
     if (anySent) {
+      final routeSummary =
+          routeViaSummaryForPeer(targetPeerId) ?? viaPath;
+      if (links.isNotEmpty) {
+        _scheduleMultiHopAckWatch(packet, links.first);
+      }
       await db.updateMessageDelivery(
         messageId: messageId,
         status: DeliveryStatus.sent,
         hopCount: hopCount,
-        viaPath: viaPath,
+        viaPath: routeSummary,
       );
       onMessagesUpdated?.call(targetPeerId);
     }
@@ -5764,6 +6482,9 @@ class WifiMeshEngine extends ChangeNotifier {
         'pkt': pkt.toJson(),
       });
       sent = true;
+    }
+    if (!sent && type != MeshPacketType.typing) {
+      unawaited(discoverRouteToPeer(targetPeer));
     }
     if (!sent && allowRelayQueue) {
       await _enqueuePendingRelayPacket(pkt, targetPeerId: targetPeer);
@@ -6471,7 +7192,10 @@ class WifiMeshEngine extends ChangeNotifier {
               ? PeerReachability.directWifi
               : PeerReachability.meshRelay,
           hopCount: route.hopCount,
-          viaPeerName: route.viaNodeName,
+          viaPeerName: route.isDirect
+              ? null
+              : (route.formatPathSummary(localUsername: self.username) ??
+                  route.viaNodeName),
           wifiIp: resolvedWifi,
           bleDeviceId: prev?.effectiveBleDeviceId,
           lastIpAddress: resolvedWifi,
@@ -6819,7 +7543,7 @@ class WifiMeshEngine extends ChangeNotifier {
         senderAvatarBase64: self.avatarBase64,
         receiverId: MeshPacket.broadcastTarget,
         hopCount: 0,
-        maxHops: 5,
+        maxHops: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
         visitedNodes: [self.username],
         senderIp: _localIp,
         timestamp: now,
@@ -6887,7 +7611,7 @@ class WifiMeshEngine extends ChangeNotifier {
         senderPublicKey: self.publicKeyBase64,
         receiverId: MeshPacket.broadcastTarget,
         hopCount: 0,
-        maxHops: 5,
+        maxHops: _settings.hopLimit.clamp(1, MeshRouter.maxSupportedHops),
         visitedNodes: [self.username],
         senderIp: _localIp,
       ),
