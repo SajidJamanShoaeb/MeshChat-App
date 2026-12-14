@@ -537,6 +537,29 @@ class MainActivity : FlutterFragmentActivity() {
                             mainHandler.post { result.success(res) }
                         }.start()
                     }
+                    "getOfflineInstallerInfo" -> {
+                        Thread {
+                            val res = getOfflineInstallerInfo()
+                            mainHandler.post { result.success(res) }
+                        }.start()
+                    }
+                    "shareAppViaBluetooth" -> {
+                        Thread {
+                            val res = shareOfflineApk(preferBluetooth = true)
+                            mainHandler.post { result.success(res) }
+                        }.start()
+                    }
+                    "openWifiHotspotSettings" -> {
+                        result.success(openWifiHotspotSettings())
+                    }
+                    "startLocalOnlyHotspot" -> {
+                        startLocalOnlyHotspotForShare(result)
+                    }
+                    "stopLocalOnlyHotspot" -> {
+                        runCatching { hotspotReservation?.close() }
+                        hotspotReservation = null
+                        result.success(true)
+                    }
                     "getVideoThumbnail" -> {
                         val path = call.argument<String>("path").orEmpty()
                         Thread {
@@ -1820,7 +1843,91 @@ class MainActivity : FlutterFragmentActivity() {
         result.success(hasNotificationPermission())
     }
 
-    private fun shareOfflineApk(): Map<String, Any> {
+    private fun getOfflineInstallerInfo(): Map<String, Any> {
+        return try {
+            val sourceApk = File(applicationInfo.sourceDir)
+            if (!sourceApk.exists() || !sourceApk.isFile) {
+                return mapOf("ok" to false, "error" to "Installed APK path not accessible.")
+            }
+            val pkgInfo = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+            val ver = pkgInfo?.versionName?.replace(Regex("[^a-zA-Z0-9._-]"), "_") ?: "offline"
+            var readableFile = sourceApk
+            if (!sourceApk.canRead()) {
+                val shareDir = File(cacheDir, "share").apply { mkdirs() }
+                val destApk = File(shareDir, "MeshChat-$ver.apk")
+                if (!destApk.exists() || destApk.length() != sourceApk.length()) {
+                    sourceApk.inputStream().use { input ->
+                        destApk.outputStream().use { output ->
+                            input.copyTo(output, 32 * 1024)
+                        }
+                    }
+                }
+                readableFile = destApk
+            }
+            mapOf(
+                "ok" to true,
+                "sourcePath" to readableFile.absolutePath,
+                "fileName" to "MeshChat.apk",
+                "versionName" to (pkgInfo?.versionName ?: "1.0.0"),
+                "sizeBytes" to readableFile.length()
+            )
+        } catch (t: Throwable) {
+            mapOf("ok" to false, "error" to (t.message ?: "Failed to locate APK"))
+        }
+    }
+
+    private fun openWifiHotspotSettings(): Boolean {
+        val candidates = listOf(
+            Intent("android.settings.TETHER_SETTINGS"),
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        )
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val resolved = runCatching { intent.resolveActivity(packageManager) != null }.getOrDefault(false)
+            if (resolved) {
+                val launched = runCatching {
+                    startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (launched) return true
+            }
+        }
+        return false
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocalOnlyHotspotForShare(result: MethodChannel.Result) {
+        val existing = hotspotReservation
+        if (existing != null) {
+            val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                existing.softApConfiguration?.ssid.orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                existing.wifiConfiguration?.SSID.orEmpty()
+            }
+            val pwd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                existing.softApConfiguration?.passphrase.orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                existing.wifiConfiguration?.preSharedKey.orEmpty()
+            }
+            if (ssid.isNotBlank()) {
+                result.success(
+                    mapOf(
+                        "started" to true,
+                        "ssid" to ssid,
+                        "passphrase" to pwd,
+                        "ip" to "192.168.43.1"
+                    )
+                )
+                return
+            }
+        }
+        startLocalOnlyHotspotFallback(result)
+    }
+
+    private fun shareOfflineApk(preferBluetooth: Boolean = false): Map<String, Any> {
         return try {
             val sourceApk = File(applicationInfo.sourceDir)
             if (!sourceApk.exists() || !sourceApk.isFile) {
@@ -1830,9 +1937,11 @@ class MainActivity : FlutterFragmentActivity() {
             val ver = pkgInfo?.versionName?.replace(Regex("[^a-zA-Z0-9._-]"), "_") ?: "offline"
             val shareDir = File(cacheDir, "share").apply { mkdirs() }
             val destApk = File(shareDir, "MeshChat-$ver.apk")
-            sourceApk.inputStream().use { input ->
-                destApk.outputStream().use { output ->
-                    input.copyTo(output, 32 * 1024)
+            if (!destApk.exists() || destApk.length() != sourceApk.length()) {
+                sourceApk.inputStream().use { input ->
+                    destApk.outputStream().use { output ->
+                        input.copyTo(output, 32 * 1024)
+                    }
                 }
             }
             val uri = FileProvider.getUriForFile(
@@ -1850,7 +1959,42 @@ class MainActivity : FlutterFragmentActivity() {
                 )
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val chooser = Intent.createChooser(sendIntent, "Share MeshChat Offline (APK)").apply {
+
+            if (preferBluetooth) {
+                val resolvedHandlers = packageManager.queryIntentActivities(sendIntent, 0)
+                val btMatch = resolvedHandlers.firstOrNull { info ->
+                    val pkg = info.activityInfo.packageName.lowercase()
+                    val cls = info.activityInfo.name.lowercase()
+                    pkg.contains("bluetooth") || cls.contains("bluetooth") || cls.contains("opp")
+                }
+                if (btMatch != null) {
+                    val btIntent = Intent(sendIntent).apply {
+                        setClassName(btMatch.activityInfo.packageName, btMatch.activityInfo.name)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    mainHandler.post {
+                        runCatching { startActivity(btIntent) }.onFailure {
+                            val fallback = Intent.createChooser(sendIntent, "Send MeshChat APK via Bluetooth").apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            runCatching { startActivity(fallback) }
+                        }
+                    }
+                    return mapOf(
+                        "ok" to true,
+                        "path" to destApk.absolutePath,
+                        "sizeBytes" to destApk.length(),
+                        "mode" to "android_bluetooth_direct"
+                    )
+                }
+            }
+
+            val chooserTitle = if (preferBluetooth) {
+                "Send MeshChat APK via Bluetooth"
+            } else {
+                "Share MeshChat Offline (APK)"
+            }
+            val chooser = Intent.createChooser(sendIntent, chooserTitle).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             mainHandler.post {
@@ -1860,7 +2004,7 @@ class MainActivity : FlutterFragmentActivity() {
                 "ok" to true,
                 "path" to destApk.absolutePath,
                 "sizeBytes" to destApk.length(),
-                "mode" to "android_share_sheet"
+                "mode" to (if (preferBluetooth) "android_bluetooth_chooser" else "android_share_sheet")
             )
         } catch (t: Throwable) {
             mapOf("ok" to false, "error" to (t.message ?: "Failed to prepare APK share"))

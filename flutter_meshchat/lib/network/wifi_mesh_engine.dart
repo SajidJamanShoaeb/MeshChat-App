@@ -1270,6 +1270,8 @@ class WifiMeshEngine extends ChangeNotifier {
     return 'wlan0';
   }
 
+  Future<void> startLinuxHotspot() => _startLinuxHotspotWithTelemetry();
+
   Future<void> _startLinuxHotspotWithTelemetry() async {
     if (_hotspotTaskRunning) return;
     _hotspotTaskRunning = true;

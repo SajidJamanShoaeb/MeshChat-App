@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../state/app_controller.dart';
 import '../widgets/about_developer_card.dart';
+import 'share_app_screen.dart';
 
 class HelpAboutScreen extends StatefulWidget {
   final AppController controller;
@@ -64,6 +65,79 @@ class _HelpAboutScreenState extends State<HelpAboutScreen> {
                   AboutDeveloperCard(
                     controller: widget.controller,
                     isBengali: _isBengali,
+                  ),
+                  const SizedBox(height: 12),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: scheme.primary.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Icon(
+                                  Icons.wifi_tethering_rounded,
+                                  color: scheme.primary,
+                                  size: 24,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _isBengali
+                                          ? 'ইন্টারনেট ছাড়াই অ্যাপ পাঠান (SHAREit Mode)'
+                                          : 'Send MeshChat Offline (SHAREit Mode)',
+                                      style: theme.textTheme.titleSmall?.copyWith(
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _isBengali
+                                          ? 'যাদের ফোনে MeshChat নেই তাদেরকে Wi-Fi QR কোড বা ক্লাসিক Bluetooth দিয়ে সরাসরি APK পাঠান।'
+                                          : 'Beam MeshChat via local Wi-Fi Hotspot QR download or Classic Bluetooth to phones without the app.',
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: FilledButton.icon(
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => ShareAppScreen(
+                                      controller: widget.controller,
+                                    ),
+                                  ),
+                                );
+                              },
+                              icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                              label: Text(
+                                _isBengali
+                                    ? 'Share App (SHAREit Mode)'
+                                    : 'Share App (SHAREit Mode)',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 14),
                   Card(
@@ -332,10 +406,10 @@ class _HelpAboutScreenState extends State<HelpAboutScreen> {
             _DiagramNode(Icons.verified_user_rounded, 'Verified বন্ধু'),
           ],
           steps: [
-            'অন্যের ফোনে ইন্টারনেট না থাকলে Settings > Offline App Sharing-এ গিয়ে "Share App Offline (APK)" চাপুন এবং Bluetooth বা Nearby Share-এ সরাসরি ইনস্টলার পাঠান।',
-            'অ্যাপের উপরের QR আইকনে ট্যাপ করে নিজের ভেরিফাইড QR কোড দেখান অথবা বন্ধুর QR স্ক্যান করুন।',
-            'QR কোডে বন্ধুর Ed25519 ও এনক্রিপশন পাবলিক কী যাচাই হয়ে যায়, ফলে ওই বন্ধুর নামের পাশে সবুজ "Verified" ব্যাজ যুক্ত হয় এবং ছদ্মবেশী স্প্যামারদের আলাদা চেনা যায়।',
-            'ডেস্কটপ (Windows/Linux)-এ QR কোড JSON পেস্ট বা সেভ করেও একইভাবে নিরাপদ পেয়ারিং করা যায়।',
+            'যাদের ফোনে MeshChat ইনস্টল নেই ও ইন্টারনেট নেই, তাদেরকে অ্যাপ পাঠাতে "Share App (SHAREit Mode)" চাপুন—হটস্পট চালু করে স্টেপ ২-এর ডাউনলোড QR কোড স্ক্যান করলেই সরাসরি APK ডাউনলোড হবে।',
+            'Wi-Fi না থাকলে একই স্ক্রিনের "Send via Classic Bluetooth" বাটন ব্যবহার করে পুরোনো ফোনেও APK পাঠাতে পারবেন।',
+            'অ্যাপের উপরের QR আইকনে ট্যাপ করে নিজের ভেরিফাইড QR কোড দেখান অথবা বন্ধুর QR স্ক্যান করুন—এতে সবুজ "Verified" ব্যাজ যুক্ত হয়।',
+            'ডেস্কটপ (Windows/Linux) পিসি থেকেও হটস্পট (10.42.0.1:8080) বা QR স্ক্যানের মাধ্যমে অফলাইনে অ্যান্ড্রয়েড ফোনে APK পাঠানো যায়।',
           ],
           tip: 'প্রথমবার অচেনা মানুষের ভিড়ে চ্যাট করার আগে QR স্ক্যান বা ৪-অক্ষরের #XXXX হেক্স ট্যাগ মিলিয়ে পরিচয় নিশ্চিত করুন।',
         ),
@@ -444,10 +518,10 @@ class _HelpAboutScreenState extends State<HelpAboutScreen> {
           _DiagramNode(Icons.verified_user_rounded, 'Verified Peer'),
         ],
         steps: [
-          'To onboard someone without internet or Play Store access, go to Settings > Offline App Sharing and tap "Share App Offline (APK)" to send via Bluetooth or Nearby Share.',
-          'Tap the QR Scanner icon in the top bar (or "QR Add" in Chats) to show your identity QR code or scan a friend’s code face-to-face.',
-          'Scanning verifies their cryptographic public key and marks them with a green "Verified" badge, distinguishing trusted friends from "Unknown / Nearby" crowd peers.',
-          'On Windows or Linux desktops, copy/paste QR identity codes or open the local executable folder from Settings to copy MeshChat to a USB drive.',
+          'To send MeshChat to phones without internet or Play Store, open "Share App (SHAREit Mode)" from Help or Settings—start your Wi-Fi Hotspot and have the receiver scan the Download QR Code with their phone camera to download MeshChat.apk at full Wi-Fi speed.',
+          'Need to reach older phones without Wi-Fi? Tap "Send via Classic Bluetooth" inside Share MeshChat App to push the APK over Bluetooth OBEX.',
+          'Tap the QR Scanner icon in the top bar (or "QR Add" in Chats) to show your identity QR code or scan a friend’s code face-to-face for a green "Verified" badge.',
+          'On Windows or Linux desktops, Share App (SHAREit Mode) can also host a bundled or selected Android APK over your PC hotspot (e.g., 10.42.0.1:8080) with a scannable QR code.',
         ],
         tip: 'Always verify the 4-character #XXXX tag or scan QR codes in person when coordinating sensitive rescue operations in large crowds.',
       ),

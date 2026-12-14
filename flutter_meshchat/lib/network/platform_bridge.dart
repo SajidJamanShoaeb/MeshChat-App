@@ -398,6 +398,191 @@ class PlatformBridge {
     }
   }
 
+  static Future<Map<String, dynamic>> getOfflineInstallerInfo() async {
+    if (Platform.isAndroid) {
+      try {
+        final res = await _serviceChannel
+            .invokeMethod<Map>('getOfflineInstallerInfo')
+            .timeout(const Duration(seconds: 15));
+        return res?.cast<String, dynamic>() ??
+            const {'ok': false, 'error': 'Empty response'};
+      } catch (e) {
+        return {'ok': false, 'error': e.toString()};
+      }
+    }
+
+    // Windows / Linux desktop: prefer bundled/downloaded MeshChat*.apk if present,
+    // otherwise report the running desktop binary cleanly.
+    try {
+      final exeFile = File(Platform.resolvedExecutable);
+      final exeDir = exeFile.parent;
+      final candidateDirs = <Directory>[
+        exeDir,
+        Directory('${exeDir.path}${Platform.pathSeparator}data${Platform.pathSeparator}flutter_assets'),
+        Directory('${exeDir.path}${Platform.pathSeparator}assets'),
+      ];
+      final home = Platform.environment['USERPROFILE'] ??
+          Platform.environment['HOME'] ??
+          '';
+      if (home.isNotEmpty) {
+        candidateDirs.add(Directory('$home${Platform.pathSeparator}Downloads'));
+      }
+
+      File? apkMatch;
+      for (final dir in candidateDirs) {
+        if (!await dir.exists()) continue;
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is File) {
+            final lower = entity.path.toLowerCase();
+            if (lower.endsWith('.apk') &&
+                (lower.contains('meshchat') || lower.endsWith('app-release.apk'))) {
+              apkMatch = entity;
+              break;
+            }
+          }
+        }
+        if (apkMatch != null) break;
+      }
+
+      if (apkMatch != null && await apkMatch.exists()) {
+        return {
+          'ok': true,
+          'sourcePath': apkMatch.path,
+          'fileName': 'MeshChat.apk',
+          'isApk': true,
+          'versionName': '1.0.0',
+          'sizeBytes': await apkMatch.length(),
+        };
+      }
+
+      if (await exeFile.exists()) {
+        final name = exeFile.uri.pathSegments.isNotEmpty
+            ? exeFile.uri.pathSegments.last
+            : (Platform.isWindows ? 'MeshChat.exe' : 'meshchat');
+        return {
+          'ok': true,
+          'sourcePath': exeFile.path,
+          'fileName': name,
+          'isApk': false,
+          'versionName': '1.0.0',
+          'sizeBytes': await exeFile.length(),
+        };
+      }
+      return const {'ok': false, 'error': 'No local installer binary found.'};
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    }
+  }
+
+  static Future<Map<String, dynamic>> shareOfflineAppViaBluetooth({
+    String? desktopFilePath,
+  }) async {
+    if (Platform.isAndroid) {
+      try {
+        final res = await _serviceChannel
+            .invokeMethod<Map>('shareAppViaBluetooth')
+            .timeout(const Duration(seconds: 15));
+        return res?.cast<String, dynamic>() ??
+            const {'ok': false, 'error': 'Empty response from Bluetooth share'};
+      } catch (e) {
+        return {'ok': false, 'error': e.toString()};
+      }
+    }
+
+    if (Platform.isWindows) {
+      try {
+        await Process.start('fsquirt.exe', [], mode: ProcessStartMode.detached);
+        return const {
+          'ok': true,
+          'mode': 'windows_bluetooth_wizard',
+        };
+      } catch (_) {
+        return shareOfflineAppInstaller();
+      }
+    }
+
+    if (Platform.isLinux) {
+      final targetPath = (desktopFilePath != null && desktopFilePath.isNotEmpty)
+          ? desktopFilePath
+          : Platform.resolvedExecutable;
+      for (final bin in const ['bluetooth-sendto', 'blueman-sendto']) {
+        try {
+          final which = await Process.run('which', [bin]);
+          if (which.exitCode == 0) {
+            await Process.start(
+              bin,
+              [targetPath],
+              mode: ProcessStartMode.detached,
+            );
+            return {
+              'ok': true,
+              'mode': 'linux_bluetooth_sendto',
+              'path': targetPath,
+            };
+          }
+        } catch (_) {}
+      }
+      return shareOfflineAppInstaller();
+    }
+
+    return shareOfflineAppInstaller();
+  }
+
+  static Future<bool> openWifiHotspotSettings() async {
+    if (Platform.isAndroid) {
+      try {
+        final ok = await _serviceChannel
+            .invokeMethod<bool>('openWifiHotspotSettings')
+            .timeout(const Duration(seconds: 4));
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (Platform.isWindows) {
+      try {
+        await Process.start(
+          'cmd',
+          ['/c', 'start', 'ms-settings:network-mobilehotspot'],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (Platform.isLinux) {
+      try {
+        await Process.start(
+          'nm-connection-editor',
+          const [],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  static Future<Map<String, dynamic>> startLocalOnlyHotspot() async {
+    if (!Platform.isAndroid) return const {'started': false};
+    try {
+      final res = await _serviceChannel
+          .invokeMethod<Map>('startLocalOnlyHotspot')
+          .timeout(const Duration(seconds: 8));
+      return res?.cast<String, dynamic>() ?? const {'started': false};
+    } catch (_) {
+      return const {'started': false};
+    }
+  }
+
+  static Future<void> stopLocalOnlyHotspot() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_serviceChannel, 'stopLocalOnlyHotspot');
+  }
+
   static Future<Map<String, dynamic>> getBatteryTelemetry() async {
     if (!Platform.isAndroid) {
       return {

@@ -12,6 +12,7 @@ import '../widgets/identity_badge.dart';
 import '../widgets/network_health_card.dart';
 import '../widgets/user_avatar.dart';
 import 'help_about_screen.dart';
+import 'share_app_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AppController controller;
@@ -943,27 +944,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 6),
                 Text(
                   Platform.isAndroid
-                      ? 'Extract the installed MeshChat APK and share it directly over Bluetooth, Nearby Share, or Wi-Fi without internet.'
-                      : 'Open the local MeshChat executable directory so you can copy the installer to a USB drive or transfer it offline.',
+                      ? 'Send MeshChat to phones without the app using a built-in Wi-Fi QR Web Server (SHAREit Mode) or Classic Bluetooth — zero internet required.'
+                      : 'Host the MeshChat APK/installer over your PC Wi-Fi Hotspot QR server (SHAREit Mode) or push via Classic Bluetooth / USB.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
                 const SizedBox(height: 12),
-                FilledButton.tonalIcon(
-                  onPressed: _sharingApk ? null : _handleShareOfflineApp,
-                  icon: _sharingApk
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.share_rounded),
-                  label: Text(
-                    Platform.isAndroid
-                        ? 'Share App Offline (APK)'
-                        : 'Share App Offline (Open Binary Folder)',
-                  ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => ShareAppScreen(controller: ctrl),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.qr_code_2_rounded),
+                      label: const Text('Share App (SHAREit Mode)'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _sharingApk ? null : _handleShareOfflineApp,
+                      icon: _sharingApk
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.share_rounded),
+                      label: Text(
+                        Platform.isAndroid
+                            ? 'Quick APK Share'
+                            : 'Open Binary Folder',
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),

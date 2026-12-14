@@ -24,8 +24,7 @@ jobs:
         run: |
           cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
           mkdir -p /tmp/meshchat_kt
-          cp android/app/src/main/kotlin/com/meshchat/app/MainActivity.kt /tmp/meshchat_kt/ || true
-          cp android/app/src/main/kotlin/com/meshchat/app/MeshRelayService.kt /tmp/meshchat_kt/ || true
+          cp -r android/app/src/main/kotlin/com/meshchat/app/. /tmp/meshchat_kt/ || true
           mkdir -p /tmp/meshchat_xml
           cp -r android/app/src/main/res/xml/. /tmp/meshchat_xml/ || true
           rm -rf android
@@ -33,8 +32,7 @@ jobs:
           rm -rf android/app/src/main/kotlin/com/example
           cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           mkdir -p android/app/src/main/kotlin/com/meshchat/app
-          cp /tmp/meshchat_kt/MainActivity.kt android/app/src/main/kotlin/com/meshchat/app/MainActivity.kt || true
-          cp /tmp/meshchat_kt/MeshRelayService.kt android/app/src/main/kotlin/com/meshchat/app/MeshRelayService.kt || true
+          cp -r /tmp/meshchat_kt/. android/app/src/main/kotlin/com/meshchat/app/ || true
           mkdir -p android/app/src/main/res/xml
           cp -r /tmp/meshchat_xml/. android/app/src/main/res/xml/ || true
           sed -i 's/com\.example\.meshchat/com.meshchat.app/g' android/app/build.gradle.kts
@@ -47,6 +45,11 @@ jobs:
           cat << 'EOF' >> android/app/build.gradle.kts
 
           android {
+              compileOptions {
+                  isCoreLibraryDesugaringEnabled = true
+                  sourceCompatibility = JavaVersion.VERSION_11
+                  targetCompatibility = JavaVersion.VERSION_11
+              }
               lint {
                   checkReleaseBuilds = false
                   abortOnError = false
@@ -54,6 +57,7 @@ jobs:
           }
 
           dependencies {
+              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
               implementation("androidx.core:core-ktx:1.15.0")
               implementation("com.google.android.gms:play-services-location:21.3.0")
           }
