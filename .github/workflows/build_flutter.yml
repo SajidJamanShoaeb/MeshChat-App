@@ -36,6 +36,8 @@ jobs:
           mkdir -p android/app/src/main/res/xml
           cp -r /tmp/meshchat_xml/. android/app/src/main/res/xml/ || true
           sed -i 's/com\.example\.meshchat/com.meshchat.app/g' android/app/build.gradle.kts
+          sed -i 's/JavaVersion\.VERSION_11/JavaVersion.VERSION_17/g' android/app/build.gradle.kts
+          sed -i 's/JVM_11/JVM_17/g' android/app/build.gradle.kts
           echo "android.newDsl=false" >> android/gradle.properties
           echo "android.builtInKotlin=false" >> android/gradle.properties
           echo "flutter.compileSdkVersion=36" >> android/gradle.properties
@@ -47,8 +49,11 @@ jobs:
           android {
               compileOptions {
                   isCoreLibraryDesugaringEnabled = true
-                  sourceCompatibility = JavaVersion.VERSION_11
-                  targetCompatibility = JavaVersion.VERSION_11
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = JavaVersion.VERSION_17.toString()
               }
               lint {
                   checkReleaseBuilds = false
@@ -77,6 +82,34 @@ jobs:
                       try {
                           val method = ext.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType)
                           method.invoke(ext, 36)
+                      } catch (e: Exception) {}
+                      try {
+                          val compileOpts = ext.javaClass.getMethod("getCompileOptions").invoke(ext)
+                          compileOpts.javaClass.getMethod("setSourceCompatibility", JavaVersion::class.java)
+                              .invoke(compileOpts, JavaVersion.VERSION_17)
+                          compileOpts.javaClass.getMethod("setTargetCompatibility", JavaVersion::class.java)
+                              .invoke(compileOpts, JavaVersion.VERSION_17)
+                      } catch (e: Exception) {}
+                  }
+              }
+              tasks.withType(org.gradle.api.tasks.compile.JavaCompile::class.java).configureEach {
+                  sourceCompatibility = JavaVersion.VERSION_17.toString()
+                  targetCompatibility = JavaVersion.VERSION_17.toString()
+              }
+              tasks.configureEach {
+                  if (name.contains("Kotlin", ignoreCase = true)) {
+                      try {
+                          val ko = javaClass.getMethod("getKotlinOptions").invoke(this)
+                          ko.javaClass.getMethod("setJvmTarget", String::class.java).invoke(ko, "17")
+                      } catch (e: Exception) {}
+                      try {
+                          val co = javaClass.getMethod("getCompilerOptions").invoke(this)
+                          val jtProp = co.javaClass.getMethod("getJvmTarget").invoke(co)
+                          val jvmTargetCls = jtProp.javaClass.classLoader
+                              .loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
+                          val jvm17 = jvmTargetCls.getMethod("fromTarget", String::class.java)
+                              .invoke(null, "17")
+                          jtProp.javaClass.getMethod("set", Any::class.java).invoke(jtProp, jvm17)
                       } catch (e: Exception) {}
                   }
               }
@@ -130,7 +163,7 @@ jobs:
       - name: Install Linux GTK build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev libsqlite3-dev libasound2-dev libayatana-appindicator3-dev libglib2.0-dev libdbus-1-dev bluez libbluetooth-dev
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev libsqlite3-dev libasound2-dev libayatana-appindicator3-dev libglib2.0-dev libdbus-1-dev bluez libbluetooth-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'

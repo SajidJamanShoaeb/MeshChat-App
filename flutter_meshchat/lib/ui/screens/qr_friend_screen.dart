@@ -10,7 +10,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-import 'package:zxing2/qrcode.dart';
+import 'package:zxing2/qrcode.dart' as zxing;
 
 import '../../models/mesh_models.dart';
 import '../../services/permission_service.dart';
@@ -132,18 +132,22 @@ String? _decodeQrFromImageBytesIsolate(Uint8List bytes) {
     }
   }
 
-  final source = RGBLuminanceSource(w, h, pixels);
-  final reader = QRCodeReader();
+  final source = zxing.RGBLuminanceSource(w, h, pixels);
+  final reader = zxing.QRCodeReader();
 
   try {
-    final result = reader.decode(BinaryBitmap(HybridBinarizer(source)));
+    final result = reader.decode(
+      zxing.BinaryBitmap(zxing.HybridBinarizer(source)),
+    );
     if (result.text.trim().isNotEmpty) {
       return result.text.trim();
     }
   } catch (_) {}
 
   try {
-    final result = reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)));
+    final result = reader.decode(
+      zxing.BinaryBitmap(zxing.GlobalHistogramBinarizer(source)),
+    );
     if (result.text.trim().isNotEmpty) {
       return result.text.trim();
     }
@@ -195,7 +199,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
         detectionSpeed: DetectionSpeed.normal,
         facing: CameraFacing.back,
         autoStart: true,
-        formats: const [BarcodeFormat.qrCode],
+        formats: [BarcodeFormat.qrCode],
       );
       if (_tabCtrl.index == 1) {
         _checkAndRequestCameraPermission();
