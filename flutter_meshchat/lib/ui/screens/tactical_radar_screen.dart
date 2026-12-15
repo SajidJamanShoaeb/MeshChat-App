@@ -40,6 +40,7 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
   final TextEditingController _rosterSearchCtrl = TextEditingController();
   StreamSubscription<double>? _compassSub;
   double _compassHeading = 0.0;
+  bool _hasCompassReading = false;
   double _rangeMeters = 1000.0;
   bool _headingUp = Platform.isAndroid;
   bool _controlsExpanded = false;
@@ -57,12 +58,20 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
     if (Platform.isAndroid) {
       _compassSub = PlatformBridge.compassHeadingStream().listen((rawDeg) {
         if (!mounted) return;
+        final normalizedRaw = ((rawDeg % 360.0) + 360.0) % 360.0;
+        if (!_hasCompassReading) {
+          setState(() {
+            _hasCompassReading = true;
+            _compassHeading = normalizedRaw;
+          });
+          return;
+        }
         final smoothed = OfflineLocationHelper.smoothAngleDegrees(
           _compassHeading,
-          rawDeg,
-          alpha: 0.24,
+          normalizedRaw,
+          alpha: 0.25,
         );
-        if (OfflineLocationHelper.angularDiffDegrees(smoothed, _compassHeading) >= 0.8) {
+        if (OfflineLocationHelper.angularDiffDegrees(smoothed, _compassHeading) >= 0.5) {
           setState(() => _compassHeading = smoothed);
         }
       });
@@ -904,12 +913,12 @@ class _TacticalRadarPainter extends CustomPainter {
       );
     }
 
-    // Breadcrumb trail polyline
+    // Breadcrumb trail polyline with Start / End directional arrow markers
     canvas.save();
     canvas.clipPath(
       Path()..addOval(Rect.fromCircle(center: center, radius: radius)),
     );
-    if (breadcrumbs.length >= 2 && centerLat != null && centerLng != null) {
+    if (breadcrumbs.isNotEmpty && centerLat != null && centerLng != null) {
       final path = Path();
       final pts = <Offset>[];
       for (final b in breadcrumbs) {
@@ -923,18 +932,97 @@ class _TacticalRadarPainter extends CustomPainter {
           }
         }
       }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = Colors.cyanAccent.withValues(alpha: 0.85)
+      if (pts.length >= 2) {
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = Colors.cyanAccent.withValues(alpha: 0.88)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.8
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round,
+        );
+        final dotPaint = Paint()..color = Colors.cyanAccent;
+        for (var i = 1; i < pts.length - 1; i++) {
+          canvas.drawCircle(pts[i], 2.2, dotPaint);
+        }
+        // Directional chevrons along trail segments
+        final arrowStroke = Paint()
+          ..color = Colors.white.withValues(alpha: 0.92)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.6
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-      final dotPaint = Paint()..color = Colors.cyanAccent;
-      for (final pt in pts) {
-        canvas.drawCircle(pt, 2.5, dotPaint);
+          ..strokeWidth = 1.6
+          ..strokeCap = StrokeCap.round;
+        var distSinceArrow = 0.0;
+        for (var i = 1; i < pts.length; i++) {
+          final a = pts[i - 1];
+          final b = pts[i];
+          final segLen = (b - a).distance;
+          distSinceArrow += segLen;
+          if (segLen >= 10 && (distSinceArrow >= 30 || i == pts.length - 1)) {
+            distSinceArrow = 0.0;
+            final mid = Offset((a.dx + b.dx) / 2, (a.dy + b.dy) / 2);
+            final ang = math.atan2(b.dy - a.dy, b.dx - a.dx);
+            final wing1 = Offset(
+              mid.dx - 5.5 * math.cos(ang - 0.55),
+              mid.dy - 5.5 * math.sin(ang - 0.55),
+            );
+            final wing2 = Offset(
+              mid.dx - 5.5 * math.cos(ang + 0.55),
+              mid.dy - 5.5 * math.sin(ang + 0.55),
+            );
+            canvas.drawLine(wing1, mid, arrowStroke);
+            canvas.drawLine(wing2, mid, arrowStroke);
+          }
+        }
+      }
+
+      if (pts.isNotEmpty) {
+        final startPt = pts.first;
+        canvas.drawCircle(startPt, 5.0, Paint()..color = const Color(0xFF28E070));
+        canvas.drawCircle(
+          startPt,
+          5.0,
+          Paint()
+            ..color = Colors.white
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.4,
+        );
+        _drawText(
+          canvas,
+          'START',
+          Offset(startPt.dx + 6, startPt.dy - 6),
+          color: const Color(0xFF7BFFB0),
+          fontSize: 9.0,
+          bold: true,
+        );
+      }
+
+      if (pts.length >= 2) {
+        final prevPt = pts[pts.length - 2];
+        final endPt = pts.last;
+        final headingRad = math.atan2(endPt.dy - prevPt.dy, endPt.dx - prevPt.dx);
+        final endArrow = Path()
+          ..moveTo(
+            endPt.dx + 7.0 * math.cos(headingRad),
+            endPt.dy + 7.0 * math.sin(headingRad),
+          )
+          ..lineTo(
+            endPt.dx + 5.5 * math.cos(headingRad + 2.35),
+            endPt.dy + 5.5 * math.sin(headingRad + 2.35),
+          )
+          ..lineTo(
+            endPt.dx + 5.5 * math.cos(headingRad - 2.35),
+            endPt.dy + 5.5 * math.sin(headingRad - 2.35),
+          )
+          ..close();
+        canvas.drawPath(endArrow, Paint()..color = Colors.cyanAccent);
+        canvas.drawPath(
+          endArrow,
+          Paint()
+            ..color = Colors.white
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.0,
+        );
       }
     }
     canvas.restore();

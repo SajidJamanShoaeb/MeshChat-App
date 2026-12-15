@@ -216,8 +216,21 @@ class VoiceCallEngine extends ChangeNotifier {
     required int remotePort,
     bool? isVideoCall,
   }) async {
-    if (_state.phase == VoiceCallPhase.active) return;
-    await _stopAllTones();
+    if (_state.phase == VoiceCallPhase.active) {
+      final hasNewIp = remoteIp != null && remoteIp.isNotEmpty;
+      final hasNewPort = remotePort > 0 && remotePort != _state.peerUdpPort;
+      if (hasNewIp && (_state.peerIp == null || _state.peerIp!.isEmpty) ||
+          hasNewPort) {
+        _state = _state.copyWith(
+          peerIp: hasNewIp && (_state.peerIp == null || _state.peerIp!.isEmpty)
+              ? remoteIp
+              : _state.peerIp,
+          peerUdpPort: remotePort > 0 ? remotePort : _state.peerUdpPort,
+        );
+        notifyListeners();
+      }
+      return;
+    }
 
     final resolvedIp = (remoteIp != null && remoteIp.isNotEmpty)
         ? remoteIp
@@ -229,6 +242,8 @@ class VoiceCallEngine extends ChangeNotifier {
     _lastVideoSentAt = null;
     _lastVideoReceivedAt = null;
     _seq = 0;
+    // Transition phase synchronously before awaiting tone/audio setup so duplicate
+    // CALL_ACCEPT / VOICE_FRAME events never race or leave ringing active.
     _state = _state.copyWith(
       phase: VoiceCallPhase.active,
       peerIp: resolvedIp,
@@ -247,6 +262,9 @@ class VoiceCallEngine extends ChangeNotifier {
     );
     notifyListeners();
 
+    await _stopAllTones();
+    if (_state.phase != VoiceCallPhase.active) return;
+
     await ensureSocketBound();
     await PlatformBridge.startAudioPlayer(sampleRate: sampleRate);
     await PlatformBridge.setSpeakerphone(_state.isSpeakerOn);
@@ -260,14 +278,34 @@ class VoiceCallEngine extends ChangeNotifier {
   }
 
   void receiveFallbackVoicePcm(Uint8List pcmBytes) {
-    if (_state.phase != VoiceCallPhase.active || pcmBytes.isEmpty) return;
+    if (pcmBytes.isEmpty) return;
+    if (_state.phase == VoiceCallPhase.outgoingRinging) {
+      unawaited(
+        startActiveCall(
+          remoteIp: _state.peerIp,
+          remotePort: _state.peerUdpPort,
+        ),
+      );
+      return;
+    }
+    if (_state.phase != VoiceCallPhase.active) return;
     PlatformBridge.writeAudioPcm(pcmBytes);
     _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
     _dirtyCounters = true;
   }
 
   void receiveFallbackVideoFrame(Uint8List jpegBytes) {
-    if (_state.phase != VoiceCallPhase.active || jpegBytes.isEmpty) return;
+    if (jpegBytes.isEmpty) return;
+    if (_state.phase == VoiceCallPhase.outgoingRinging) {
+      unawaited(
+        startActiveCall(
+          remoteIp: _state.peerIp,
+          remotePort: _state.peerUdpPort,
+          isVideoCall: true,
+        ),
+      );
+    }
+    if (_state.phase != VoiceCallPhase.active) return;
     _lastVideoReceivedAt = DateTime.now();
     remoteVideoFrame.value = jpegBytes;
     _state = _state.copyWith(
@@ -410,10 +448,22 @@ class VoiceCallEngine extends ChangeNotifier {
         final magic = bd.getInt32(0, Endian.big);
         if (magic != _voiceMagic && magic != _videoMagic) continue;
 
-        if (_state.phase != VoiceCallPhase.active) continue;
+        final remoteAddr = dg.address.address;
+        if (_state.phase == VoiceCallPhase.outgoingRinging) {
+          // Implicitly connect caller the instant receiver starts streaming audio/video
+          // or sends UDP hole-punch keepalives after accepting.
+          unawaited(
+            startActiveCall(
+              remoteIp: remoteAddr,
+              remotePort: dg.port > 0 ? dg.port : _state.peerUdpPort,
+              isVideoCall: magic == _videoMagic ? true : null,
+            ),
+          );
+        } else if (_state.phase != VoiceCallPhase.active) {
+          continue;
+        }
 
         // Learn peer UDP endpoint from incoming voice/video packet when missing or port differs
-        final remoteAddr = dg.address.address;
         if (_state.peerIp == null ||
             _state.peerIp!.isEmpty ||
             (dg.port > 0 && dg.port != _state.peerUdpPort)) {

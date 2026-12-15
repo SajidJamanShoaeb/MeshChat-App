@@ -977,6 +977,39 @@ class LocalDatabase {
         .toList();
   }
 
+  Future<Set<String>> getAllPendingPeerUsernames(String ownerUsername) async {
+    final db = await _getSqliteDb();
+    if (db != null) {
+      try {
+        final rows = await db
+            .query(
+              'messages',
+              columns: ['peer_username'],
+              distinct: true,
+              where: 'owner_username = ? AND is_outgoing = 1 AND status = ?',
+              whereArgs: [ownerUsername, DeliveryStatus.pending.name],
+            )
+            .timeout(_ioTimeout);
+        return rows
+            .map((r) => (r['peer_username'] as String? ?? '').trim().toLowerCase())
+            .where((u) => u.isNotEmpty)
+            .toSet();
+      } catch (_) {
+        _sqliteUnavailable = true;
+      }
+    }
+    return _memMessages
+        .where(
+          (m) =>
+              m.ownerUsername == ownerUsername &&
+              m.isOutgoing &&
+              m.status == DeliveryStatus.pending,
+        )
+        .map((m) => m.peerUsername.trim().toLowerCase())
+        .where((u) => u.isNotEmpty)
+        .toSet();
+  }
+
   Future<void> insertMessage(ChatMessage msg) async {
     if (!_memMessages.any((m) => m.id == msg.id)) {
       _memMessages.add(msg);

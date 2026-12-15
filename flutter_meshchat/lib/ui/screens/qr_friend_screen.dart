@@ -47,20 +47,40 @@ MeshQrInvite? parseMeshInvitePayload(String raw) {
   if (trimmed.isEmpty) return null;
 
   final uri = Uri.tryParse(trimmed);
-  if (uri != null && uri.scheme.toLowerCase() == 'meshchat') {
-    final rawId = (uri.queryParameters['id'] ??
+  if (uri != null &&
+      (uri.scheme.toLowerCase() == 'meshchat' || uri.hasScheme)) {
+    final paramId = (uri.queryParameters['id'] ??
             uri.queryParameters['username'] ??
+            uri.queryParameters['user'] ??
+            uri.queryParameters['peer'] ??
             '')
         .trim()
         .toLowerCase()
         .replaceAll('@', '')
         .replaceAll(' ', '');
-    if (rawId.length >= 2) {
-      final name = (uri.queryParameters['name'] ?? rawId).trim();
-      final key = (uri.queryParameters['key'] ?? '').trim();
+    final segmentId = paramId.isNotEmpty
+        ? paramId
+        : (uri.pathSegments.isNotEmpty
+            ? uri.pathSegments.last
+                .trim()
+                .toLowerCase()
+                .replaceAll('@', '')
+                .replaceAll(' ', '')
+            : '');
+    final sanitizedUriId =
+        segmentId.replaceAll(RegExp(r'[^a-z0-9._-]'), '');
+    if (sanitizedUriId.length >= 2) {
+      final name = (uri.queryParameters['name'] ??
+              uri.queryParameters['displayName'] ??
+              sanitizedUriId)
+          .trim();
+      final key = (uri.queryParameters['key'] ??
+              uri.queryParameters['publicKey'] ??
+              '')
+          .trim();
       return MeshQrInvite(
-        username: rawId,
-        displayName: name.isEmpty ? rawId : name,
+        username: sanitizedUriId,
+        displayName: name.isEmpty ? sanitizedUriId : name,
         publicKeyBase64: key,
       );
     }
@@ -70,21 +90,26 @@ MeshQrInvite? parseMeshInvitePayload(String raw) {
     try {
       final decoded = jsonDecode(trimmed);
       if (decoded is Map) {
-        final rawId = (decoded['id'] ?? decoded['username'] ?? '')
+        final rawId = (decoded['id'] ??
+                decoded['username'] ??
+                decoded['user'] ??
+                decoded['peerId'] ??
+                '')
             .toString()
             .trim()
             .toLowerCase()
             .replaceAll('@', '')
             .replaceAll(' ', '');
-        if (rawId.length >= 2) {
-          final name = (decoded['name'] ?? decoded['displayName'] ?? rawId)
+        final cleanId = rawId.replaceAll(RegExp(r'[^a-z0-9._-]'), '');
+        if (cleanId.length >= 2) {
+          final name = (decoded['name'] ?? decoded['displayName'] ?? cleanId)
               .toString()
               .trim();
           final key =
               (decoded['key'] ?? decoded['publicKeyBase64'] ?? '').toString();
           return MeshQrInvite(
-            username: rawId,
-            displayName: name.isEmpty ? rawId : name,
+            username: cleanId,
+            displayName: name.isEmpty ? cleanId : name,
             publicKeyBase64: key,
           );
         }
@@ -92,14 +117,15 @@ MeshQrInvite? parseMeshInvitePayload(String raw) {
     } catch (_) {}
   }
 
-  final handle = trimmed
+  final normalized = trimmed
       .replaceFirst(RegExp(r'^@+'), '')
-      .replaceAll(' ', '')
-      .toLowerCase();
-  if (handle.length >= 3 && RegExp(r'^[a-z0-9._-]+$').hasMatch(handle)) {
+      .replaceAll(RegExp(r'\s+'), '_')
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9._-]'), '');
+  if (normalized.length >= 2) {
     return MeshQrInvite(
-      username: handle,
-      displayName: handle,
+      username: normalized,
+      displayName: trimmed.replaceFirst(RegExp(r'^@+'), ''),
     );
   }
   return null;
@@ -195,12 +221,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
     )..addListener(_handleTabChanged);
 
     if (Platform.isAndroid) {
-      _scannerCtrl = MobileScannerController(
-        detectionSpeed: DetectionSpeed.normal,
-        facing: CameraFacing.back,
-        autoStart: true,
-        formats: [BarcodeFormat.qrCode],
-      );
+      _createScannerController();
       if (_tabCtrl.index == 1) {
         _checkAndRequestCameraPermission();
       } else {
@@ -209,18 +230,63 @@ class _QrFriendScreenState extends State<QrFriendScreen>
     }
   }
 
+  void _createScannerController() {
+    _scannerCtrl?.dispose();
+    _scannerCtrl = MobileScannerController(
+      detectionSpeed: DetectionSpeed.normal,
+      facing: CameraFacing.back,
+      autoStart: false,
+    );
+  }
+
+  Future<void> _restartCamera() async {
+    if (!Platform.isAndroid || !_cameraGranted) return;
+    try {
+      await _scannerCtrl?.stop();
+    } catch (_) {}
+    try {
+      if (_scannerCtrl == null) {
+        _createScannerController();
+      }
+      await _scannerCtrl?.start();
+    } catch (_) {
+      _createScannerController();
+      if (mounted) setState(() {});
+      try {
+        await _scannerCtrl?.start();
+      } catch (_) {}
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        Platform.isAndroid &&
-        _tabCtrl.index == 1) {
-      _syncCameraPermissionStatusOnly();
+    if (!Platform.isAndroid) return;
+    if (state == AppLifecycleState.resumed && _tabCtrl.index == 1) {
+      _syncCameraPermissionStatusOnly().then((_) {
+        if (mounted && _cameraGranted && _tabCtrl.index == 1) {
+          _restartCamera();
+        }
+      });
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      try {
+        _scannerCtrl?.stop();
+      } catch (_) {}
     }
   }
 
   void _handleTabChanged() {
-    if (_tabCtrl.index == 1 && Platform.isAndroid && !_cameraGranted) {
-      _checkAndRequestCameraPermission();
+    if (!Platform.isAndroid || _tabCtrl.indexIsChanging) return;
+    if (_tabCtrl.index == 1) {
+      if (_cameraGranted) {
+        _restartCamera();
+      } else {
+        _checkAndRequestCameraPermission();
+      }
+    } else {
+      try {
+        _scannerCtrl?.stop();
+      } catch (_) {}
     }
   }
 
@@ -257,9 +323,8 @@ class _QrFriendScreenState extends State<QrFriendScreen>
         _checkingPermission = false;
       });
       if (granted) {
-        try {
-          await _scannerCtrl?.start();
-        } catch (_) {}
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await _restartCamera();
       }
     } catch (_) {
       final fallback = await PermissionService.requestCameraPermission();
@@ -268,6 +333,10 @@ class _QrFriendScreenState extends State<QrFriendScreen>
         _cameraGranted = fallback;
         _checkingPermission = false;
       });
+      if (fallback) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await _restartCamera();
+      }
     }
   }
 
@@ -563,7 +632,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
             child: Column(
               children: [
                 SizedBox(
-                  height: 290,
+                  height: 300,
                   width: double.infinity,
                   child: _checkingPermission
                       ? const Center(child: CircularProgressIndicator())
@@ -617,6 +686,7 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                               children: [
                                 MobileScanner(
                                   controller: _scannerCtrl!,
+                                  fit: BoxFit.cover,
                                   onDetect: (capture) {
                                     if (_isProcessingScan) return;
                                     for (final barcode in capture.barcodes) {
@@ -641,16 +711,26 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                             ),
                                             const SizedBox(height: 8),
                                             Text(
-                                              'Camera preview unavailable (${error.errorCode.name}). You can retry or pick a QR image from Gallery.',
+                                              'Camera preview unavailable (${error.errorCode.name}). You can restart camera or pick a QR image from Gallery.',
                                               textAlign: TextAlign.center,
                                             ),
                                             const SizedBox(height: 10),
-                                            FilledButton.tonalIcon(
-                                              onPressed: () async {
-                                                await _checkAndRequestCameraPermission();
-                                              },
-                                              icon: const Icon(Icons.refresh),
-                                              label: const Text('Retry Camera'),
+                                            Wrap(
+                                              spacing: 8,
+                                              runSpacing: 8,
+                                              alignment: WrapAlignment.center,
+                                              children: [
+                                                FilledButton.tonalIcon(
+                                                  onPressed: _restartCamera,
+                                                  icon: const Icon(Icons.refresh),
+                                                  label: const Text('Restart Camera'),
+                                                ),
+                                                OutlinedButton.icon(
+                                                  onPressed: _pickAndDecodeQrImage,
+                                                  icon: const Icon(Icons.photo_library_outlined),
+                                                  label: const Text('Pick QR Image'),
+                                                ),
+                                              ],
                                             ),
                                           ],
                                         ),
@@ -661,12 +741,12 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                 IgnorePointer(
                                   child: Center(
                                     child: Container(
-                                      width: 196,
-                                      height: 196,
+                                      width: 204,
+                                      height: 204,
                                       decoration: BoxDecoration(
                                         border: Border.all(
                                           color: Colors.white.withValues(
-                                            alpha: 0.85,
+                                            alpha: 0.9,
                                           ),
                                           width: 2.5,
                                         ),
@@ -681,6 +761,12 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
+                                      IconButton.filledTonal(
+                                        tooltip: 'Restart Camera',
+                                        onPressed: _restartCamera,
+                                        icon: const Icon(Icons.refresh_rounded),
+                                      ),
+                                      const SizedBox(width: 8),
                                       IconButton.filledTonal(
                                         tooltip: 'Flip Camera',
                                         onPressed: () =>
@@ -715,16 +801,23 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                 ),
                 Padding(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Row(
                     children: [
                       const Icon(Icons.info_outline, size: 16),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          'Point camera at a MeshChat QR card or pick a saved QR screenshot below.',
+                          'Point camera at any QR code or tap Restart Camera / Pick QR Image.',
                           style: theme.textTheme.bodySmall,
                         ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _cameraGranted
+                            ? _restartCamera
+                            : _checkAndRequestCameraPermission,
+                        icon: const Icon(Icons.refresh, size: 16),
+                        label: const Text('Restart Camera'),
                       ),
                     ],
                   ),

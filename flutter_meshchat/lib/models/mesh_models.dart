@@ -1484,6 +1484,7 @@ class GpsFix {
   final double lng;
   final double accuracy;
   final double altitude;
+  final double speed;
   final int satellites;
   final int visibleSatellites;
   final String provider;
@@ -1496,6 +1497,7 @@ class GpsFix {
     required this.lng,
     this.accuracy = 0.0,
     this.altitude = 0.0,
+    this.speed = 0.0,
     this.satellites = 0,
     this.visibleSatellites = 0,
     this.provider = 'gps',
@@ -1511,6 +1513,7 @@ class GpsFix {
         'lng': lng,
         'accuracy': accuracy,
         'altitude': altitude,
+        'speed': speed,
       };
 
   GpsFix copyWith({
@@ -1518,6 +1521,7 @@ class GpsFix {
     double? lng,
     double? accuracy,
     double? altitude,
+    double? speed,
     int? satellites,
     int? visibleSatellites,
     String? provider,
@@ -1530,6 +1534,7 @@ class GpsFix {
       lng: lng ?? this.lng,
       accuracy: accuracy ?? this.accuracy,
       altitude: altitude ?? this.altitude,
+      speed: speed ?? this.speed,
       satellites: satellites ?? this.satellites,
       visibleSatellites: visibleSatellites ?? this.visibleSatellites,
       provider: provider ?? this.provider,
@@ -1544,6 +1549,7 @@ class GpsFix {
         'lng': lng,
         'accuracy': accuracy,
         'altitude': altitude,
+        'speed': speed,
         'satellites': satellites,
         'visibleSatellites': visibleSatellites,
         'provider': provider,
@@ -1572,6 +1578,7 @@ class GpsFix {
       lng: lng,
       accuracy: (map['accuracy'] as num?)?.toDouble() ?? 0.0,
       altitude: (map['altitude'] as num?)?.toDouble() ?? 0.0,
+      speed: (map['speed'] as num?)?.toDouble() ?? 0.0,
       satellites: (map['satellites'] as num?)?.toInt() ?? 0,
       visibleSatellites: (map['visibleSatellites'] as num?)?.toInt() ?? 0,
       provider: (map['provider'] as String?) ?? 'gps',

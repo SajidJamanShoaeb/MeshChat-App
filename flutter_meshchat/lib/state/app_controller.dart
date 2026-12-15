@@ -1438,8 +1438,10 @@ class AppController extends ChangeNotifier {
     if (Platform.isAndroid) {
       if (_gpsSub == null) {
         _gpsSub = PlatformBridge.gpsLocationStream().listen((fix) {
+          if (!fix.isHighPrecision) return;
           final hadNoFix = meshEngine.latestOwnGps == null;
           meshEngine.updateOwnGpsFix(fix);
+          _recordBreadcrumbTick(candidateFix: fix);
           if (hadNoFix) {
             unawaited(meshEngine.syncOwnGpsToMesh(force: true));
           }
@@ -1450,8 +1452,9 @@ class AppController extends ChangeNotifier {
         _gpsPollingStarted = await PlatformBridge.startGpsPolling();
         if (meshEngine.latestOwnGps == null) {
           final quick = await PlatformBridge.getCurrentGpsFix();
-          if (quick != null) {
+          if (quick != null && quick.isHighPrecision) {
             meshEngine.updateOwnGpsFix(quick);
+            _recordBreadcrumbTick(candidateFix: quick);
             unawaited(meshEngine.syncOwnGpsToMesh(force: true));
           }
         }
@@ -1485,14 +1488,14 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _recordBreadcrumbTick() {
+  void _recordBreadcrumbTick({GpsFix? candidateFix}) {
     if (!_settings.offlineGpsEnabled || !_settings.breadcrumbTrackerEnabled) {
       return;
     }
     final self = _account;
     if (self == null) return;
-    final fix = bestAvailableGps;
-    if (fix == null) return;
+    final fix = candidateFix ?? bestAvailableGps;
+    if (fix == null || !fix.isHighPrecision) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (_breadcrumbs.isNotEmpty) {
       final last = _breadcrumbs.last;
@@ -1502,7 +1505,7 @@ class AppController extends ChangeNotifier {
         fix.lat,
         fix.lng,
       );
-      if (now - last.timestampMs < 9000 && moved < 2.0) {
+      if (moved < 4.0 || fix.speed < 0.4) {
         return;
       }
     }

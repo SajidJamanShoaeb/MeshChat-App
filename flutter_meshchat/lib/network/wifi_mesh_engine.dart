@@ -145,6 +145,7 @@ class WifiMeshEngine extends ChangeNotifier {
   BonsoirDiscovery? _bonsoirDiscovery;
   StreamSubscription<Map<dynamic, dynamic>>? _p2pEventSub;
   Timer? _beaconTimer;
+  Timer? _keepAliveTimer;
   Timer? _heartbeatTimer;
   Timer? _autoReconnectTimer;
   int _beaconTickCount = 0;
@@ -194,6 +195,11 @@ class WifiMeshEngine extends ChangeNotifier {
   final Map<String, _PendingAckTrack> _pendingAckTracks = {};
   final Map<String, List<Completer<bool>>> _pendingRouteDiscoveries = {};
   final Map<String, Timer> _probeOfflineTimers = {};
+  final Map<String, ({String? tcpLinkId, String? udpIp, int udpPort})>
+      _incomingCallReplyRoutes = {};
+  final Set<String> _peersWithPendingOutbox = {};
+  bool _isFlushingOutbox = false;
+  bool _outboxFlushQueued = false;
   final ListQueue<_QueuedRelayTask> _relayIngressQueue = ListQueue();
   final ListQueue<int> _relayDispatchTimestampsMs = ListQueue();
   Timer? _relayDrainTimer;
@@ -435,6 +441,19 @@ class WifiMeshEngine extends ChangeNotifier {
 
   void setActiveChatPeer(String? username) {
     _activeChatPeerId = username;
+    final norm = username?.trim().toLowerCase() ?? '';
+    if (norm.isNotEmpty && _isRunning) {
+      final lockedIp = _resolveLockedWifiIp(norm);
+      if (lockedIp != null && _isValidIpv4(lockedIp)) {
+        unawaited(_sendUdpBeaconToHost(lockedIp));
+        if (!_hasLiveTcpSocketForPeer(norm)) {
+          unawaited(_connectTcp(lockedIp, _lockedWifiPeers[norm]?.port ?? meshTcpPort));
+        }
+      }
+      if (_peersWithPendingOutbox.contains(norm)) {
+        unawaited(_flushPendingOutbox(onlyPeerId: norm));
+      }
+    }
   }
 
   Future<void> loadBlockedPeers(String ownerUsername) async {
@@ -768,12 +787,17 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     }
 
+    _peersWithPendingOutbox
+      ..clear()
+      ..addAll(await db.getAllPendingPeerUsernames(account.username));
+
     _isLowPowerStandby = false;
     _startPeriodicMeshTimers();
 
     await _sendUdpPresenceBeacon();
     unawaited(_probeSubnetGatewaysTcp());
     unawaited(reconnectSavedFriendsBurst());
+    unawaited(_flushPendingOutbox());
     unawaited(_flushPendingRelayQueue());
 
     _appendEvent(
@@ -796,13 +820,15 @@ class WifiMeshEngine extends ChangeNotifier {
         _lastUdpPresenceBroadcastMs = nowMs;
         await _sendUdpPresenceBeacon();
       }
-      if (_beaconTickCount % 2 == 0) {
-        _sendTcpHeartbeatToAll();
-      }
       unawaited(_probeSubnetGatewaysTcp());
       if (Platform.isAndroid) {
         await PlatformBridge.discoverDnsSd();
       }
+    });
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!_isRunning || _isLowPowerStandby) return;
+      _runTwoSecondKeepAliveTick();
     });
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(
@@ -821,11 +847,32 @@ class WifiMeshEngine extends ChangeNotifier {
     );
   }
 
+  void _runTwoSecondKeepAliveTick() {
+    _sendTcpHeartbeatToAll();
+    // Pin locked Wi-Fi sockets warm: send targeted 2s UDP keep-alive + silently
+    // heal TCP if a locked peer lost its socket.
+    for (final entry in _lockedWifiPeers.entries.toList()) {
+      final peerId = entry.key;
+      final target = entry.value;
+      unawaited(_sendUdpBeaconToHost(target.ip));
+      if (!_hasLiveTcpSocketForIp(target.ip)) {
+        unawaited(_connectTcp(target.ip, target.port));
+      } else {
+        _recordPeerHeartbeat(peerId, wifiIp: target.ip);
+      }
+    }
+    if (_peersWithPendingOutbox.isNotEmpty) {
+      unawaited(_flushPendingOutbox());
+    }
+  }
+
   Future<void> _enterLowPowerStandby() async {
     if (!Platform.isAndroid || !_isRunning || _isLowPowerStandby) return;
     _isLowPowerStandby = true;
     _beaconTimer?.cancel();
     _beaconTimer = null;
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = null;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _autoReconnectTimer?.cancel();
@@ -939,6 +986,8 @@ class WifiMeshEngine extends ChangeNotifier {
     final self = _account;
     _beaconTimer?.cancel();
     _beaconTimer = null;
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = null;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _autoReconnectTimer?.cancel();
@@ -956,6 +1005,10 @@ class WifiMeshEngine extends ChangeNotifier {
     _activeSosAlerts.clear();
     _radarPeerPins.clear();
     _knownActiveNeighborIds.clear();
+    _incomingCallReplyRoutes.clear();
+    _peersWithPendingOutbox.clear();
+    _isFlushingOutbox = false;
+    _outboxFlushQueued = false;
     await _p2pEventSub?.cancel();
     _p2pEventSub = null;
     await _bleWakeupSub?.cancel();
@@ -1648,6 +1701,22 @@ class WifiMeshEngine extends ChangeNotifier {
         _isValidIpv4(route.ipAddress);
   }
 
+  bool _hasLiveTcpSocketForIp(String? ip) {
+    if (!_isValidIpv4(ip)) return false;
+    return _activeSockets.values.any((s) => !s.closed && s.remoteIp == ip);
+  }
+
+  bool _hasLiveTcpSocketForPeer(String username) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    final routeLinks = _router.resolveOutboundLinks(targetPeerId: norm);
+    if (routeLinks.any((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)) {
+      return true;
+    }
+    final lockedIp = _lockedWifiPeers[norm]?.ip ?? _discoveredPeers[norm]?.wifiAddress;
+    return _hasLiveTcpSocketForIp(lockedIp);
+  }
+
   void _lockWifiPeer(String username, String ip, {int port = meshTcpPort}) {
     final normUser = username.trim().toLowerCase();
     if (normUser.isEmpty || !_isValidIpv4(ip)) return;
@@ -1843,12 +1912,14 @@ class WifiMeshEngine extends ChangeNotifier {
     final expired = <String>{};
 
     for (final entry in _peerLastSeen.entries.toList()) {
-      if (now.difference(entry.value).inSeconds > expirySec) {
+      if (now.difference(entry.value).inSeconds > expirySec &&
+          !_hasLiveTcpSocketForPeer(entry.key)) {
         expired.add(entry.key);
       }
     }
     for (final entry in _discoveredPeers.entries) {
-      if (now.difference(entry.value.lastSeen).inSeconds > expirySec) {
+      if (now.difference(entry.value.lastSeen).inSeconds > expirySec &&
+          !_hasLiveTcpSocketForPeer(entry.key)) {
         expired.add(entry.key);
       }
     }
@@ -1871,12 +1942,20 @@ class WifiMeshEngine extends ChangeNotifier {
     if (self == null || norm.isEmpty || norm == self.username.toLowerCase()) {
       return;
     }
+    final isExplicitDeparture = reason.contains('PEER_OFFLINE') ||
+        reason.toLowerCase().contains('blocked') ||
+        reason.toLowerCase().contains('removed');
+    if (!isExplicitDeparture && _hasLiveTcpSocketForPeer(norm)) {
+      return;
+    }
     if (!_markingOffline.add(norm)) return;
 
     try {
       final prevDisc = _discoveredPeers.remove(norm);
       _peerLastSeen.remove(norm);
-      _lockedWifiPeers.remove(norm);
+      if (isExplicitDeparture) {
+        _lockedWifiPeers.remove(norm);
+      }
       _knownActiveNeighborIds.remove(norm);
       final wasGo = _activeWifiGroupOwnerUsername == norm;
       if (wasGo) {
@@ -1903,6 +1982,8 @@ class WifiMeshEngine extends ChangeNotifier {
         }
       }
 
+      final preservedWifi =
+          isExplicitDeparture ? null : _lockedWifiPeers[norm]?.ip;
       final existing = await db.getPeer(self.username, norm);
       if (existing != null) {
         await db.upsertPeer(
@@ -1910,7 +1991,8 @@ class WifiMeshEngine extends ChangeNotifier {
             reachability: PeerReachability.offline,
             hopCount: 0,
             clearViaPeerName: true,
-            clearWifiIp: true,
+            clearWifiIp: isExplicitDeparture || preservedWifi == null,
+            wifiIp: preservedWifi,
             clearBleDeviceId: true,
             clearDeviceAddress: true,
           ),
@@ -2112,6 +2194,9 @@ class WifiMeshEngine extends ChangeNotifier {
     // Keep BLE strictly isolated from Wi-Fi routes: update ONLY bleDeviceId while
     // preserving locked/existing wifiIp and active Wi-Fi reachability.
     final lockedIp = _resolveLockedWifiIp(peer.username);
+    final hasWifiOrSocket = lockedIp != null ||
+        _hasWifiRouteForPeer(peer.username) ||
+        _hasLiveTcpSocketForPeer(peer.username);
     final existing = await db.getPeer(self.username, peer.username);
     if (existing != null) {
       await _upsertPeerReachability(
@@ -2127,9 +2212,7 @@ class WifiMeshEngine extends ChangeNotifier {
         deviceAddress: existing.deviceAddress ?? 'ble:${peer.deviceId}',
       );
     }
-    if (Platform.isAndroid &&
-        lockedIp == null &&
-        !_hasWifiRouteForPeer(peer.username)) {
+    if (Platform.isAndroid && !hasWifiOrSocket) {
       unawaited(_bleService.connectAndHandshake(peer.deviceId, force: false));
       unawaited(_evaluateDynamicGroupOwnerElection());
     }
@@ -2875,6 +2958,7 @@ class WifiMeshEngine extends ChangeNotifier {
               _handleIncomingUdpSignal(
                 msg.substring('MESHCHAT_SIGNAL|'.length),
                 senderIp,
+                dg.port,
                 self,
               );
               continue;
@@ -2940,6 +3024,9 @@ class WifiMeshEngine extends ChangeNotifier {
                   if (!hasTcp) {
                     unawaited(_connectTcp(effectiveIp, meshTcpPort));
                   }
+                  if (_peersWithPendingOutbox.contains(username)) {
+                    unawaited(_flushPendingOutbox(onlyPeerId: username));
+                  }
                 }
               }
             }
@@ -2962,7 +3049,12 @@ class WifiMeshEngine extends ChangeNotifier {
     } catch (_) {}
   }
 
-  void _handleIncomingUdpSignal(String rawJson, String senderIp, LocalAccount self) {
+  void _handleIncomingUdpSignal(
+    String rawJson,
+    String senderIp,
+    int senderUdpPort,
+    LocalAccount self,
+  ) {
     try {
       final map = jsonDecode(rawJson) as Map<String, dynamic>;
       final type = map['type'] as String? ?? '';
@@ -2985,8 +3077,16 @@ class WifiMeshEngine extends ChangeNotifier {
 
       if (type == 'CALL_INVITE' || type == 'CALL_VIDEO_INVITE') {
         final isVideo = type == 'CALL_VIDEO_INVITE' || (map['isVideo'] as bool? ?? false);
+        if (callId.isNotEmpty) {
+          final prev = _incomingCallReplyRoutes[callId];
+          _incomingCallReplyRoutes[callId] = (
+            tcpLinkId: prev?.tcpLinkId,
+            udpIp: senderIp,
+            udpPort: senderUdpPort > 0 ? senderUdpPort : meshUdpPort,
+          );
+        }
         _appendEvent(
-          'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via UDP from @$senderId ($senderIp)',
+          'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via UDP from @$senderId ($senderIp:${senderUdpPort > 0 ? senderUdpPort : meshUdpPort})',
         );
         voiceCallEngine.setIncomingRinging(
           callId: callId,
@@ -3010,19 +3110,26 @@ class WifiMeshEngine extends ChangeNotifier {
         );
         notifyListeners();
       } else if (type == 'CALL_DECLINE' || type == 'CALL_END') {
+        if (callId.isNotEmpty) {
+          _incomingCallReplyRoutes.remove(callId);
+        }
         unawaited(voiceCallEngine.endCall('Call ended by @$senderId'));
         notifyListeners();
       }
     } catch (_) {}
   }
 
-  Future<void> _sendUdpSignal(String targetIp, Map<String, dynamic> payload) async {
+  Future<void> _sendUdpSignal(
+    String targetIp,
+    Map<String, dynamic> payload, {
+    int port = meshUdpPort,
+  }) async {
     await _ensurePersistentListenersAlive();
     final sock = _udpSocket;
     if (sock == null || !_isValidIpv4(targetIp)) return;
     try {
       final bytes = utf8.encode('MESHCHAT_SIGNAL|${jsonEncode(payload)}');
-      sock.send(bytes, InternetAddress(targetIp), meshUdpPort);
+      sock.send(bytes, InternetAddress(targetIp), port > 0 ? port : meshUdpPort);
     } catch (_) {}
   }
 
@@ -3405,6 +3512,7 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     if (packet.senderId.isNotEmpty && packet.senderId != self.username) {
+      final normSender = packet.senderId.trim().toLowerCase();
       _recordPeerHeartbeat(
         packet.senderId,
         wifiIp: (!isBleOrigin &&
@@ -3417,6 +3525,9 @@ class WifiMeshEngine extends ChangeNotifier {
             ? bleOriginDeviceId
             : null,
       );
+      if (_peersWithPendingOutbox.contains(normSender)) {
+        unawaited(_flushPendingOutbox(onlyPeerId: normSender));
+      }
     }
 
     if (packet.type == MeshPacketType.heartbeat) {
@@ -3523,12 +3634,15 @@ class WifiMeshEngine extends ChangeNotifier {
             _sendFrame(fromLinkId, buffered.toJsonBytes());
           }
         }
-        await _flushPendingOutbox();
-        await _flushPendingRelayQueue();
         if (Platform.isAndroid && _settings.offlineGpsEnabled && _latestOwnGps != null) {
           unawaited(syncOwnGpsToMesh(force: true));
         }
       }
+      // Always flush queued outbox + relays immediately upon HELLO handshake
+      await _flushPendingOutbox(
+        onlyPeerId: decision.topologyChanged ? null : packet.senderId,
+      );
+      await _flushPendingRelayQueue();
       if (packet.senderId.isNotEmpty) {
         _notifyNeighborInRange(packet.senderId);
       }
@@ -4172,6 +4286,16 @@ class WifiMeshEngine extends ChangeNotifier {
           : (packet.senderIp ??
               _resolveLockedWifiIp(packet.senderId) ??
               directSocketIp);
+      if (packet.packetId.isNotEmpty) {
+        final prev = _incomingCallReplyRoutes[packet.packetId];
+        _incomingCallReplyRoutes[packet.packetId] = (
+          tcpLinkId: fromLinkId.isNotEmpty && !fromLinkId.startsWith('ble:')
+              ? fromLinkId
+              : prev?.tcpLinkId,
+          udpIp: prev?.udpIp ?? peerIp,
+          udpPort: prev?.udpPort ?? meshUdpPort,
+        );
+      }
       final existing = await db.getPeer(self.username, packet.senderId);
       final avatar = packet.senderAvatarBase64.isNotEmpty
           ? packet.senderAvatarBase64
@@ -4208,6 +4332,7 @@ class WifiMeshEngine extends ChangeNotifier {
         packet.type == MeshPacketType.callEnd ||
         packet.type == MeshPacketType.videoCallDecline ||
         packet.type == MeshPacketType.videoCallEnd) {
+      _incomingCallReplyRoutes.removeWhere((_, __) => true);
       await voiceCallEngine.endCall('Call ended by @${packet.senderId}');
     }
   }
@@ -4670,28 +4795,26 @@ class WifiMeshEngine extends ChangeNotifier {
   }) {
     if (packet.packetId.isEmpty ||
         packet.type == MeshPacketType.ack ||
-        packet.type == MeshPacketType.typing) {
+        packet.type == MeshPacketType.typing ||
+        packet.type == MeshPacketType.voicePcm ||
+        packet.type == MeshPacketType.videoFrame) {
       return;
     }
     final target = packet.receiverId.trim().toLowerCase();
     if (target.isEmpty || target == MeshPacket.broadcastTarget) return;
     final route = _router.getRoute(target);
-    if (route == null || (route.isDirect && attempts == 0)) {
-      // Watch direct routes too only on retry; always watch multi-hop routes (>1 hop)
-      if (route == null || route.hopCount <= 1) return;
-    }
     final track = _PendingAckTrack(
       packetId: packet.packetId,
       targetPeerId: target,
       nextHopLinkId: nextHopLinkId,
-      nextHopPeerId: route.effectiveNextHopPeerId,
+      nextHopPeerId: route?.effectiveNextHopPeerId ?? target,
       packet: packet,
       attempts: attempts,
     );
     _pendingAckTracks[packet.packetId] = track;
     _pendingAckTimers.remove(packet.packetId)?.cancel();
     _pendingAckTimers[packet.packetId] = Timer(
-      const Duration(seconds: 3),
+      const Duration(seconds: 1),
       () => unawaited(_handleAckTimeoutOrBrokenLink(track)),
     );
   }
@@ -4699,60 +4822,94 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> _handleAckTimeoutOrBrokenLink(_PendingAckTrack track) async {
     _pendingAckTimers.remove(track.packetId);
     final active = _pendingAckTracks.remove(track.packetId);
-    if (active == null) return;
+    if (active == null || !_isRunning || _account == null) return;
 
-    final invalidation = _router.invalidateRoute(
-      destinationPeerId: track.targetPeerId,
-      brokenNextHopPeerId: track.nextHopPeerId,
-      brokenLinkId: track.nextHopLinkId,
-    );
-    _appendEvent(
-      invalidation.promotedBackup != null
-          ? 'Self-healing reroute for @${track.targetPeerId} -> backup hop ${invalidation.promotedBackup!.effectiveNextHopPeerId}'
-          : 'No 3s ACK from @${track.targetPeerId} via ${track.nextHopPeerId} — probing backup path...',
-    );
+    const maxAckRetries = 10;
+    if (track.attempts < maxAckRetries) {
+      var liveLinks = _router
+          .resolveOutboundLinks(targetPeerId: track.targetPeerId)
+          .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+          .toList();
 
-    if (invalidation.promotedBackup != null && track.attempts < 2) {
-      final backupLink = invalidation.promotedBackup!.nextHopLinkId;
-      if (_sendFrame(backupLink, track.packet.toJsonBytes())) {
+      final lockedIp = _resolveLockedWifiIp(track.targetPeerId);
+      if (liveLinks.isEmpty && lockedIp != null && _isValidIpv4(lockedIp)) {
+        await _connectTcpAndWaitRoute(lockedIp, track.targetPeerId);
+        liveLinks = _router
+            .resolveOutboundLinks(targetPeerId: track.targetPeerId)
+            .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+            .toList();
+      }
+
+      if (liveLinks.isNotEmpty) {
+        final bytes = track.packet.toJsonBytes();
+        var resent = false;
+        for (final link in liveLinks) {
+          if (_sendFrame(link, bytes)) resent = true;
+        }
+        if (resent) {
+          _scheduleMultiHopAckWatch(
+            track.packet,
+            liveLinks.first,
+            attempts: track.attempts + 1,
+          );
+          return;
+        }
+      }
+
+      // Multi-hop self-healing reroute after 2 quick 1s retries
+      final route = _router.getRoute(track.targetPeerId);
+      if (route != null && !route.isDirect && track.attempts >= 2) {
+        final invalidation = _router.invalidateRoute(
+          destinationPeerId: track.targetPeerId,
+          brokenNextHopPeerId: track.nextHopPeerId,
+          brokenLinkId: track.nextHopLinkId,
+        );
+        if (invalidation.promotedBackup != null) {
+          final backupLink = invalidation.promotedBackup!.nextHopLinkId;
+          if (_sendFrame(backupLink, track.packet.toJsonBytes())) {
+            _scheduleMultiHopAckWatch(
+              track.packet,
+              backupLink,
+              attempts: track.attempts + 1,
+            );
+            return;
+          }
+        }
+        final discovered = await discoverRouteToPeer(
+          track.targetPeerId,
+          timeout: const Duration(seconds: 2),
+          force: true,
+        );
+        if (discovered) {
+          final newLinks = _router
+              .resolveOutboundLinks(targetPeerId: track.targetPeerId)
+              .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+              .toList();
+          if (newLinks.isNotEmpty &&
+              _sendFrame(newLinks.first, track.packet.toJsonBytes())) {
+            _scheduleMultiHopAckWatch(
+              track.packet,
+              newLinks.first,
+              attempts: track.attempts + 1,
+            );
+            return;
+          }
+        }
+      }
+
+      // If peer still has a locked Wi-Fi IP or active heartbeat, keep retrying every 1s
+      if (lockedIp != null && _isValidIpv4(lockedIp)) {
+        unawaited(_sendUdpBeaconToHost(lockedIp));
         _scheduleMultiHopAckWatch(
           track.packet,
-          backupLink,
+          track.nextHopLinkId,
           attempts: track.attempts + 1,
         );
         return;
       }
     }
 
-    if (track.attempts < 2) {
-      final discovered = await discoverRouteToPeer(
-        track.targetPeerId,
-        timeout: const Duration(seconds: 3),
-        force: true,
-      );
-      if (discovered) {
-        final newLinks = _router
-            .resolveOutboundLinks(targetPeerId: track.targetPeerId)
-            .where(
-              (l) => _activeSockets[l] != null && !_activeSockets[l]!.closed,
-            )
-            .toList();
-        if (newLinks.isNotEmpty &&
-            _sendFrame(newLinks.first, track.packet.toJsonBytes())) {
-          _scheduleMultiHopAckWatch(
-            track.packet,
-            newLinks.first,
-            attempts: track.attempts + 1,
-          );
-          return;
-        }
-      }
-    }
-
-    await _markPeerOffline(
-      track.targetPeerId,
-      reason: 'Multi-hop route timed out without ACK',
-    );
+    _peersWithPendingOutbox.add(track.targetPeerId);
     await _enqueuePendingRelayPacket(
       track.packet,
       targetPeerId: track.targetPeerId,
@@ -6001,6 +6158,7 @@ class WifiMeshEngine extends ChangeNotifier {
       metadataJson: metadataJson,
     );
     await db.insertMessage(msg);
+    _peersWithPendingOutbox.add(targetPeerId.trim().toLowerCase());
     await db.upsertPeer(
       PeerContact(
         ownerUsername: self.username,
@@ -6283,69 +6441,127 @@ class WifiMeshEngine extends ChangeNotifier {
     return anySent;
   }
 
-  Future<void> _flushPendingOutbox() async {
+  Future<void> _flushPendingOutbox({String? onlyPeerId}) async {
     final self = _account;
-    if (self == null) return;
-    for (final route in _router.allRoutes) {
-      if (route.publicKeyBase64.isEmpty) continue;
-      final pending = await db.getPendingMessagesForPeer(self.username, route.peerId);
-      final links = _router.resolveOutboundLinks(targetPeerId: route.peerId);
-      if (links.isEmpty) continue;
+    if (self == null || !_isRunning) return;
+    if (_isFlushingOutbox) {
+      _outboxFlushQueued = true;
+      return;
+    }
+    _isFlushingOutbox = true;
+    try {
+      final normOnly = onlyPeerId?.trim().toLowerCase();
+      final dbPendingPeers = await db.getAllPendingPeerUsernames(self.username);
+      _peersWithPendingOutbox
+        ..clear()
+        ..addAll(dbPendingPeers);
 
-      for (final msg in pending) {
-        if (_transferProgress.containsKey(msg.id)) continue;
-        if ((msg.kind == MessageKind.video || msg.kind == MessageKind.file) &&
-            msg.mediaLocalPath != null) {
-          final file = File(msg.mediaLocalPath!);
-          if (!await file.exists()) continue;
-          final size = await file.length();
-          var thumbB64 = '';
-          if (msg.kind == MessageKind.video) {
-            final thumbBytes =
-                await PlatformBridge.getVideoThumbnail(msg.mediaLocalPath!);
-            if (thumbBytes != null) thumbB64 = base64Encode(thumbBytes);
+      final targets = <String>{
+        if (normOnly != null && normOnly.isNotEmpty)
+          normOnly
+        else ...{
+          ...dbPendingPeers,
+          ..._router.allRoutes.map((r) => r.peerId.trim().toLowerCase()),
+          ..._lockedWifiPeers.keys,
+        },
+      }..remove('');
+
+      for (final targetId in targets) {
+        final pending =
+            await db.getPendingMessagesForPeer(self.username, targetId);
+        if (pending.isEmpty) {
+          _peersWithPendingOutbox.remove(targetId);
+          continue;
+        }
+
+        final peer = await db.getPeer(self.username, targetId);
+        var route = _router.getRoute(targetId);
+        var pubKey = (route?.publicKeyBase64.isNotEmpty == true)
+            ? route!.publicKeyBase64
+            : (peer?.publicKeyBase64 ?? '');
+        var links = _router
+            .resolveOutboundLinks(targetPeerId: targetId)
+            .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+            .toList();
+
+        final lockedIp =
+            _resolveLockedWifiIp(targetId) ?? peer?.effectiveWifiIp;
+        if ((links.isEmpty || pubKey.isEmpty) &&
+            lockedIp != null &&
+            _isValidIpv4(lockedIp)) {
+          await _connectTcpAndWaitRoute(lockedIp, targetId);
+          route = _router.getRoute(targetId);
+          if (pubKey.isEmpty) {
+            pubKey = route?.publicKeyBase64 ?? '';
           }
-          await _streamVideoOverTcp(
+          links = _router
+              .resolveOutboundLinks(targetPeerId: targetId)
+              .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+              .toList();
+        }
+        if (links.isEmpty || pubKey.isEmpty) continue;
+
+        for (final msg in pending) {
+          if (_transferProgress.containsKey(msg.id)) continue;
+          if ((msg.kind == MessageKind.video || msg.kind == MessageKind.file) &&
+              msg.mediaLocalPath != null) {
+            final file = File(msg.mediaLocalPath!);
+            if (!await file.exists()) continue;
+            final size = await file.length();
+            var thumbB64 = '';
+            if (msg.kind == MessageKind.video) {
+              final thumbBytes =
+                  await PlatformBridge.getVideoThumbnail(msg.mediaLocalPath!);
+              if (thumbBytes != null) thumbB64 = base64Encode(thumbBytes);
+            }
+            await _streamVideoOverTcp(
+              self: self,
+              targetPeerId: targetId,
+              messageId: msg.id,
+              localPath: msg.mediaLocalPath!,
+              fileName: msg.content,
+              fileSizeBytes: size,
+              thumbnailBase64: thumbB64,
+              timestamp: msg.timestamp,
+              isFile: msg.kind == MessageKind.file,
+              replyToId: msg.replyToId,
+              replyToSender: msg.replyToSender,
+              replyToPreview: msg.replyToPreview,
+            );
+            continue;
+          }
+          var payload = msg.content;
+          if ((msg.kind == MessageKind.image || msg.kind == MessageKind.audio) &&
+              msg.mediaLocalPath != null) {
+            final file = File(msg.mediaLocalPath!);
+            if (!await file.exists()) continue;
+            payload = base64Encode(await file.readAsBytes());
+          }
+          await _transmitPacket(
             self: self,
-            targetPeerId: route.peerId,
+            targetPeerId: targetId,
+            targetPubKey: pubKey,
             messageId: msg.id,
-            localPath: msg.mediaLocalPath!,
-            fileName: msg.content,
-            fileSizeBytes: size,
-            thumbnailBase64: thumbB64,
+            type: _packetTypeForMessageKind(msg.kind),
+            rawPayload: payload,
             timestamp: msg.timestamp,
-            isFile: msg.kind == MessageKind.file,
+            links: links,
+            viaPath: route?.viaNodeName ?? '',
+            hopCount: route?.hopCount ?? 1,
+            messageKind: msg.kind.name,
+            fileSizeBytes: msg.fileSizeBytes,
             replyToId: msg.replyToId,
             replyToSender: msg.replyToSender,
             replyToPreview: msg.replyToPreview,
+            metadataJson: msg.metadataJson,
           );
-          continue;
         }
-        var payload = msg.content;
-        if ((msg.kind == MessageKind.image || msg.kind == MessageKind.audio) &&
-            msg.mediaLocalPath != null) {
-          final file = File(msg.mediaLocalPath!);
-          if (!await file.exists()) continue;
-          payload = base64Encode(await file.readAsBytes());
-        }
-        await _transmitPacket(
-          self: self,
-          targetPeerId: route.peerId,
-          targetPubKey: route.publicKeyBase64,
-          messageId: msg.id,
-          type: _packetTypeForMessageKind(msg.kind),
-          rawPayload: payload,
-          timestamp: msg.timestamp,
-          links: links,
-          viaPath: route.viaNodeName ?? '',
-          hopCount: route.hopCount,
-          messageKind: msg.kind.name,
-          fileSizeBytes: msg.fileSizeBytes,
-          replyToId: msg.replyToId,
-          replyToSender: msg.replyToSender,
-          replyToPreview: msg.replyToPreview,
-          metadataJson: msg.metadataJson,
-        );
+      }
+    } finally {
+      _isFlushingOutbox = false;
+      if (_outboxFlushQueued) {
+        _outboxFlushQueued = false;
+        unawaited(_flushPendingOutbox());
       }
     }
   }
@@ -7518,19 +7734,23 @@ class WifiMeshEngine extends ChangeNotifier {
       await declineOrEndCall();
       return;
     }
-    await _refreshLocalIps();
-    await _ensurePersistentListenersAlive();
 
+    final replyRoute = _incomingCallReplyRoutes.remove(call.callId);
+    final socketReplyIp = replyRoute?.tcpLinkId != null
+        ? _activeSockets[replyRoute!.tcpLinkId]?.remoteIp
+        : null;
     final lockedIp = _resolveLockedWifiIp(call.peerUsername);
-    final peerIp = (lockedIp != null && _isValidIpv4(lockedIp))
-        ? lockedIp
-        : call.peerIp;
-    final port = await voiceCallEngine.ensureSocketBound();
-    await voiceCallEngine.startActiveCall(
-      remoteIp: peerIp,
-      remotePort: call.peerUdpPort > 0 ? call.peerUdpPort : voiceUdpPort,
-      isVideoCall: call.isVideoCall,
+    final peerIp = [
+      replyRoute?.udpIp,
+      socketReplyIp,
+      lockedIp,
+      call.peerIp,
+    ].firstWhere(
+      (ip) => ip != null && _isValidIpv4(ip),
+      orElse: () => call.peerIp,
     );
+
+    final port = await voiceCallEngine.ensureSocketBound();
 
     final accept = MeshPacket(
       type: call.isVideoCall
@@ -7545,6 +7765,7 @@ class WifiMeshEngine extends ChangeNotifier {
       maxHops: _effectiveOutgoingMaxHops,
       visitedNodes: [self.username],
       pathTrace: [self.username.toLowerCase()],
+      ackForPacketId: call.callId,
       senderIp: _localIp,
       voiceUdpPort: port,
     );
@@ -7560,22 +7781,53 @@ class WifiMeshEngine extends ChangeNotifier {
       'voiceUdpPort': port,
     };
 
-    for (var attempt = 0; attempt < 2; attempt++) {
-      for (final link in _router.resolveOutboundLinks(targetPeerId: call.peerUsername)) {
+    Future<void> dispatchAcceptReply() async {
+      final tcpLinks = <String>{
+        if (replyRoute?.tcpLinkId != null &&
+            replyRoute!.tcpLinkId!.isNotEmpty &&
+            _activeSockets[replyRoute.tcpLinkId!] != null &&
+            !_activeSockets[replyRoute.tcpLinkId!]!.closed)
+          replyRoute.tcpLinkId!,
+        ..._router.resolveOutboundLinks(targetPeerId: call.peerUsername),
+      };
+      for (final link in tcpLinks) {
         _sendFrame(link, bytes);
       }
       if (peerIp != null && _isValidIpv4(peerIp)) {
-        await _sendUdpSignal(peerIp, udpAccept);
-      }
-      if (attempt == 0) {
-        await Future.delayed(const Duration(milliseconds: 250));
+        await _sendUdpSignal(peerIp, udpAccept, port: meshUdpPort);
+        final exactPort = replyRoute?.udpPort ?? 0;
+        if (exactPort > 0 && exactPort != meshUdpPort) {
+          await _sendUdpSignal(peerIp, udpAccept, port: exactPort);
+        }
       }
     }
+
+    // Send CALL_ACCEPT immediately BEFORE waiting on mic/camera initialization so caller stops ringing at once
+    await dispatchAcceptReply();
+
+    await voiceCallEngine.startActiveCall(
+      remoteIp: peerIp,
+      remotePort: call.peerUdpPort > 0 ? call.peerUdpPort : voiceUdpPort,
+      isVideoCall: call.isVideoCall,
+    );
+
+    unawaited(() async {
+      await _refreshLocalIps();
+      await _ensurePersistentListenersAlive();
+      await Future.delayed(const Duration(milliseconds: 200));
+      if (voiceCallEngine.state.callId == call.callId &&
+          voiceCallEngine.state.phase == VoiceCallPhase.active) {
+        await dispatchAcceptReply();
+      }
+    }());
   }
 
   Future<void> declineOrEndCall() async {
     final self = _account;
     final call = voiceCallEngine.state;
+    if (call.callId.isNotEmpty) {
+      _incomingCallReplyRoutes.remove(call.callId);
+    }
     if (self != null && call.peerUsername.isNotEmpty) {
       final isDecline = call.phase == VoiceCallPhase.incomingRinging;
       final type = call.isVideoCall
@@ -7824,6 +8076,7 @@ class WifiMeshEngine extends ChangeNotifier {
   }
 
   void updateOwnGpsFix(GpsFix? fix) {
+    if (fix != null && !fix.isHighPrecision) return;
     _latestOwnGps = fix;
     notifyListeners();
   }
@@ -7831,7 +8084,7 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> syncOwnGpsToMesh({bool force = false}) async {
     final self = _account;
     final fix = _latestOwnGps;
-    if (self == null || fix == null) return;
+    if (self == null || fix == null || !fix.isHighPrecision) return;
     if (!_settings.offlineGpsEnabled) return;
     if (!force && !_settings.tacticalRadarEnabled && Platform.isAndroid == false) {
       return;
@@ -7864,6 +8117,7 @@ class WifiMeshEngine extends ChangeNotifier {
           'lng': fix.lng,
           'accuracy': fix.accuracy,
           'altitude': fix.altitude,
+          'speed': fix.speed,
           'satellites': fix.satellites,
           'provider': fix.provider,
           'timestampMs': fix.timestampMs,
@@ -7894,7 +8148,10 @@ class WifiMeshEngine extends ChangeNotifier {
     final lng = (meta['lng'] as num?)?.toDouble();
     if (lat == null || lng == null) return;
     final acc = (meta['accuracy'] as num?)?.toDouble() ?? 0.0;
+    // Reject coarse cell/network GPS fixes (> 15m or missing accuracy)
+    if (acc <= 0.0 || acc > 15.0) return;
     final alt = (meta['altitude'] as num?)?.toDouble() ?? 0.0;
+    final speed = (meta['speed'] as num?)?.toDouble() ?? 0.0;
     final sats = (meta['satellites'] as num?)?.toInt() ?? 0;
     final provider = (meta['provider'] as String?) ?? 'gps';
     final ts = (meta['timestampMs'] as num?)?.toInt() ?? packet.timestamp;
@@ -7924,6 +8181,7 @@ class WifiMeshEngine extends ChangeNotifier {
           lng: lng,
           accuracy: acc,
           altitude: alt,
+          speed: speed,
           satellites: sats,
           provider: provider,
           timestampMs: DateTime.now().millisecondsSinceEpoch,
