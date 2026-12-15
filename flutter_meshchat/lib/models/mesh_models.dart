@@ -824,6 +824,8 @@ class MeshPacket {
   static const int defaultHopLimit = unlimitedHopLimit;
   static const String broadcastTarget = '*';
   static const int maxFrameBytes = 1500000;
+  static const int maxFileSizeBytes = 500 * 1024 * 1024;
+  static const int relaySegmentSizeBytes = 50 * 1024 * 1024;
 
   final String packetId;
   final MeshPacketType type;
@@ -847,6 +849,8 @@ class MeshPacket {
   final int fileSizeBytes;
   final int totalChunks;
   final int chunkIndex;
+  final int segmentIndex;
+  final int totalSegments;
   final String thumbnailBase64;
   final String groupId;
   final String groupName;
@@ -886,6 +890,8 @@ class MeshPacket {
     this.fileSizeBytes = 0,
     this.totalChunks = 0,
     this.chunkIndex = 0,
+    this.segmentIndex = 0,
+    this.totalSegments = 0,
     this.thumbnailBase64 = '',
     this.groupId = '',
     this.groupName = '',
@@ -945,6 +951,8 @@ class MeshPacket {
       fileSizeBytes: fileSizeBytes,
       totalChunks: totalChunks,
       chunkIndex: chunkIndex,
+      segmentIndex: segmentIndex,
+      totalSegments: totalSegments,
       thumbnailBase64: thumbnailBase64,
       groupId: groupId,
       groupName: groupName,
@@ -990,6 +998,8 @@ class MeshPacket {
         if (fileSizeBytes > 0) 'fileSizeBytes': fileSizeBytes,
         if (totalChunks > 0) 'totalChunks': totalChunks,
         if (chunkIndex > 0) 'chunkIndex': chunkIndex,
+        if (segmentIndex > 0) 'segmentIndex': segmentIndex,
+        if (totalSegments > 0) 'totalSegments': totalSegments,
         if (thumbnailBase64.isNotEmpty) 'thumbnailBase64': thumbnailBase64,
         if (groupId.isNotEmpty) 'groupId': groupId,
         if (groupName.isNotEmpty) 'groupName': groupName,
@@ -1072,6 +1082,8 @@ class MeshPacket {
         fileSizeBytes: raw['fileSizeBytes'] as int? ?? 0,
         totalChunks: raw['totalChunks'] as int? ?? 0,
         chunkIndex: raw['chunkIndex'] as int? ?? 0,
+        segmentIndex: raw['segmentIndex'] as int? ?? 0,
+        totalSegments: raw['totalSegments'] as int? ?? 0,
         thumbnailBase64: raw['thumbnailBase64'] as String? ?? '',
         groupId: raw['groupId'] as String? ?? '',
         groupName: raw['groupName'] as String? ?? '',

@@ -557,7 +557,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             ListTile(
               leading: const CircleAvatar(child: Icon(Icons.videocam_outlined)),
-              title: const Text('Video (.mp4)'),
+              title: const Text('Video (.mp4 • up to 500 MB)'),
               onTap: () {
                 Navigator.of(ctx).pop();
                 _pickAndSendVideo();
@@ -565,7 +565,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             ListTile(
               leading: const CircleAvatar(child: Icon(Icons.attach_file)),
-              title: const Text('Document / File (PDF, ZIP, APK)'),
+              title: const Text('Document / File (PDF, ZIP, APK • up to 500 MB)'),
               onTap: () {
                 Navigator.of(ctx).pop();
                 _pickAndSendFile();
@@ -1297,21 +1297,69 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
                 if (peer != null) ...[
-                  IconButton(
-                    tooltip: 'Offline Wi-Fi Video Call',
-                    icon: const Icon(Icons.videocam_outlined),
-                    onPressed: (peer.isActiveOnline ||
-                            peer.effectiveWifiIp != null)
-                        ? () => widget.controller.meshEngine.startVideoCall(peer)
-                        : null,
-                  ),
-                  IconButton(
-                    tooltip: 'Wi-Fi Voice Call',
-                    icon: const Icon(Icons.call),
-                    onPressed: (peer.isActiveOnline ||
-                            peer.effectiveWifiIp != null)
-                        ? () => widget.controller.meshEngine.startVoiceCall(peer)
-                        : null,
+                  Builder(
+                    builder: (context) {
+                      final canDirectCall =
+                          peer.reachability == PeerReachability.directWifi &&
+                          peer.hopCount <= 1 &&
+                          peer.effectiveWifiIp != null &&
+                          peer.effectiveWifiIp!.isNotEmpty;
+                      final blockedByHopOrBle =
+                          !canDirectCall &&
+                          (peer.isActiveOnline ||
+                              peer.reachability == PeerReachability.meshRelay);
+                      void showCallRestriction() {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Voice & Video calls require a direct 1-hop Wi-Fi connection (relay & BLE-only disabled)',
+                            ),
+                          ),
+                        );
+                      }
+
+                      return Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: canDirectCall
+                                ? 'Direct 1-Hop Wi-Fi Video Call'
+                                : 'Requires direct 1-hop Wi-Fi connection',
+                            icon: Icon(
+                              Icons.videocam_outlined,
+                              color: blockedByHopOrBle
+                                  ? theme.colorScheme.onSurfaceVariant
+                                      .withValues(alpha: 0.45)
+                                  : null,
+                            ),
+                            onPressed: canDirectCall
+                                ? () => widget.controller.meshEngine
+                                    .startVideoCall(peer)
+                                : (blockedByHopOrBle
+                                    ? showCallRestriction
+                                    : null),
+                          ),
+                          IconButton(
+                            tooltip: canDirectCall
+                                ? 'Direct 1-Hop Wi-Fi Voice Call'
+                                : 'Requires direct 1-hop Wi-Fi connection',
+                            icon: Icon(
+                              Icons.call,
+                              color: blockedByHopOrBle
+                                  ? theme.colorScheme.onSurfaceVariant
+                                      .withValues(alpha: 0.45)
+                                  : null,
+                            ),
+                            onPressed: canDirectCall
+                                ? () => widget.controller.meshEngine
+                                    .startVoiceCall(peer)
+                                : (blockedByHopOrBle
+                                    ? showCallRestriction
+                                    : null),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                 ],
                 PopupMenuButton<String>(

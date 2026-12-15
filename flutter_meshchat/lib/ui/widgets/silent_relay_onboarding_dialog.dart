@@ -21,15 +21,36 @@ class SilentRelayOnboardingDialog extends StatefulWidget {
 }
 
 class _SilentRelayOnboardingDialogState
-    extends State<SilentRelayOnboardingDialog> {
+    extends State<SilentRelayOnboardingDialog> with WidgetsBindingObserver {
   bool _activating = false;
+  bool _autoStarted = false;
   Map<String, bool> _permSnap = const {};
   bool _batteryExempt = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadStatus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_autoStarted) {
+        _autoStarted = true;
+        _onAllowPressed();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshAndCloseIfComplete();
+    }
   }
 
   Future<void> _loadStatus() async {
@@ -42,13 +63,29 @@ class _SilentRelayOnboardingDialogState
     });
   }
 
+  Future<void> _refreshAndCloseIfComplete() async {
+    await _loadStatus();
+    if (!mounted || _activating) return;
+    final allReady = (_permSnap['bluetooth'] ?? false) &&
+        (_permSnap['nearbyWifi'] ?? false) &&
+        (_permSnap['location'] ?? false) &&
+        (_permSnap['notifications'] ?? false) &&
+        _batteryExempt;
+    if (allReady && mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
   Future<void> _onAllowPressed() async {
     if (_activating) return;
     setState(() => _activating = true);
     try {
       await widget.controller.activateSilentRelayFromFirstLaunch();
+      await Future.delayed(const Duration(milliseconds: 500));
+      await _loadStatus();
     } finally {
       if (mounted) {
+        setState(() => _activating = false);
         Navigator.of(context).pop();
       }
     }

@@ -31,6 +31,13 @@ class PlatformBridge {
         .cast<Map<dynamic, dynamic>>();
   }
 
+  static Stream<bool> screenStateStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return wifiEventsStream()
+        .where((e) => e['event'] == 'screenState' && e['isScreenOn'] is bool)
+        .map((e) => e['isScreenOn'] as bool);
+  }
+
   static Stream<Map<dynamic, dynamic>> bleWakeupEventsStream() {
     if (!Platform.isAndroid) return const Stream.empty();
     return _bleWakeupEvents
@@ -199,6 +206,28 @@ class PlatformBridge {
     await _safeInvoke(_wifiChannel, 'removeWifiDirectGroup');
   }
 
+  static Future<bool> triggerWifiDirectDiscoveryPulse({
+    int durationMs = 2500,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _wifiChannel
+          .invokeMethod<bool>('triggerWifiDirectDiscoveryPulse', {
+            'durationMs': durationMs,
+          })
+          .timeout(const Duration(seconds: 3));
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> releaseP2pTransferSession() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_wifiChannel, 'releaseWifiDirectTransferSession');
+    await _safeInvoke(_serviceChannel, 'stopLocalOnlyHotspot');
+  }
+
   static Future<Map<String, dynamic>> getBlePhyCapabilities() async {
     if (!Platform.isAndroid) {
       return {'codedPhySupported': false, 'activePhy': 'Standard BLE'};
@@ -211,6 +240,12 @@ class PlatformBridge {
     } catch (_) {
       return const {};
     }
+  }
+
+  static Future<bool> isLeCodedPhySupported() async {
+    if (!Platform.isAndroid) return false;
+    final caps = await getBlePhyCapabilities();
+    return caps['codedPhySupported'] == true;
   }
 
   static Future<Map<String, dynamic>> startCodedPhyMesh(String username) async {
@@ -619,6 +654,18 @@ class PlatformBridge {
       return res?.cast<String, dynamic>() ?? const {};
     } catch (_) {
       return const {};
+    }
+  }
+
+  static Future<bool> isScreenOn() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _serviceChannel
+          .invokeMethod<bool>('isScreenInteractive')
+          .timeout(const Duration(seconds: 2));
+      return ok ?? true;
+    } catch (_) {
+      return true;
     }
   }
 

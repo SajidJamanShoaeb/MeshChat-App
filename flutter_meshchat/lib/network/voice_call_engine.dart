@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -14,6 +15,9 @@ class VoiceCallEngine extends ChangeNotifier {
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _videoMagic = 0x4D435632; // "MCV2"
   static const int _headerBytes = 8;
+  // 60ms pre-buffer (3 x 20ms PCM frames), capped at 120ms so total latency < 150ms
+  static const int _jitterPrebufferFrames = 3;
+  static const int _maxJitterFrames = 6;
 
   VoiceCallState _state = const VoiceCallState();
   VoiceCallState get state => _state;
@@ -29,22 +33,18 @@ class VoiceCallEngine extends ChangeNotifier {
   Timer? _durationTimer;
   Timer? _punchTimer;
   Timer? _toneTimer;
+  Timer? _jitterPlayoutTimer;
+  final SplayTreeMap<int, Uint8List> _voiceJitterBuffer = SplayTreeMap();
+  int? _nextExpectedVoiceSeq;
+  bool _jitterPrebuffered = false;
+  int _missingSeqWaitTicks = 0;
+  int _idlePlayoutTicks = 0;
   bool _tonePlayerActive = false;
   int _toneSampleIdx = 0;
-  DateTime? _callStartedAt;
-  DateTime? _lastVideoSentAt;
   DateTime? _lastVideoReceivedAt;
   int _seq = 0;
   bool _dirtyCounters = false;
   final Set<String> _handledCallIds = {};
-
-  /// Optional Mesh TCP fallback sender when UDP is unreachable or multi-hop.
-  Future<void> Function(String peerUsername, Uint8List pcmBytes)?
-      onSendTcpVoicePcm;
-
-  /// Optional Mesh TCP fallback sender for video frames when UDP isn't flowing.
-  Future<void> Function(String peerUsername, Uint8List jpegBytes)?
-      onSendTcpVideoFrame;
 
   Future<int> ensureSocketBound() async {
     if (_udpSocket != null) return _udpSocket!.port;
@@ -235,13 +235,16 @@ class VoiceCallEngine extends ChangeNotifier {
     final resolvedIp = (remoteIp != null && remoteIp.isNotEmpty)
         ? remoteIp
         : _state.peerIp;
+    if (resolvedIp == null || resolvedIp.isEmpty) {
+      await endCall('Direct 1-hop Wi-Fi IP required for calls');
+      return;
+    }
     final resolvedPort = remotePort > 0 ? remotePort : _state.peerUdpPort;
     final videoMode = isVideoCall ?? _state.isVideoCall;
 
-    _callStartedAt = DateTime.now();
-    _lastVideoSentAt = null;
     _lastVideoReceivedAt = null;
     _seq = 0;
+    _resetJitterBuffer();
     // Transition phase synchronously before awaiting tone/audio setup so duplicate
     // CALL_ACCEPT / VOICE_FRAME events never race or leave ringing active.
     _state = _state.copyWith(
@@ -256,9 +259,9 @@ class VoiceCallEngine extends ChangeNotifier {
       packetsReceived: 0,
       videoFramesSent: 0,
       videoFramesReceived: 0,
-      statusNote: resolvedIp != null
-          ? (videoMode ? 'Video Connected ($resolvedIp)' : 'Connected ($resolvedIp)')
-          : (videoMode ? 'Connected (Mesh Video)' : 'Connected (Mesh Voice)'),
+      statusNote: videoMode
+          ? 'Connected (1-Hop Direct UDP • $resolvedIp)'
+          : 'Connected (1-Hop Direct UDP • $resolvedIp)',
     );
     notifyListeners();
 
@@ -270,6 +273,7 @@ class VoiceCallEngine extends ChangeNotifier {
     await PlatformBridge.setSpeakerphone(_state.isSpeakerOn);
 
     _startDurationTimer();
+    _startJitterPlayoutLoop();
     _startUdpHolePunch();
     await _startMicrophoneCapture();
     if (videoMode && _state.isCameraOn) {
@@ -277,42 +281,82 @@ class VoiceCallEngine extends ChangeNotifier {
     }
   }
 
-  void receiveFallbackVoicePcm(Uint8List pcmBytes) {
-    if (pcmBytes.isEmpty) return;
-    if (_state.phase == VoiceCallPhase.outgoingRinging) {
-      unawaited(
-        startActiveCall(
-          remoteIp: _state.peerIp,
-          remotePort: _state.peerUdpPort,
-        ),
-      );
-      return;
-    }
-    if (_state.phase != VoiceCallPhase.active) return;
-    PlatformBridge.writeAudioPcm(pcmBytes);
-    _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
-    _dirtyCounters = true;
+  void _resetJitterBuffer() {
+    _jitterPlayoutTimer?.cancel();
+    _jitterPlayoutTimer = null;
+    _voiceJitterBuffer.clear();
+    _nextExpectedVoiceSeq = null;
+    _jitterPrebuffered = false;
+    _missingSeqWaitTicks = 0;
+    _idlePlayoutTicks = 0;
   }
 
-  void receiveFallbackVideoFrame(Uint8List jpegBytes) {
-    if (jpegBytes.isEmpty) return;
-    if (_state.phase == VoiceCallPhase.outgoingRinging) {
-      unawaited(
-        startActiveCall(
-          remoteIp: _state.peerIp,
-          remotePort: _state.peerUdpPort,
-          isVideoCall: true,
-        ),
-      );
+  void _enqueueVoiceJitterFrame(int seq, Uint8List payload) {
+    if (seq < 0 || payload.isEmpty) return;
+    final expected = _nextExpectedVoiceSeq;
+    if (expected != null && seq < expected - 2) {
+      return;
     }
-    if (_state.phase != VoiceCallPhase.active) return;
-    _lastVideoReceivedAt = DateTime.now();
-    remoteVideoFrame.value = jpegBytes;
-    _state = _state.copyWith(
-      videoFramesReceived: _state.videoFramesReceived + 1,
-      isLowBandwidthAudioOnly: false,
-    );
-    _dirtyCounters = true;
+    if (_nextExpectedVoiceSeq == null && _voiceJitterBuffer.isEmpty) {
+      _nextExpectedVoiceSeq = seq;
+    }
+    _voiceJitterBuffer[seq] = Uint8List.fromList(payload);
+    while (_voiceJitterBuffer.length > _maxJitterFrames) {
+      final droppedSeq = _voiceJitterBuffer.firstKey();
+      if (droppedSeq == null) break;
+      _voiceJitterBuffer.remove(droppedSeq);
+      if (_nextExpectedVoiceSeq != null && droppedSeq >= _nextExpectedVoiceSeq!) {
+        _nextExpectedVoiceSeq = droppedSeq + 1;
+      }
+    }
+    if (!_jitterPrebuffered &&
+        _voiceJitterBuffer.length >= _jitterPrebufferFrames) {
+      _jitterPrebuffered = true;
+    }
+  }
+
+  void _startJitterPlayoutLoop() {
+    _jitterPlayoutTimer?.cancel();
+    _jitterPlayoutTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
+      if (_state.phase != VoiceCallPhase.active) {
+        _jitterPlayoutTimer?.cancel();
+        _jitterPlayoutTimer = null;
+        return;
+      }
+      if (!_jitterPrebuffered) {
+        if (_voiceJitterBuffer.length >= _jitterPrebufferFrames) {
+          _jitterPrebuffered = true;
+        } else {
+          return;
+        }
+      }
+      if (_voiceJitterBuffer.isEmpty) {
+        _idlePlayoutTicks++;
+        if (_idlePlayoutTicks >= 8) {
+          _jitterPrebuffered = false;
+          _nextExpectedVoiceSeq = null;
+          _missingSeqWaitTicks = 0;
+        }
+        return;
+      }
+      _idlePlayoutTicks = 0;
+      final firstSeq = _voiceJitterBuffer.firstKey()!;
+      final expected = _nextExpectedVoiceSeq ?? firstSeq;
+      if (_voiceJitterBuffer.containsKey(expected)) {
+        final pcm = _voiceJitterBuffer.remove(expected)!;
+        _nextExpectedVoiceSeq = expected + 1;
+        _missingSeqWaitTicks = 0;
+        unawaited(PlatformBridge.writeAudioPcm(pcm));
+      } else if (firstSeq - expected <= 1 && _missingSeqWaitTicks == 0) {
+        // Wait at most 1 tick (20ms) for an out-of-order UDP packet
+        _missingSeqWaitTicks = 1;
+      } else {
+        final pcm = _voiceJitterBuffer.remove(firstSeq)!;
+        _nextExpectedVoiceSeq = firstSeq + 1;
+        _missingSeqWaitTicks = 0;
+        unawaited(PlatformBridge.writeAudioPcm(pcm));
+      }
+    });
   }
 
   void toggleMute() {
@@ -362,8 +406,7 @@ class VoiceCallEngine extends ChangeNotifier {
     _durationTimer = null;
     _punchTimer?.cancel();
     _punchTimer = null;
-    _callStartedAt = null;
-    _lastVideoSentAt = null;
+    _resetJitterBuffer();
     _lastVideoReceivedAt = null;
     await _micSub?.cancel();
     _micSub = null;
@@ -385,7 +428,7 @@ class VoiceCallEngine extends ChangeNotifier {
       if (_state.phase != VoiceCallPhase.active) return;
       _dirtyCounters = false;
 
-      // Adaptive bandwidth check for video calls on multi-hop or weak mesh links
+      // Adaptive bandwidth check if video frames stall on congested direct Wi-Fi
       var lowBw = _state.isLowBandwidthAudioOnly;
       if (_state.isVideoCall && _state.durationSeconds >= 5) {
         final hasDirectIp = _state.peerIp != null && _state.peerIp!.isNotEmpty;
@@ -447,6 +490,7 @@ class VoiceCallEngine extends ChangeNotifier {
         final bd = ByteData.sublistView(dg.data, 0, _headerBytes);
         final magic = bd.getInt32(0, Endian.big);
         if (magic != _voiceMagic && magic != _videoMagic) continue;
+        final packetSeq = bd.getInt32(4, Endian.big);
 
         final remoteAddr = dg.address.address;
         if (_state.phase == VoiceCallPhase.outgoingRinging) {
@@ -478,7 +522,9 @@ class VoiceCallEngine extends ChangeNotifier {
         if (dg.data.length > _headerBytes) {
           final payload = Uint8List.sublistView(dg.data, _headerBytes);
           if (magic == _voiceMagic) {
-            PlatformBridge.writeAudioPcm(payload);
+            if (packetSeq >= 0) {
+              _enqueueVoiceJitterFrame(packetSeq, payload);
+            }
             _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
             _dirtyCounters = true;
           } else if (magic == _videoMagic) {
@@ -512,7 +558,6 @@ class VoiceCallEngine extends ChangeNotifier {
 
       final targetIp = _state.peerIp;
       final socket = _udpSocket;
-      var udpAttempted = false;
       if (targetIp != null && targetIp.isNotEmpty && socket != null) {
         final frame = Uint8List(_headerBytes + payload.length);
         final bd = ByteData.sublistView(frame, 0, _headerBytes);
@@ -521,25 +566,9 @@ class VoiceCallEngine extends ChangeNotifier {
         frame.setRange(_headerBytes, frame.length, payload);
         try {
           socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
-          udpAttempted = true;
+          _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
+          _dirtyCounters = true;
         } catch (_) {}
-      }
-
-      // Automatic TCP/Mesh fallback if UDP hasn't received audio yet (e.g. strict Linux firewall or relay)
-      final startedAt = _callStartedAt;
-      final useTcpFallback = targetIp == null ||
-          targetIp.isEmpty ||
-          (_state.packetsReceived == 0 &&
-              startedAt != null &&
-              DateTime.now().difference(startedAt).inMilliseconds > 1200);
-
-      if (useTcpFallback && onSendTcpVoicePcm != null) {
-        unawaited(onSendTcpVoicePcm!.call(_state.peerUsername, payload));
-      }
-
-      if (udpAttempted || useTcpFallback) {
-        _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
-        _dirtyCounters = true;
       }
     });
 
@@ -580,16 +609,12 @@ class VoiceCallEngine extends ChangeNotifier {
       }
       localVideoFrame.value = jpegBytes;
 
-      final now = DateTime.now();
       final targetIp = _state.peerIp;
       final socket = _udpSocket;
-      final useDirectUdp = targetIp != null &&
+      if (targetIp != null &&
           targetIp.isNotEmpty &&
           socket != null &&
-          jpegBytes.length <= 24000;
-
-      var sent = false;
-      if (useDirectUdp) {
+          jpegBytes.length <= 24000) {
         try {
           final frame = Uint8List(_headerBytes + jpegBytes.length);
           final bd = ByteData.sublistView(frame, 0, _headerBytes);
@@ -597,29 +622,9 @@ class VoiceCallEngine extends ChangeNotifier {
           bd.setInt32(4, _seq++, Endian.big);
           frame.setRange(_headerBytes, frame.length, jpegBytes);
           socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
-          sent = true;
+          _state = _state.copyWith(videoFramesSent: _state.videoFramesSent + 1);
+          _dirtyCounters = true;
         } catch (_) {}
-      }
-
-      // If multi-hop relay or UDP unreachable, stream at ~5 fps via TCP fallback
-      final throttleMs = useDirectUdp ? 1800 : 180;
-      final allowTcp = !useDirectUdp ||
-          (_state.videoFramesReceived == 0 &&
-              (_lastVideoSentAt == null ||
-                  now.difference(_lastVideoSentAt!).inMilliseconds >= throttleMs));
-
-      if (allowTcp && onSendTcpVideoFrame != null && jpegBytes.length <= 48000) {
-        if (_lastVideoSentAt == null ||
-            now.difference(_lastVideoSentAt!).inMilliseconds >= 180) {
-          _lastVideoSentAt = now;
-          unawaited(onSendTcpVideoFrame!.call(_state.peerUsername, jpegBytes));
-          sent = true;
-        }
-      }
-
-      if (sent) {
-        _state = _state.copyWith(videoFramesSent: _state.videoFramesSent + 1);
-        _dirtyCounters = true;
       }
     });
 

@@ -29,6 +29,7 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.GeomagneticField
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -197,7 +198,34 @@ class MainActivity : FlutterFragmentActivity() {
     private var gnssStatusCallback: Any? = null
     @Volatile private var gnssUsedCount: Int = 0
     @Volatile private var gnssVisibleCount: Int = 0
+    @Volatile private var lastCachedGpsLocation: Location? = null
     private val gpsPollingActive = AtomicBoolean(false)
+    private var screenReceiverRegistered = false
+    private val discoveryPulseStopRunnable = Runnable {
+        val manager = wifiP2pManager
+        val channel = p2pChannel
+        if (manager != null && channel != null) {
+            runCatching { manager.stopPeerDiscovery(channel, null) }
+        }
+    }
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val isOn = when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> true
+                Intent.ACTION_SCREEN_OFF -> false
+                else -> isDeviceScreenInteractive()
+            }
+            mainHandler.post {
+                eventSink?.success(
+                    mapOf(
+                        "event" to "screenState",
+                        "isScreenOn" to isOn
+                    )
+                )
+            }
+        }
+    }
 
     private var sosVibrator: Vibrator? = null
     private val sosAlarmRunning = AtomicBoolean(false)
@@ -265,6 +293,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        registerScreenStateReceiver()
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/wifi_p2p_events")
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -405,6 +434,15 @@ class MainActivity : FlutterFragmentActivity() {
                         removeWifiDirectGroup()
                         result.success(true)
                     }
+                    "triggerWifiDirectDiscoveryPulse" -> {
+                        val durationMs = (call.argument<Number>("durationMs")?.toLong() ?: 2500L)
+                            .coerceIn(1000L, 6000L)
+                        result.success(triggerWifiDirectDiscoveryPulse(durationMs))
+                    }
+                    "releaseWifiDirectTransferSession" -> {
+                        releaseWifiDirectTransferSession()
+                        result.success(true)
+                    }
                     "getBlePhyCapabilities" -> {
                         result.success(getBlePhyCapabilities())
                     }
@@ -527,6 +565,9 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     "getBatteryTelemetry" -> {
                         result.success(readBatteryTelemetry())
+                    }
+                    "isScreenInteractive" -> {
+                        result.success(isDeviceScreenInteractive())
                     }
                     "getHealthDiagnostics" -> {
                         result.success(collectHealthDiagnostics())
@@ -996,6 +1037,61 @@ class MainActivity : FlutterFragmentActivity() {
         val manager = wifiP2pManager ?: return
         val channel = p2pChannel ?: return
         runCatching { manager.removeGroup(channel, null) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun triggerWifiDirectDiscoveryPulse(durationMs: Long): Boolean {
+        if (!hasWifiDiscoveryPermissions()) return false
+        initWifiP2p()
+        val manager = wifiP2pManager ?: return false
+        val channel = p2pChannel ?: return false
+        mainHandler.removeCallbacks(discoveryPulseStopRunnable)
+        var ok = false
+        runCatching {
+            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = Unit
+                override fun onFailure(reason: Int) = Unit
+            })
+            ok = true
+        }
+        if (ok) {
+            mainHandler.postDelayed(discoveryPulseStopRunnable, durationMs)
+        }
+        return ok
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun releaseWifiDirectTransferSession() {
+        mainHandler.removeCallbacks(discoveryPulseStopRunnable)
+        runCatching { hotspotReservation?.close() }
+        hotspotReservation = null
+        val manager = wifiP2pManager ?: return
+        val channel = p2pChannel ?: return
+        runCatching { manager.stopPeerDiscovery(channel, null) }
+        runCatching { manager.cancelConnect(channel, null) }
+        runCatching { manager.removeGroup(channel, null) }
+    }
+
+    private fun isDeviceScreenInteractive(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isInteractive
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiverRegistered = true
+        }
     }
 
     private fun getBlePhyCapabilities(): Map<String, Any> {
@@ -2596,6 +2692,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun locationToMap(loc: Location): Map<String, Any> {
+        lastCachedGpsLocation = loc
         return mapOf(
             "lat" to loc.latitude,
             "lng" to loc.longitude,
@@ -2774,7 +2871,18 @@ class MainActivity : FlutterFragmentActivity() {
 
                 if (computed && now - lastEmit >= 75L) {
                     lastEmit = now
-                    val deg = ((Math.toDegrees(orientation[0].toDouble()) + 360.0) % 360.0)
+                    val loc = lastCachedGpsLocation
+                    val declination = if (loc != null) {
+                        GeomagneticField(
+                            loc.latitude.toFloat(),
+                            loc.longitude.toFloat(),
+                            if (loc.hasAltitude()) loc.altitude.toFloat() else 0f,
+                            now
+                        ).declination.toDouble()
+                    } else {
+                        0.0
+                    }
+                    val deg = ((Math.toDegrees(orientation[0].toDouble()) + declination + 360.0) % 360.0)
                     mainHandler.post {
                         compassEventSink?.success(deg)
                     }
@@ -3074,6 +3182,11 @@ class MainActivity : FlutterFragmentActivity() {
         stopWifiAware()
         if (multicastLock?.isHeld == true) {
             runCatching { multicastLock?.release() }
+        }
+        mainHandler.removeCallbacks(discoveryPulseStopRunnable)
+        if (screenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenStateReceiver) }
+            screenReceiverRegistered = false
         }
         if (receiverRegistered) {
             runCatching { unregisterReceiver(p2pReceiver) }

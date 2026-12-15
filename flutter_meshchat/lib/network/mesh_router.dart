@@ -126,6 +126,19 @@ class MeshRouter {
         type == MeshPacketType.videoChunk;
   }
 
+  static bool isCallPacket(MeshPacketType type) {
+    return type == MeshPacketType.callOffer ||
+        type == MeshPacketType.callAccept ||
+        type == MeshPacketType.callDecline ||
+        type == MeshPacketType.callEnd ||
+        type == MeshPacketType.videoCallOffer ||
+        type == MeshPacketType.videoCallAccept ||
+        type == MeshPacketType.videoCallDecline ||
+        type == MeshPacketType.videoCallEnd ||
+        type == MeshPacketType.voicePcm ||
+        type == MeshPacketType.videoFrame;
+  }
+
   static bool isPriorityControlOrChat(MeshPacketType type) {
     return type == MeshPacketType.sosAlert ||
         type == MeshPacketType.sosStop ||
@@ -714,6 +727,7 @@ class MeshRouter {
     required String localUsername,
     required bool meshExtenderEnabled,
     required bool canRelayForBattery,
+    bool allowBulkMediaRelay = true,
     int maxConfiguredHops = unlimitedHops,
     int linkRssiDbm = -50,
   }) {
@@ -745,6 +759,21 @@ class MeshRouter {
 
     if (hasVisitedNode(packet, normLocal)) {
       return DuplicateDroppedDecision();
+    }
+
+    // Direct-only (1-hop Wi-Fi) call enforcement: reject BLE and multi-hop relay of calls
+    if (isCallPacket(packet.type)) {
+      if (fromLinkId.startsWith('ble:') || packet.hopCount > 0) {
+        return RelayBlockedDecision(
+          'Calls require direct 1-hop Wi-Fi connection (BLE/relay blocked)',
+        );
+      }
+      if (normReceiver == normLocal) {
+        return DeliverToLocalDecision(packet);
+      }
+      return RelayBlockedDecision(
+        'Calls are direct 1-hop Wi-Fi only (no multi-hop forwarding)',
+      );
     }
 
     final effectiveMax = resolveEffectiveMaxHops(packet, maxConfiguredHops);
@@ -911,18 +940,25 @@ class MeshRouter {
       return DeliverToLocalDecision(packet);
     }
 
-    if (!meshExtenderEnabled) {
+    final isEmergencySos = packet.type == MeshPacketType.sosAlert ||
+        packet.type == MeshPacketType.sosStop;
+    if (!meshExtenderEnabled && !isEmergencySos) {
       return isBroadcastOrGroup
           ? DeliverToLocalDecision(packet)
           : RelayBlockedDecision('Mesh Extender OFF');
     }
-    if (!canRelayForBattery) {
+    if (!canRelayForBattery && !isEmergencySos) {
       return isBroadcastOrGroup
           ? DeliverToLocalDecision(packet)
-          : RelayBlockedDecision('Battery saver threshold active');
+          : RelayBlockedDecision('Daily battery budget / saver threshold active');
     }
 
     final heavyMedia = isHeavyMediaPacket(packet.type);
+    if (heavyMedia && !allowBulkMediaRelay) {
+      return RelayBlockedDecision(
+        'Bulk media relay paused (battery < 20% or 50 MB rest cooldown)',
+      );
+    }
     final hasTargetedUnicastRoute =
         !isBroadcastOrGroup && _routes.containsKey(normReceiver);
     int? relayHopCap = effectiveMax;

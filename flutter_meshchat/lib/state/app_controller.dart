@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/crypto/crypto_service.dart';
@@ -244,15 +245,25 @@ class AppController extends ChangeNotifier {
         ),
       );
       await _loadSettings().timeout(const Duration(seconds: 3));
-      final activeUsername = await db
+      final prefs = await SharedPreferences.getInstance();
+      var activeUsername = await db
           .getSetting('active_username')
           .timeout(const Duration(seconds: 3));
+      if ((activeUsername == null || activeUsername.isEmpty) &&
+          (prefs.getBool('user_logged_in') ?? false)) {
+        final savedUser = prefs.getString('saved_username') ?? '';
+        if (savedUser.isNotEmpty) {
+          activeUsername = savedUser;
+          await db.setSetting('active_username', savedUser);
+        }
+      }
       if (activeUsername != null && activeUsername.isNotEmpty) {
         final loaded = await db
             .getAccount(activeUsername)
             .timeout(const Duration(seconds: 3));
         if (loaded != null) {
           _account = await _ensureAccountSigningKeys(loaded);
+          await _persistAutoLoginPrefs(_account!);
         }
       }
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
@@ -301,6 +312,26 @@ class AppController extends ChangeNotifier {
     } finally {
       notifyListeners();
     }
+  }
+
+  Future<void> _persistAutoLoginPrefs(LocalAccount account) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('user_logged_in', true);
+      await prefs.setString('saved_username', account.username);
+      await prefs.setString('saved_peer_id', account.username);
+      await prefs.setString('saved_display_name', account.displayName);
+    } catch (_) {}
+  }
+
+  Future<void> _clearAutoLoginPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('user_logged_in', false);
+      await prefs.remove('saved_username');
+      await prefs.remove('saved_peer_id');
+      await prefs.remove('saved_display_name');
+    } catch (_) {}
   }
 
   Future<void> activateSilentRelayFromFirstLaunch() async {
@@ -521,6 +552,7 @@ class AppController extends ChangeNotifier {
 
       await db.saveAccount(account);
       await db.setSetting('active_username', account.username);
+      await _persistAutoLoginPrefs(account);
 
       // Immediately unlock UI & transition to Chats / Home screen (< 1s)
       _account = account;
@@ -569,6 +601,7 @@ class AppController extends ChangeNotifier {
 
       final readyAccount = await _ensureAccountSigningKeys(existing);
       await db.setSetting('active_username', readyAccount.username);
+      await _persistAutoLoginPrefs(readyAccount);
 
       _account = readyAccount;
       _isAppLocked = false;
@@ -613,6 +646,7 @@ class AppController extends ChangeNotifier {
     if (current == null || clean.isEmpty) return;
     final updated = current.copyWith(displayName: clean);
     await db.saveAccount(updated);
+    await _persistAutoLoginPrefs(updated);
     _account = updated;
     notifyListeners();
     unawaited(_syncMeshSafely());
@@ -651,6 +685,7 @@ class AppController extends ChangeNotifier {
       await meshEngine.stopMesh().timeout(const Duration(milliseconds: 900));
     } catch (_) {}
     await db.setSetting('active_username', '');
+    await _clearAutoLoginPrefs();
     _account = null;
     _isAppLocked = false;
     _backgroundedAt = null;
@@ -1462,10 +1497,19 @@ class AppController extends ChangeNotifier {
       if (_gpsSub == null) {
         _gpsSub = PlatformBridge.gpsLocationStream().listen((fix) {
           if (!fix.isHighPrecision) return;
-          final hadNoFix = meshEngine.latestOwnGps == null;
+          final prev = meshEngine.latestOwnGps;
+          final hadNoFix = prev == null;
+          final movedEnough = prev != null &&
+              OfflineLocationHelper.distanceMeters(
+                    prev.lat,
+                    prev.lng,
+                    fix.lat,
+                    fix.lng,
+                  ) >=
+                  5.0;
           meshEngine.updateOwnGpsFix(fix);
           _recordBreadcrumbTick(candidateFix: fix);
-          if (hadNoFix) {
+          if (hadNoFix || movedEnough) {
             unawaited(meshEngine.syncOwnGpsToMesh(force: true));
           }
           notifyListeners();
