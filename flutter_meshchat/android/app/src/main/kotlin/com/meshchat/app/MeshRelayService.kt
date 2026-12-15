@@ -155,12 +155,6 @@ class MeshRelayService : Service() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stopIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, MeshRelayService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
         val role = when {
             wakeupStatus != null -> wakeupStatus
             rescueMode -> "Disaster Rescue Relay"
@@ -177,7 +171,6 @@ class MeshRelayService : Service() {
             .setSilent(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Stop Service", stopIntent)
             .build()
     }
 

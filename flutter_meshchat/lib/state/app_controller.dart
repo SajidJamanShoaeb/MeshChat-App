@@ -370,18 +370,41 @@ class AppController extends ChangeNotifier {
     await ensureZeroFrictionStart(forceHardwarePrompt: true);
   }
 
+  Future<void> toggleMeshAutoPilot(bool enabled) async {
+    await updateSettings(_settings.copyWith(meshEnabled: enabled));
+  }
+
+  Future<void> startManualOfflineHotspot() async {
+    if (!_settings.meshEnabled) {
+      await updateSettings(_settings.copyWith(meshEnabled: true));
+    }
+    await meshEngine.startManualOfflineHotspot();
+    notifyListeners();
+  }
+
+  Future<void> stopManualOfflineHotspot() async {
+    await meshEngine.stopManualOfflineHotspot();
+    notifyListeners();
+  }
+
   Future<void> scanMeshNow() async {
     if (!_settings.meshEnabled) {
       await updateSettings(_settings.copyWith(meshEnabled: true));
     }
-    await ensureZeroFrictionStart(forceHardwarePrompt: true);
+    await ensureZeroFrictionStart(
+      forceHardwarePrompt: false,
+      userInitiatedScan: true,
+    );
   }
 
   /// Zero-Friction Start:
   /// 1. Check & request runtime permissions (skipped on Windows/Linux)
-  /// 2. Auto-prompt GPS/Location -> Wi-Fi -> Bluetooth ON (skipped on Windows/Linux)
-  /// 3. Start Auto-Mesh & trigger discovery scan immediately
-  Future<void> ensureZeroFrictionStart({bool forceHardwarePrompt = false}) async {
+  /// 2. Only prompt system radio settings when explicitly requested (`forceHardwarePrompt: true`)
+  /// 3. Start Auto-Mesh & silently discover on existing Wi-Fi LAN + BLE without interrupting internet/audio
+  Future<void> ensureZeroFrictionStart({
+    bool forceHardwarePrompt = false,
+    bool userInitiatedScan = false,
+  }) async {
     if (_hardwarePromptRunning) return;
     _hardwarePromptRunning = true;
     try {
@@ -393,7 +416,7 @@ class AppController extends ChangeNotifier {
         _hasPermissions = permOk || meshEngine.isRunning;
         notifyListeners();
 
-        if (forceHardwarePrompt || !_didAutoPromptThisSession) {
+        if (forceHardwarePrompt && !_didAutoPromptThisSession) {
           _didAutoPromptThisSession = true;
           await PlatformBridge.ensureHardwareServicesEnabled();
         }
@@ -402,8 +425,8 @@ class AppController extends ChangeNotifier {
       }
 
       await _syncMeshSafely();
-      if (_account != null && hasPermissions) {
-        await meshEngine.manualScanBurst();
+      if (_account != null && hasPermissions && _settings.meshEnabled) {
+        await meshEngine.manualScanBurst(userInitiated: userInitiatedScan);
         unawaited(meshEngine.reconnectSavedFriendsBurst());
       }
     } catch (_) {

@@ -87,19 +87,6 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                                 ),
                               ),
                             ),
-                            Switch(
-                              value: controller.settings.meshEnabled,
-                              onChanged: (v) => controller.updateSettings(
-                                controller.settings.copyWith(meshEnabled: v),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            FilledButton.tonalIcon(
-                              onPressed: controller.scanMeshNow,
-                              icon: const Icon(Icons.radar),
-                              label: const Text('Scan'),
-                            ),
-                            const SizedBox(width: 6),
                             IconButton.filledTonal(
                               tooltip: 'My QR & Scan Friend',
                               onPressed: () {
@@ -115,15 +102,52 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                           ],
                         ),
                         const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            FilledButton.tonalIcon(
+                              onPressed: controller.scanMeshNow,
+                              icon: const Icon(Icons.radar, size: 18),
+                              label: const Text('Scan'),
+                            ),
+                            if (engine.isManualHotspotActive ||
+                                engine.isWifiGroupOwner)
+                              FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor:
+                                      theme.colorScheme.tertiaryContainer,
+                                  foregroundColor:
+                                      theme.colorScheme.onTertiaryContainer,
+                                ),
+                                onPressed: controller.stopManualOfflineHotspot,
+                                icon: const Icon(
+                                  Icons.portable_wifi_off,
+                                  size: 18,
+                                ),
+                                label: const Text('Stop Offline Hotspot'),
+                              )
+                            else
+                              OutlinedButton.icon(
+                                onPressed: controller.startManualOfflineHotspot,
+                                icon: const Icon(
+                                  Icons.wifi_tethering,
+                                  size: 18,
+                                ),
+                                label: const Text('Start Offline Hotspot'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
                         Text(
                           'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
+                          'Wi-Fi Mode: ${engine.isManualHotspotActive || engine.isWifiGroupOwner ? "Offline Hotspot Active" : (engine.isConnectedToRegularWifi ? "Existing Wi-Fi LAN (Internet Safe)" : "Standby / BLE Ready")}\n'
                           'Routes: ${allRoutes.length}  •  '
-                          'Packets Relayed: ${engine.packetsRelayed}\n'
-                          'Max Hops: ${controller.settings.isUnlimitedHops ? "Unlimited" : "${controller.settings.hopLimit}"}  •  '
-                          'Relay Queue: ${engine.queuedRelayCount} (50 pkt/s cap)\n'
+                          'Packets Relayed: ${engine.packetsRelayed}  •  '
+                          'Max Hops: ${controller.settings.isUnlimitedHops ? "Unlimited" : "${controller.settings.hopLimit}"}\n'
+                          'Relay Queue: ${engine.queuedRelayCount} (50 pkt/s cap)  •  '
                           'BLE PHY: ${engine.blePhyLabel}'
-                          '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}'
-                          '${engine.isWifiGroupOwner ? "  •  Wi-Fi Direct Group Owner" : ""}\n'
+                          '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}\n'
                           'Cluster Clients: ${engine.connectedWifiClusterClientCount}/${WifiMeshEngine.maxClusterClients}'
                           '${engine.isWifiClusterFull ? " (FULL • Secondary Bridge Active)" : ""}  •  '
                           'Bridge: ${engine.clusterBridgeModeLabel}\n'

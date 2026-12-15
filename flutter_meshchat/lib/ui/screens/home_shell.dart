@@ -117,6 +117,8 @@ class _HomeShellState extends State<HomeShell> {
 
             final mainBody = Column(
               children: [
+                if (_tabIndex != 3)
+                  _MeshAutoPilotHeaderBar(controller: ctrl),
                 if (sosAlerts.isNotEmpty)
                   _SosAlertBanner(
                     alerts: sosAlerts,
@@ -1546,3 +1548,82 @@ class _FriendTile extends StatelessWidget {
     );
   }
 }
+
+class _MeshAutoPilotHeaderBar extends StatelessWidget {
+  final AppController controller;
+  const _MeshAutoPilotHeaderBar({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final engine = controller.meshEngine;
+    final enabled = controller.settings.meshEnabled;
+    final peerCount = engine.activeMeshPeerCount;
+    final statusDetail = !enabled
+        ? 'Paused — Wi-Fi & Bluetooth untouched'
+        : (engine.isManualHotspotActive || engine.isWifiGroupOwner)
+            ? 'Offline Hotspot Active • $peerCount ${peerCount == 1 ? "peer" : "peers"}'
+            : engine.isConnectedToRegularWifi
+                ? 'Coexisting on Wi-Fi LAN • $peerCount ${peerCount == 1 ? "peer" : "peers"}'
+                : 'BLE + Wi-Fi Ready • $peerCount ${peerCount == 1 ? "peer" : "peers"}';
+
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.45),
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 9,
+              height: 9,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: enabled
+                    ? AppTheme.meshAccentMint
+                    : theme.colorScheme.outline,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Mesh Auto-Pilot',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  Text(
+                    statusDetail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontSize: 11,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Switch(
+              key: const Key('mesh_autopilot_switch'),
+              value: enabled,
+              onChanged: controller.toggleMeshAutoPilot,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+

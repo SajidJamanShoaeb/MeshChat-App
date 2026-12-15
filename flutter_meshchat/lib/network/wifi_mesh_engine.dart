@@ -230,6 +230,9 @@ class WifiMeshEngine extends ChangeNotifier {
   bool _isRunning = false;
   bool _isAppForeground = true;
   bool _hotspotTaskRunning = false;
+  bool _manualHotspotActive = false;
+  bool _isConnectedToRegularWifi = false;
+  bool _hasPendingDirectTransferRequest = false;
   int _packetsRelayed = 0;
   String? _localIp;
   Set<String> _localIps = {};
@@ -270,6 +273,8 @@ class WifiMeshEngine extends ChangeNotifier {
   bool get hasUdpSocketBound => _udpSocket != null;
   bool get internetSosBridgeConnected => _internetSosBridge.isConnected;
   bool get isLowPowerStandby => _isLowPowerStandby;
+  bool get isManualHotspotActive => _manualHotspotActive;
+  bool get isConnectedToRegularWifi => _isConnectedToRegularWifi;
   SosScope get activeSelfSosScope => _activeSelfSosScope;
   Set<String> get blockedUsernames => Set.unmodifiable(_blockedUsernames);
   bool isPeerBlocked(String username) =>
@@ -733,8 +738,11 @@ class WifiMeshEngine extends ChangeNotifier {
     await loadBlockedPeers(account.username);
     await _ensureLocalDeviceId();
     await _refreshLocalIps();
+    final onRegularWifi = await _hasExistingWifiNetwork();
     _statusBanner = Platform.isAndroid
-        ? 'Android Wi-Fi Direct + BLE GATT Mesh Active'
+        ? (onRegularWifi
+            ? 'Wi-Fi LAN + BLE Mesh Active'
+            : 'Android Wi-Fi + BLE GATT Mesh Active')
         : 'Desktop BLE GATT + Wi-Fi mDNS Mesh Active';
 
     await _startTcpServer();
@@ -902,10 +910,13 @@ class WifiMeshEngine extends ChangeNotifier {
     if (Platform.isAndroid) {
       unawaited(PlatformBridge.startCodedPhyMesh(account.username));
     }
+    final onRegularWifi = await _hasExistingWifiNetwork();
     _statusBanner = Platform.isAndroid
         ? (_settings.disasterRescueModeEnabled
             ? 'Disaster Active Rescue Relay Mode'
-            : 'Android Wi-Fi Direct + BLE GATT Mesh Active')
+            : (onRegularWifi
+                ? 'Wi-Fi LAN + BLE Mesh Active'
+                : 'Android Wi-Fi + BLE GATT Mesh Active'))
         : 'Desktop BLE GATT + Wi-Fi mDNS Mesh Active';
     unawaited(_sendUdpPresenceBeacon());
     unawaited(_probeSubnetGatewaysTcp());
@@ -1049,6 +1060,9 @@ class WifiMeshEngine extends ChangeNotifier {
     _transferProgress.clear();
     _incomingVideoTransfers.clear();
     _isWifiGroupOwner = false;
+    _manualHotspotActive = false;
+    _isConnectedToRegularWifi = false;
+    _hasPendingDirectTransferRequest = false;
     _activeWifiGroupOwnerUsername = null;
     _wifiDirectSsid = null;
     _wifiDirectPassphrase = null;
@@ -1112,13 +1126,18 @@ class WifiMeshEngine extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> manualScanBurst() async {
+  Future<void> manualScanBurst({bool userInitiated = false}) async {
     final self = _account;
     if (self == null) return;
     await _ensureLocalDeviceId();
     _localIp = await _findLocalWifiIp();
     await _ensurePersistentListenersAlive();
-    _appendEvent('Manual scan triggered (BLE + Wi-Fi Direct / mDNS / Hotspot)');
+    final hasExistingWifi = await _hasExistingWifiNetwork();
+    _appendEvent(
+      hasExistingWifi
+          ? 'Silent LAN scan on existing Wi-Fi ($_localIp) + BLE (internet untouched)'
+          : 'Mesh scan triggered (BLE + Wi-Fi mDNS / UDP discovery)',
+    );
     notifyListeners();
 
     unawaited(
@@ -1130,17 +1149,21 @@ class WifiMeshEngine extends ChangeNotifier {
         localDeviceId: _localDeviceId,
         wifiIp: _localIp,
         wifiIps: _localIps.toList(),
-        forceLinuxBtEnable: true,
+        forceLinuxBtEnable: userInitiated,
       ),
     );
     await _sendUdpPresenceBeacon();
     unawaited(_probeSubnetGatewaysTcp());
 
-    if (Platform.isLinux) {
-      unawaited(_startLinuxHotspotWithTelemetry());
-    } else if (Platform.isAndroid) {
+    if (Platform.isAndroid) {
       await PlatformBridge.discoverDnsSd();
-      unawaited(_scanAndAutoConnectMeshHotspot());
+      // Never switch off an active regular Wi-Fi router/hotspot unless user
+      // explicitly started Offline Hotspot or is in an active SOS off-grid.
+      if (!hasExistingWifi && (_manualHotspotActive || _isSelfSosActive)) {
+        unawaited(_scanAndAutoConnectMeshHotspot());
+      }
+    } else if (Platform.isLinux && !hasExistingWifi && _manualHotspotActive) {
+      unawaited(_startLinuxHotspotWithTelemetry());
     }
     notifyListeners();
   }
@@ -1194,7 +1217,6 @@ class WifiMeshEngine extends ChangeNotifier {
     }
 
     if (Platform.isAndroid) {
-      unawaited(_evaluateDynamicGroupOwnerElection());
       if (_settings.disasterRescueModeEnabled && !_isBatteryRevertCheckRunning) {
         _isBatteryRevertCheckRunning = true;
         unawaited(() async {
@@ -1334,6 +1356,101 @@ class WifiMeshEngine extends ChangeNotifier {
     return 'wlan0';
   }
 
+  Future<bool> _hasExistingWifiNetwork() async {
+    await _refreshLocalIps();
+    if (Platform.isAndroid) {
+      final status = await PlatformBridge.getWifiConnectionStatus();
+      final hasRegular = status['hasRegularWifi'] as bool? ?? false;
+      final hasAny = status['hasAnyWifiConnection'] as bool? ?? false;
+      _isConnectedToRegularWifi = hasRegular;
+      if (hasRegular) return true;
+      if (hasAny && !_isWifiGroupOwner && !_manualHotspotActive) {
+        return true;
+      }
+      return _localIp != null &&
+          !_localIp!.startsWith('10.42.0.') &&
+          !_localIp!.startsWith('192.168.49.') &&
+          !_isWifiGroupOwner;
+    }
+    final onLan = _localIp != null &&
+        !_localIp!.startsWith('10.42.0.') &&
+        !_isWifiGroupOwner &&
+        !_manualHotspotActive;
+    _isConnectedToRegularWifi = onLan;
+    return onLan;
+  }
+
+  Future<void> startManualOfflineHotspot() async {
+    final self = _account;
+    if (self == null) return;
+    if (!_isRunning) {
+      await _startMesh(self);
+    }
+    _manualHotspotActive = true;
+    await _ensureLocalDeviceId();
+    if (Platform.isLinux) {
+      await _startLinuxHotspotWithTelemetry();
+      _statusBanner = 'Offline Hotspot Active';
+      notifyListeners();
+      return;
+    }
+    if (Platform.isAndroid) {
+      _appendEvent('Starting manual Offline Hotspot / Wi-Fi Direct group...');
+      notifyListeners();
+      final res = await PlatformBridge.createWifiDirectGroup();
+      final ssid = res['ssid'] as String? ?? '';
+      final pwd = res['passphrase'] as String? ?? '';
+      final gwIp = res['ip'] as String? ?? '192.168.49.1';
+      if (ssid.isNotEmpty) {
+        _isWifiGroupOwner = true;
+        _activeWifiGroupOwnerUsername = self.username;
+        _wifiDirectSsid = ssid;
+        _wifiDirectPassphrase = pwd;
+        _wifiDirectGwIp = gwIp;
+        await _bleService.broadcastRawFrameToBleOnlyPeers(
+          {
+            't': 'wifi_cred',
+            'u': self.username,
+            'did': _localDeviceId,
+            'ssid': ssid,
+            'pwd': pwd,
+            'gw': gwIp,
+            'clients': connectedWifiClusterClientCount,
+            'max': maxClusterClients,
+            'full': isWifiClusterFull,
+          },
+          includeWifiPeers: true,
+        );
+      }
+      await _rebindDiscoveryAfterNetworkChange(reason: 'Manual Offline Hotspot');
+      _statusBanner = 'Offline Hotspot Active';
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopManualOfflineHotspot() async {
+    _manualHotspotActive = false;
+    _hasPendingDirectTransferRequest = false;
+    _isWifiGroupOwner = false;
+    _activeWifiGroupOwnerUsername = null;
+    _wifiDirectSsid = null;
+    _wifiDirectPassphrase = null;
+    _wifiDirectGwIp = null;
+    if (Platform.isAndroid) {
+      await PlatformBridge.removeWifiDirectGroup();
+      await PlatformBridge.stopLocalOnlyHotspot();
+    }
+    await _rebindDiscoveryAfterNetworkChange(reason: 'Normal Wi-Fi Coexistence');
+    final onRegularWifi = await _hasExistingWifiNetwork();
+    _statusBanner = _isRunning
+        ? (onRegularWifi
+            ? 'Wi-Fi LAN + BLE Mesh Active'
+            : 'Android Wi-Fi + BLE GATT Mesh Active')
+        : 'Wi-Fi + BLE Mesh Idle';
+    _appendEvent('Stopped manual Offline Hotspot — restored normal Wi-Fi coexistence');
+    notifyListeners();
+  }
+
   Future<void> startLinuxHotspot() => _startLinuxHotspotWithTelemetry();
 
   Future<void> _startLinuxHotspotWithTelemetry() async {
@@ -1395,6 +1512,12 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _scanAndAutoConnectMeshHotspot() async {
     if (_hotspotTaskRunning) return;
+    if (!_manualHotspotActive &&
+        !_isSelfSosActive &&
+        !_hasPendingDirectTransferRequest &&
+        await _hasExistingWifiNetwork()) {
+      return;
+    }
     _hotspotTaskRunning = true;
     try {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1413,6 +1536,7 @@ class WifiMeshEngine extends ChangeNotifier {
           _evaluateDynamicGroupOwnerElection(
             force: true,
             bypassExistingClusterCheck: true,
+            allowWhenNoWifiTransfer: true,
           ),
         );
         notifyListeners();
@@ -1433,9 +1557,6 @@ class WifiMeshEngine extends ChangeNotifier {
       } catch (_) {}
 
       if (currentSsid == targetSsid) {
-        try {
-          await WiFiForIoTPlugin.forceWifiUsage(true);
-        } catch (_) {}
         await _rebindDiscoveryAfterNetworkChange(reason: targetSsid);
         _appendEvent('Hotspot status: Connected to $targetSsid ($_localIp)');
         notifyListeners();
@@ -1443,7 +1564,7 @@ class WifiMeshEngine extends ChangeNotifier {
       }
 
       _appendEvent(
-        'Hotspot status: Found $targetSsid — auto-connecting via wifi_iot...',
+        'Hotspot status: Found $targetSsid — connecting for off-grid relay...',
       );
       notifyListeners();
 
@@ -1455,9 +1576,6 @@ class WifiMeshEngine extends ChangeNotifier {
       ).timeout(const Duration(seconds: 12), onTimeout: () => false);
 
       if (ok) {
-        try {
-          await WiFiForIoTPlugin.forceWifiUsage(true);
-        } catch (_) {}
         for (var i = 0; i < 4; i++) {
           await _refreshLocalIps();
           if (_localIp != null &&
@@ -1470,7 +1588,7 @@ class WifiMeshEngine extends ChangeNotifier {
         _appendEvent('Hotspot status: Connected to $targetSsid ($_localIp)');
         await _rebindDiscoveryAfterNetworkChange(reason: targetSsid);
       } else {
-        _appendEvent('Hotspot status: Could not auto-connect to $targetSsid');
+        _appendEvent('Hotspot status: Could not connect to $targetSsid');
       }
     } catch (e) {
       _appendEvent('Hotspot status: Android Wi-Fi scan error ($e)');
@@ -1546,12 +1664,6 @@ class WifiMeshEngine extends ChangeNotifier {
     final targetUser = merged?.username ?? normQueryUser;
     if (targetUser != null && targetUser.isNotEmpty) {
       _removedFriendIds.remove(targetUser);
-    }
-
-    if (Platform.isAndroid && _localIp != null && _localIp!.startsWith('10.42.0.')) {
-      try {
-        await WiFiForIoTPlugin.forceWifiUsage(true);
-      } catch (_) {}
     }
 
     final lockedIp = targetUser != null ? _resolveLockedWifiIp(targetUser) : null;
@@ -2094,9 +2206,16 @@ class WifiMeshEngine extends ChangeNotifier {
       }
 
       _appendEvent('Peer @$norm went Offline ($reason)');
-      if (wasGo && Platform.isAndroid) {
-        _appendEvent('Group Owner @$norm left — re-electing new Wi-Fi GO');
-        unawaited(_evaluateDynamicGroupOwnerElection(force: true));
+      if (wasGo &&
+          Platform.isAndroid &&
+          (_manualHotspotActive || _isSelfSosActive)) {
+        _appendEvent('Group Owner @$norm left — re-electing offline Wi-Fi GO');
+        unawaited(
+          _evaluateDynamicGroupOwnerElection(
+            force: true,
+            allowWhenNoWifiTransfer: true,
+          ),
+        );
       }
       onPeersUpdated?.call();
       notifyListeners();
@@ -2205,12 +2324,23 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> _evaluateDynamicGroupOwnerElection({
     bool force = false,
     bool bypassExistingClusterCheck = false,
+    bool allowWhenNoWifiTransfer = false,
   }) async {
     final self = _account;
     if (!Platform.isAndroid || !_isRunning || self == null) return;
     if (_localIp != null && _localIp!.startsWith('10.42.0.')) return;
     if (_isWifiGroupOwner ||
         (!bypassExistingClusterCheck && _activeSockets.isNotEmpty)) {
+      return;
+    }
+    // Non-intrusive Wi-Fi Coexistence: never tear down or disrupt a regular
+    // Wi-Fi router/hotspot. Only create Wi-Fi Direct / Hotspot when explicitly
+    // requested by user ("Start Offline Hotspot") or off-grid emergency/transfer.
+    if (await _hasExistingWifiNetwork()) return;
+    if (!_manualHotspotActive &&
+        !_isSelfSosActive &&
+        !allowWhenNoWifiTransfer &&
+        !_hasPendingDirectTransferRequest) {
       return;
     }
 
@@ -2308,7 +2438,6 @@ class WifiMeshEngine extends ChangeNotifier {
     }
     if (Platform.isAndroid && !hasWifiOrSocket) {
       unawaited(_bleService.connectAndHandshake(peer.deviceId, force: false));
-      unawaited(_evaluateDynamicGroupOwnerElection());
     }
     _notifyNeighborInRange(peer.username);
     unawaited(_flushPendingRelayQueue());
@@ -2395,11 +2524,16 @@ class WifiMeshEngine extends ChangeNotifier {
         }
         if (Platform.isAndroid &&
             !_isWifiGroupOwner &&
-            _activeWifiGroupOwnerUsername != senderId) {
+            _activeWifiGroupOwnerUsername != senderId &&
+            (_manualHotspotActive ||
+                _isSelfSosActive ||
+                _peersWithPendingOutbox.isNotEmpty ||
+                _hasPendingDirectTransferRequest)) {
           unawaited(
             _evaluateDynamicGroupOwnerElection(
               force: true,
               bypassExistingClusterCheck: true,
+              allowWhenNoWifiTransfer: true,
             ),
           );
         }
@@ -2409,8 +2543,14 @@ class WifiMeshEngine extends ChangeNotifier {
 
       _activeWifiGroupOwnerUsername = senderId;
       _appendEvent('BLE received Wi-Fi Direct credentials for $ssid from @$senderId ($clientCount/$maxClusterClients)');
-      if (Platform.isAndroid &&
-          (_localIp == null || !_localIp!.startsWith('10.42.0.'))) {
+      final shouldJoinOffGridCluster = Platform.isAndroid &&
+          (_localIp == null || !_localIp!.startsWith('10.42.0.')) &&
+          (_isSelfSosActive ||
+              _manualHotspotActive ||
+              _peersWithPendingOutbox.isNotEmpty ||
+              _hasPendingDirectTransferRequest) &&
+          !(await _hasExistingWifiNetwork());
+      if (shouldJoinOffGridCluster) {
         unawaited(() async {
           try {
             final currentSsid =
@@ -2423,7 +2563,6 @@ class WifiMeshEngine extends ChangeNotifier {
                 withInternet: false,
               ).timeout(const Duration(seconds: 12), onTimeout: () => false);
             }
-            await WiFiForIoTPlugin.forceWifiUsage(true);
             await _rebindDiscoveryAfterNetworkChange(reason: 'Wi-Fi Direct $ssid');
             await _connectTcp(gw, meshTcpPort);
           } catch (_) {}
@@ -2487,11 +2626,6 @@ class WifiMeshEngine extends ChangeNotifier {
         _appendEvent(
           'Wi-Fi + BLE upgraded @$senderId -> $syncedWifiIp:$peerPort',
         );
-        if (Platform.isAndroid && syncedWifiIp.startsWith('10.42.0.')) {
-          try {
-            await WiFiForIoTPlugin.forceWifiUsage(true);
-          } catch (_) {}
-        }
         unawaited(_sendUdpBeaconToHost(syncedWifiIp));
         unawaited(() async {
           final tcpUp = await _connectTcp(syncedWifiIp!, peerPort);
@@ -2501,9 +2635,6 @@ class WifiMeshEngine extends ChangeNotifier {
         }());
       } else {
         _appendEvent('BLE Handshake synced @$senderId ($senderName)');
-        if (Platform.isAndroid) {
-          unawaited(_evaluateDynamicGroupOwnerElection());
-        }
       }
       unawaited(_flushPendingRelayQueue());
       notifyListeners();
@@ -2840,8 +2971,15 @@ class WifiMeshEngine extends ChangeNotifier {
         _wifiDirectSsid = null;
         _wifiDirectPassphrase = null;
         _wifiDirectGwIp = null;
-        _appendEvent('Wi-Fi Direct Group dropped — triggering GO re-election');
-        unawaited(_evaluateDynamicGroupOwnerElection(force: true));
+        _appendEvent('Wi-Fi Direct Group dropped');
+        if (_manualHotspotActive || _isSelfSosActive) {
+          unawaited(
+            _evaluateDynamicGroupOwnerElection(
+              force: true,
+              allowWhenNoWifiTransfer: true,
+            ),
+          );
+        }
       }
     } else if (kind == 'bleCodedPeer') {
       final devId = event['deviceId'] as String? ?? '';
@@ -6509,7 +6647,7 @@ class WifiMeshEngine extends ChangeNotifier {
             timeout: const Duration(seconds: 3),
           );
           try {
-            directStreamSocket.setOption(SocketOption.tcpNoDelay, true);
+            directStreamSocket?.setOption(SocketOption.tcpNoDelay, true);
           } catch (_) {}
         } catch (_) {
           directStreamSocket = null;
@@ -6830,22 +6968,31 @@ class WifiMeshEngine extends ChangeNotifier {
           .toList();
     }
 
-    if (links.isEmpty &&
-        wifiIp == null &&
-        (_activeSockets.isNotEmpty || _bleService.hasOpenBleOnlyLink)) {
-      final discovered = await discoverRouteToPeer(
-        targetPeerId,
-        timeout: const Duration(milliseconds: 1400),
-      );
-      if (discovered) {
-        route = _router.getRoute(targetPeerId);
-        if (targetPubKey.isEmpty) {
-          targetPubKey = route?.publicKeyBase64 ?? '';
+    if (links.isEmpty && wifiIp == null) {
+      if (_activeSockets.isNotEmpty || _bleService.hasOpenBleOnlyLink) {
+        final discovered = await discoverRouteToPeer(
+          targetPeerId,
+          timeout: const Duration(milliseconds: 1400),
+        );
+        if (discovered) {
+          route = _router.getRoute(targetPeerId);
+          if (targetPubKey.isEmpty) {
+            targetPubKey = route?.publicKeyBase64 ?? '';
+          }
+          links = _router
+              .resolveOutboundLinks(targetPeerId: targetPeerId)
+              .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
+              .toList();
         }
-        links = _router
-            .resolveOutboundLinks(targetPeerId: targetPeerId)
-            .where((l) => _activeSockets[l] != null && !_activeSockets[l]!.closed)
-            .toList();
+      }
+      if (links.isEmpty && Platform.isAndroid && !(await _hasExistingWifiNetwork())) {
+        _hasPendingDirectTransferRequest = true;
+        unawaited(
+          _evaluateDynamicGroupOwnerElection(
+            force: true,
+            allowWhenNoWifiTransfer: true,
+          ),
+        );
       }
     }
 
@@ -9000,6 +9147,16 @@ class WifiMeshEngine extends ChangeNotifier {
     }
     if (_isLowPowerStandby) {
       await _exitLowPowerStandby(self);
+    }
+    if (Platform.isAndroid &&
+        _activeSockets.isEmpty &&
+        !(await _hasExistingWifiNetwork())) {
+      unawaited(
+        _evaluateDynamicGroupOwnerElection(
+          force: true,
+          allowWhenNoWifiTransfer: true,
+        ),
+      );
     }
 
     await _broadcastSosPacket(batteryPercent: batteryPercent, scope: scope);

@@ -395,6 +395,9 @@ class MainActivity : FlutterFragmentActivity() {
                     "scanWifiSsids" -> {
                         result.success(scanNearbyWifiSsids())
                     }
+                    "getWifiConnectionStatus" -> {
+                        result.success(getWifiConnectionStatus())
+                    }
                     "createWifiDirectGroup" -> {
                         createWifiDirectGroup(result)
                     }
@@ -2261,6 +2264,51 @@ class MainActivity : FlutterFragmentActivity() {
             pendingBluetoothResult = null
             res?.success(isBluetoothServiceEnabled())
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getWifiConnectionStatus(): Map<String, Any> {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val wifiEnabled = wm?.isWifiEnabled == true
+        var hasWifiTransport = false
+        var hasInternet = false
+        if (cm != null) {
+            val activeNet = cm.activeNetwork
+            val activeCaps = if (activeNet != null) cm.getNetworkCapabilities(activeNet) else null
+            if (activeCaps != null) {
+                hasWifiTransport = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                hasInternet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+            if (!hasWifiTransport) {
+                @Suppress("DEPRECATION")
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        hasWifiTransport = true
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            hasInternet = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        val info = runCatching { wm?.connectionInfo }.getOrNull()
+        val rawSsid = info?.ssid?.trim('"').orEmpty()
+        val cleanSsid = if (rawSsid.equals("<unknown ssid>", ignoreCase = true)) "" else rawSsid
+        val hasWifiAssociation = hasWifiTransport ||
+            (wifiEnabled && info != null && (info.networkId != -1 || info.ipAddress != 0))
+        val isMeshHotspotOrDirect = cleanSsid.startsWith("MeshChat-Node") ||
+            cleanSsid.startsWith("DIRECT-")
+        val hasRegularWifi = hasWifiAssociation && !isMeshHotspotOrDirect
+        return mapOf(
+            "wifiEnabled" to wifiEnabled,
+            "hasRegularWifi" to hasRegularWifi,
+            "hasAnyWifiConnection" to hasWifiAssociation,
+            "hasInternet" to hasInternet,
+            "ssid" to cleanSsid
+        )
     }
 
     @SuppressLint("MissingPermission")

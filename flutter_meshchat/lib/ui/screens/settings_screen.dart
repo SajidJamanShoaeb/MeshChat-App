@@ -597,6 +597,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ],
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (ctrl.meshEngine.isManualHotspotActive ||
+                        ctrl.meshEngine.isWifiGroupOwner)
+                      FilledButton.tonalIcon(
+                        onPressed: ctrl.stopManualOfflineHotspot,
+                        icon: const Icon(Icons.portable_wifi_off, size: 18),
+                        label: const Text('Stop Offline Hotspot'),
+                      )
+                    else
+                      OutlinedButton.icon(
+                        onPressed: ctrl.startManualOfflineHotspot,
+                        icon: const Icon(Icons.wifi_tethering, size: 18),
+                        label: const Text('Start Offline Hotspot'),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),

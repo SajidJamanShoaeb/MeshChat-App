@@ -109,6 +109,26 @@ class PlatformBridge {
     }
   }
 
+  static Future<Map<String, dynamic>> getWifiConnectionStatus() async {
+    if (!Platform.isAndroid) {
+      return const {
+        'wifiEnabled': true,
+        'hasRegularWifi': false,
+        'hasAnyWifiConnection': false,
+        'hasInternet': false,
+        'ssid': '',
+      };
+    }
+    try {
+      final res = await _wifiChannel
+          .invokeMethod<Map>('getWifiConnectionStatus')
+          .timeout(const Duration(seconds: 2));
+      return res?.cast<String, dynamic>() ?? const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
   static Future<void> _safeInvoke(MethodChannel ch, String method, [Map<String, dynamic>? args]) async {
     try {
       await ch.invokeMethod(method, args).timeout(const Duration(seconds: 2));
