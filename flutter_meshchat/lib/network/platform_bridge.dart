@@ -254,7 +254,7 @@ class PlatformBridge {
 
   static Future<Map<String, dynamic>> startWifiAware({
     required String username,
-    int port = 45454,
+    int port = 45455,
   }) async {
     if (!Platform.isAndroid) return const {'supported': false, 'started': false};
     try {

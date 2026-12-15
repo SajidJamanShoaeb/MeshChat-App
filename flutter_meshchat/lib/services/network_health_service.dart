@@ -193,7 +193,7 @@ class NetworkHealthService {
       );
     }
 
-    // Cross-platform Local Socket Port Availability check (TCP 45454, UDP 45454, UDP Voice 45455)
+    // Cross-platform Local Socket Port Availability check (TCP 45455, UDP 45456, UDP Voice 45457)
     final portCheck = await _checkLocalMeshPorts(controller);
     items.add(portCheck);
 
@@ -262,8 +262,8 @@ class NetworkHealthService {
         engine.hasUdpSocketBound) {
       return const HealthCheckItem(
         id: HealthCheckId.socketPorts,
-        title: 'Local Socket Ports (45454 / 45455)',
-        detail: 'TCP 45454, UDP Beacon 45454 & Voice UDP 45455 bound and active',
+        title: 'Local Socket Ports (45455 / 45456 / 45457)',
+        detail: 'TCP 45455, UDP 45456 & Voice UDP 45457 bound and active',
         isOk: true,
       );
     }
@@ -274,13 +274,13 @@ class NetworkHealthService {
       try {
         final srv = await ServerSocket.bind(
           InternetAddress.anyIPv4,
-          45454,
+          45455,
           shared: true,
         );
         await srv.close();
         tcpOk = true;
       } catch (_) {
-        blocked.add('TCP 45454');
+        blocked.add('TCP 45455');
       }
     }
 
@@ -289,13 +289,13 @@ class NetworkHealthService {
       try {
         final sock = await RawDatagramSocket.bind(
           InternetAddress.anyIPv4,
-          45454,
+          45456,
           reuseAddress: true,
         );
         sock.close();
         udpOk = true;
       } catch (_) {
-        blocked.add('UDP 45454');
+        blocked.add('UDP 45456');
       }
     }
 
@@ -304,22 +304,22 @@ class NetworkHealthService {
       try {
         final sock = await RawDatagramSocket.bind(
           InternetAddress.anyIPv4,
-          45455,
+          45457,
           reuseAddress: true,
         );
         sock.close();
         voiceOk = true;
       } catch (_) {
-        blocked.add('UDP 45455');
+        blocked.add('UDP 45457');
       }
     }
 
     final allOk = tcpOk && udpOk && voiceOk;
     return HealthCheckItem(
       id: HealthCheckId.socketPorts,
-      title: 'Local Socket Ports (45454 / 45455)',
+      title: 'Local Socket Ports (45455 / 45456 / 45457)',
       detail: allOk
-          ? 'Ports TCP 45454, UDP 45454 & Voice 45455 available'
+          ? 'Ports TCP 45455, UDP 45456 & Voice 45457 available'
           : 'Port conflict or bind blocked: ${blocked.join(", ")}',
       isOk: allOk,
       canFix: true,

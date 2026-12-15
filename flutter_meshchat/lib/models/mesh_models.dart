@@ -163,6 +163,8 @@ class PeerContact {
   final int unreadCount;
   final bool isMuted;
   final bool isBlocked;
+  final int tcpPort;
+  final int udpPort;
 
   const PeerContact({
     required this.ownerUsername,
@@ -184,7 +186,11 @@ class PeerContact {
     this.unreadCount = 0,
     this.isMuted = false,
     this.isBlocked = false,
+    this.tcpPort = 45455,
+    this.udpPort = 45456,
   });
+
+  String? get ipAddress => effectiveWifiIp;
 
   String? get effectiveWifiIp {
     if (wifiIp != null && wifiIp!.isNotEmpty) return wifiIp;
@@ -239,6 +245,8 @@ class PeerContact {
     int? unreadCount,
     bool? isMuted,
     bool? isBlocked,
+    int? tcpPort,
+    int? udpPort,
   }) {
     final nextWifi = clearWifiIp ? null : (wifiIp ?? this.wifiIp);
     final nextLastIp =
@@ -267,6 +275,8 @@ class PeerContact {
       unreadCount: unreadCount ?? this.unreadCount,
       isMuted: isMuted ?? this.isMuted,
       isBlocked: isBlocked ?? this.isBlocked,
+      tcpPort: tcpPort ?? this.tcpPort,
+      udpPort: udpPort ?? this.udpPort,
     );
   }
 
@@ -830,6 +840,8 @@ class MeshPacket {
   final String iv;
   final String ackForPacketId;
   final String? senderIp;
+  final int senderTcpPort;
+  final int senderUdpPort;
   final int voiceUdpPort;
   final String fileName;
   final int fileSizeBytes;
@@ -867,6 +879,8 @@ class MeshPacket {
     this.iv = '',
     this.ackForPacketId = '',
     this.senderIp,
+    this.senderTcpPort = 0,
+    this.senderUdpPort = 0,
     this.voiceUdpPort = 0,
     this.fileName = '',
     this.fileSizeBytes = 0,
@@ -922,6 +936,8 @@ class MeshPacket {
       iv: iv,
       ackForPacketId: ackForPacketId,
       senderIp: senderIp,
+      senderTcpPort: senderTcpPort,
+      senderUdpPort: senderUdpPort,
       voiceUdpPort: voiceUdpPort,
       fileName: fileName,
       fileSizeBytes: fileSizeBytes,
@@ -965,6 +981,8 @@ class MeshPacket {
         'iv': iv,
         'ackForPacketId': ackForPacketId,
         'senderIp': senderIp,
+        if (senderTcpPort > 0) 'tcpPort': senderTcpPort,
+        if (senderUdpPort > 0) 'udpPort': senderUdpPort,
         'voiceUdpPort': voiceUdpPort,
         if (fileName.isNotEmpty) 'fileName': fileName,
         if (fileSizeBytes > 0) 'fileSizeBytes': fileSizeBytes,
@@ -1040,8 +1058,14 @@ class MeshPacket {
         encryptedPayload: raw['encryptedPayload'] as String? ?? '',
         iv: raw['iv'] as String? ?? '',
         ackForPacketId: raw['ackForPacketId'] as String? ?? '',
-        senderIp: raw['senderIp'] as String?,
-        voiceUdpPort: raw['voiceUdpPort'] as int? ?? 0,
+        senderIp: (raw['senderIp'] as String?) ?? (raw['myIp'] as String?),
+        senderTcpPort: (raw['tcpPort'] as num?)?.toInt() ??
+            (raw['senderTcpPort'] as num?)?.toInt() ??
+            0,
+        senderUdpPort: (raw['udpPort'] as num?)?.toInt() ??
+            (raw['senderUdpPort'] as num?)?.toInt() ??
+            0,
+        voiceUdpPort: (raw['voiceUdpPort'] as num?)?.toInt() ?? 0,
         fileName: raw['fileName'] as String? ?? '',
         fileSizeBytes: raw['fileSizeBytes'] as int? ?? 0,
         totalChunks: raw['totalChunks'] as int? ?? 0,
@@ -1087,6 +1111,7 @@ class DiscoveredServicePeer {
   final String transportLabel;
   final Set<String> transports;
   final int tcpPort;
+  final int udpPort;
   final int lastSeenMs;
   final bool isOnline;
 
@@ -1103,10 +1128,18 @@ class DiscoveredServicePeer {
     this.shortTagHint = '',
     required this.transportLabel,
     this.transports = const {},
-    required this.tcpPort,
+    this.tcpPort = 45455,
+    this.udpPort = 45456,
     required this.lastSeenMs,
     this.isOnline = true,
   });
+
+  String? get ipAddress {
+    if (wifiAddress != null && wifiAddress!.isNotEmpty) return wifiAddress;
+    if (p2pAddress != null && p2pAddress!.isNotEmpty) return p2pAddress;
+    if (address.contains('.') && !address.startsWith('ble:')) return address;
+    return null;
+  }
 
   DateTime get lastSeen => DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
 
@@ -1125,6 +1158,8 @@ class DiscoveredServicePeer {
     int? lastSeenMs,
     bool? isOnline,
     String? shortTagHint,
+    int? tcpPort,
+    int? udpPort,
   }) {
     return DiscoveredServicePeer(
       address: address,
@@ -1139,7 +1174,8 @@ class DiscoveredServicePeer {
       shortTagHint: shortTagHint ?? this.shortTagHint,
       transportLabel: transportLabel,
       transports: transports,
-      tcpPort: tcpPort,
+      tcpPort: tcpPort ?? this.tcpPort,
+      udpPort: udpPort ?? this.udpPort,
       lastSeenMs: lastSeenMs ?? this.lastSeenMs,
       isOnline: isOnline ?? this.isOnline,
     );
@@ -1418,7 +1454,7 @@ class VoiceCallState {
     this.peerDisplayName = '',
     this.peerAvatarBase64 = '',
     this.peerIp,
-    this.peerUdpPort = 45455,
+    this.peerUdpPort = 45457,
     this.isMuted = false,
     this.isSpeakerOn = true,
     this.isVideoCall = false,

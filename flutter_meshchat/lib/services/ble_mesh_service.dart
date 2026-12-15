@@ -828,7 +828,7 @@ class BleMeshService {
         if (_selfDeviceId.isNotEmpty) 'did': _selfDeviceId,
         if (_selfWifiIp != null && _selfWifiIp!.isNotEmpty) 'ip': _selfWifiIp,
         if (_selfWifiIps.isNotEmpty) 'ips': _selfWifiIps,
-        'p': 45454,
+        'p': 45455,
         if (_selfAvatarBase64.isNotEmpty) 'a': _selfAvatarBase64,
       },
       allowConnect: allowConnect,

@@ -9,7 +9,7 @@ import '../services/permission_service.dart';
 import 'platform_bridge.dart';
 
 class VoiceCallEngine extends ChangeNotifier {
-  static const int defaultVoiceUdpPort = 45455;
+  static const int defaultVoiceUdpPort = 45457;
   static const int sampleRate = 16000;
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _videoMagic = 0x4D435632; // "MCV2"

@@ -196,158 +196,42 @@ class QrFriendScreen extends StatefulWidget {
 }
 
 class _QrFriendScreenState extends State<QrFriendScreen>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with SingleTickerProviderStateMixin {
   late final TabController _tabCtrl;
   final TextEditingController _pasteCtrl = TextEditingController();
   final ImagePicker _imagePicker = ImagePicker();
-  MobileScannerController? _scannerCtrl;
 
-  bool _cameraGranted = !Platform.isAndroid;
-  bool _permanentlyDenied = false;
-  bool _checkingPermission = false;
   bool _isProcessingScan = false;
   bool _isDecodingImage = false;
-  bool _torchEnabled = false;
   String? _statusError;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _tabCtrl = TabController(
       length: 2,
       vsync: this,
       initialIndex: widget.initialTab.clamp(0, 1),
-    )..addListener(_handleTabChanged);
-
-    if (Platform.isAndroid) {
-      _createScannerController();
-      if (_tabCtrl.index == 1) {
-        _checkAndRequestCameraPermission();
-      } else {
-        _syncCameraPermissionStatusOnly();
-      }
-    }
-  }
-
-  void _createScannerController() {
-    _scannerCtrl?.dispose();
-    _scannerCtrl = MobileScannerController(
-      detectionSpeed: DetectionSpeed.normal,
-      facing: CameraFacing.back,
-      autoStart: false,
     );
-  }
-
-  Future<void> _restartCamera() async {
-    if (!Platform.isAndroid || !_cameraGranted) return;
-    try {
-      await _scannerCtrl?.stop();
-    } catch (_) {}
-    try {
-      if (_scannerCtrl == null) {
-        _createScannerController();
-      }
-      await _scannerCtrl?.start();
-    } catch (_) {
-      _createScannerController();
-      if (mounted) setState(() {});
-      try {
-        await _scannerCtrl?.start();
-      } catch (_) {}
-    }
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!Platform.isAndroid) return;
-    if (state == AppLifecycleState.resumed && _tabCtrl.index == 1) {
-      _syncCameraPermissionStatusOnly().then((_) {
-        if (mounted && _cameraGranted && _tabCtrl.index == 1) {
-          _restartCamera();
-        }
-      });
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      try {
-        _scannerCtrl?.stop();
-      } catch (_) {}
-    }
-  }
-
-  void _handleTabChanged() {
-    if (!Platform.isAndroid || _tabCtrl.indexIsChanging) return;
-    if (_tabCtrl.index == 1) {
-      if (_cameraGranted) {
-        _restartCamera();
-      } else {
-        _checkAndRequestCameraPermission();
-      }
-    } else {
-      try {
-        _scannerCtrl?.stop();
-      } catch (_) {}
-    }
-  }
-
-  Future<void> _syncCameraPermissionStatusOnly() async {
-    if (!Platform.isAndroid) return;
-    try {
-      final status = await Permission.camera.status;
-      if (!mounted) return;
-      setState(() {
-        _cameraGranted = status.isGranted;
-        _permanentlyDenied = status.isPermanentlyDenied;
-      });
-    } catch (_) {}
-  }
-
-  Future<void> _checkAndRequestCameraPermission() async {
-    if (_checkingPermission || !Platform.isAndroid) return;
-    setState(() {
-      _checkingPermission = true;
-      _statusError = null;
-    });
-
-    try {
-      var status = await Permission.camera.status;
-      if (!status.isGranted) {
-        status = await Permission.camera.request();
-      }
-      if (!mounted) return;
-      final granted = status.isGranted;
-      final permDenied = status.isPermanentlyDenied;
-      setState(() {
-        _cameraGranted = granted;
-        _permanentlyDenied = permDenied;
-        _checkingPermission = false;
-      });
-      if (granted) {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-        await _restartCamera();
-      }
-    } catch (_) {
-      final fallback = await PermissionService.requestCameraPermission();
-      if (!mounted) return;
-      setState(() {
-        _cameraGranted = fallback;
-        _checkingPermission = false;
-      });
-      if (fallback) {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-        await _restartCamera();
-      }
-    }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _tabCtrl.removeListener(_handleTabChanged);
     _tabCtrl.dispose();
     _pasteCtrl.dispose();
-    _scannerCtrl?.dispose();
     super.dispose();
+  }
+
+  Future<void> _openFullScreenQrScanner() async {
+    if (!Platform.isAndroid || _isProcessingScan) return;
+    setState(() => _statusError = null);
+    final raw = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => const QrCameraScannerPage(),
+      ),
+    );
+    if (!mounted || raw == null || raw.trim().isEmpty) return;
+    await _handlePayload(raw);
   }
 
   Future<void> _pickAndDecodeQrImage() async {
@@ -379,9 +263,10 @@ class _QrFriendScreenState extends State<QrFriendScreen>
       }
 
       String? decodedRaw;
-      if (Platform.isAndroid && _scannerCtrl != null) {
+      if (Platform.isAndroid) {
+        final tempCtrl = MobileScannerController(autoStart: false);
         try {
-          final capture = await _scannerCtrl!.analyzeImage(filePath);
+          final capture = await tempCtrl.analyzeImage(filePath);
           if (capture != null && capture.barcodes.isNotEmpty) {
             for (final b in capture.barcodes) {
               if (b.rawValue != null && b.rawValue!.trim().isNotEmpty) {
@@ -390,7 +275,10 @@ class _QrFriendScreenState extends State<QrFriendScreen>
               }
             }
           }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          await tempCtrl.dispose();
+        }
       }
 
       if (decodedRaw == null || decodedRaw.isEmpty) {
@@ -606,7 +494,9 @@ class _QrFriendScreenState extends State<QrFriendScreen>
                           label: const Text('Copy Invite Link'),
                         ),
                         OutlinedButton.icon(
-                          onPressed: () => _tabCtrl.animateTo(1),
+                          onPressed: Platform.isAndroid
+                              ? _openFullScreenQrScanner
+                              : () => _tabCtrl.animateTo(1),
                           icon: const Icon(Icons.qr_code_scanner),
                           label: const Text('Scan Friend'),
                         ),
@@ -628,201 +518,50 @@ class _QrFriendScreenState extends State<QrFriendScreen>
       children: [
         if (Platform.isAndroid) ...[
           Card(
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              children: [
-                SizedBox(
-                  height: 300,
-                  width: double.infinity,
-                  child: _checkingPermission
-                      ? const Center(child: CircularProgressIndicator())
-                      : (!_cameraGranted || _scannerCtrl == null)
-                          ? Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(20),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.camera_alt_outlined,
-                                      size: 46,
-                                      color: theme.colorScheme.primary,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      _permanentlyDenied
-                                          ? 'Camera permission is permanently denied in Android Settings. Grant it to scan friend QR cards.'
-                                          : 'Camera permission is required to scan friend QR cards live.',
-                                      textAlign: TextAlign.center,
-                                    ),
-                                    const SizedBox(height: 14),
-                                    Wrap(
-                                      spacing: 10,
-                                      runSpacing: 8,
-                                      alignment: WrapAlignment.center,
-                                      children: [
-                                        FilledButton.icon(
-                                          onPressed:
-                                              _checkAndRequestCameraPermission,
-                                          icon: const Icon(Icons.videocam),
-                                          label: const Text(
-                                            'Grant Camera Permission',
-                                          ),
-                                        ),
-                                        if (_permanentlyDenied)
-                                          OutlinedButton.icon(
-                                            onPressed: openAppSettings,
-                                            icon: const Icon(Icons.settings),
-                                            label: const Text('Open Settings'),
-                                          ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            )
-                          : Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                MobileScanner(
-                                  controller: _scannerCtrl!,
-                                  fit: BoxFit.cover,
-                                  onDetect: (capture) {
-                                    if (_isProcessingScan) return;
-                                    for (final barcode in capture.barcodes) {
-                                      final raw = barcode.rawValue;
-                                      if (raw != null && raw.trim().isNotEmpty) {
-                                        _handlePayload(raw);
-                                        break;
-                                      }
-                                    }
-                                  },
-                                  errorBuilder: (ctx, error, child) {
-                                    return Center(
-                                      child: Padding(
-                                        padding: const EdgeInsets.all(16),
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              Icons.videocam_off_outlined,
-                                              size: 40,
-                                              color: theme.colorScheme.error,
-                                            ),
-                                            const SizedBox(height: 8),
-                                            Text(
-                                              'Camera preview unavailable (${error.errorCode.name}). You can restart camera or pick a QR image from Gallery.',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                            const SizedBox(height: 10),
-                                            Wrap(
-                                              spacing: 8,
-                                              runSpacing: 8,
-                                              alignment: WrapAlignment.center,
-                                              children: [
-                                                FilledButton.tonalIcon(
-                                                  onPressed: _restartCamera,
-                                                  icon: const Icon(Icons.refresh),
-                                                  label: const Text('Restart Camera'),
-                                                ),
-                                                OutlinedButton.icon(
-                                                  onPressed: _pickAndDecodeQrImage,
-                                                  icon: const Icon(Icons.photo_library_outlined),
-                                                  label: const Text('Pick QR Image'),
-                                                ),
-                                              ],
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                                IgnorePointer(
-                                  child: Center(
-                                    child: Container(
-                                      width: 204,
-                                      height: 204,
-                                      decoration: BoxDecoration(
-                                        border: Border.all(
-                                          color: Colors.white.withValues(
-                                            alpha: 0.9,
-                                          ),
-                                          width: 2.5,
-                                        ),
-                                        borderRadius: BorderRadius.circular(18),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  right: 10,
-                                  bottom: 10,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      IconButton.filledTonal(
-                                        tooltip: 'Restart Camera',
-                                        onPressed: _restartCamera,
-                                        icon: const Icon(Icons.refresh_rounded),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      IconButton.filledTonal(
-                                        tooltip: 'Flip Camera',
-                                        onPressed: () =>
-                                            _scannerCtrl?.switchCamera(),
-                                        icon: const Icon(
-                                          Icons.cameraswitch_rounded,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      IconButton.filledTonal(
-                                        tooltip: _torchEnabled
-                                            ? 'Turn Flash Off'
-                                            : 'Turn Flash On',
-                                        onPressed: () async {
-                                          await _scannerCtrl?.toggleTorch();
-                                          if (!mounted) return;
-                                          setState(
-                                            () => _torchEnabled = !_torchEnabled,
-                                          );
-                                        },
-                                        icon: Icon(
-                                          _torchEnabled
-                                              ? Icons.flashlight_off_rounded
-                                              : Icons.flashlight_on_rounded,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                ),
-                Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.info_outline, size: 16),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Point camera at any QR code or tap Restart Camera / Pick QR Image.',
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: _cameraGranted
-                            ? _restartCamera
-                            : _checkAndRequestCameraPermission,
-                        icon: const Icon(Icons.refresh, size: 16),
-                        label: const Text('Restart Camera'),
-                      ),
-                    ],
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                children: [
+                  Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.primaryContainer,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.qr_code_scanner_rounded,
+                      size: 34,
+                      color: theme.colorScheme.onPrimaryContainer,
+                    ),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 12),
+                  Text(
+                    'Scan Friend QR Card',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Opens a dedicated full-screen camera scanner to read any MeshChat QR code offline and exchange public keys immediately.',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed:
+                          _isProcessingScan ? null : _openFullScreenQrScanner,
+                      icon: const Icon(Icons.camera_alt_rounded),
+                      label: const Text('Open Live Camera Scanner'),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -936,6 +675,277 @@ class _QrFriendScreenState extends State<QrFriendScreen>
           ),
         ),
       ],
+    );
+  }
+}
+
+class QrCameraScannerPage extends StatefulWidget {
+  const QrCameraScannerPage({super.key});
+
+  @override
+  State<QrCameraScannerPage> createState() => _QrCameraScannerPageState();
+}
+
+class _QrCameraScannerPageState extends State<QrCameraScannerPage>
+    with WidgetsBindingObserver {
+  MobileScannerController? _controller;
+  bool _checkingPermission = true;
+  bool _permissionGranted = false;
+  bool _permanentlyDenied = false;
+  bool _handled = false;
+  bool _torchEnabled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _verifyPermissionAndStart();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_handled) {
+      _syncPermissionAfterResume();
+    }
+  }
+
+  Future<void> _syncPermissionAfterResume() async {
+    try {
+      final status = await Permission.camera.status;
+      if (!mounted) return;
+      if (status.isGranted && !_permissionGranted) {
+        _initController();
+        setState(() {
+          _permissionGranted = true;
+          _permanentlyDenied = false;
+          _checkingPermission = false;
+        });
+      }
+    } catch (_) {}
+  }
+
+  void _initController() {
+    _controller?.dispose();
+    _controller = MobileScannerController(
+      detectionSpeed: DetectionSpeed.unrestricted,
+      facing: CameraFacing.back,
+    );
+  }
+
+  Future<void> _verifyPermissionAndStart() async {
+    if (mounted) {
+      setState(() => _checkingPermission = true);
+    }
+    var granted = false;
+    var permDenied = false;
+    try {
+      var status = await Permission.camera.status;
+      if (!status.isGranted) {
+        status = await Permission.camera.request();
+      }
+      granted = status.isGranted;
+      permDenied = status.isPermanentlyDenied;
+    } catch (_) {
+      granted = await PermissionService.requestCameraPermission();
+    }
+    if (!mounted) return;
+    if (granted) {
+      _initController();
+    }
+    setState(() {
+      _permissionGranted = granted;
+      _permanentlyDenied = permDenied;
+      _checkingPermission = false;
+    });
+  }
+
+  Future<void> _restartScanner() async {
+    if (!_permissionGranted) {
+      await _verifyPermissionAndStart();
+      return;
+    }
+    try {
+      await _controller?.stop();
+    } catch (_) {}
+    _initController();
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: const Text('Scan Friend QR Code'),
+        backgroundColor: Colors.black.withValues(alpha: 0.8),
+        foregroundColor: Colors.white,
+        actions: [
+          if (_permissionGranted && _controller != null) ...[
+            IconButton(
+              tooltip: _torchEnabled ? 'Turn Flash Off' : 'Turn Flash On',
+              onPressed: () async {
+                await _controller?.toggleTorch();
+                if (!mounted) return;
+                setState(() => _torchEnabled = !_torchEnabled);
+              },
+              icon: Icon(
+                _torchEnabled
+                    ? Icons.flashlight_off_rounded
+                    : Icons.flashlight_on_rounded,
+              ),
+            ),
+            IconButton(
+              tooltip: 'Switch Camera',
+              onPressed: () => _controller?.switchCamera(),
+              icon: const Icon(Icons.cameraswitch_rounded),
+            ),
+            IconButton(
+              tooltip: 'Restart Camera',
+              onPressed: _restartScanner,
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ],
+      ),
+      body: _checkingPermission
+          ? const Center(
+              child: CircularProgressIndicator(color: Colors.white),
+            )
+          : (!_permissionGranted || _controller == null)
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.camera_alt_outlined,
+                          size: 56,
+                          color: theme.colorScheme.primary,
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          _permanentlyDenied
+                              ? 'Camera permission is permanently denied in Android Settings. Enable it to scan QR codes.'
+                              : 'Camera permission is required to scan friend QR cards.',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                        const SizedBox(height: 18),
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 10,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: _verifyPermissionAndStart,
+                              icon: const Icon(Icons.videocam),
+                              label: const Text('Grant Camera Permission'),
+                            ),
+                            if (_permanentlyDenied)
+                              OutlinedButton.icon(
+                                onPressed: openAppSettings,
+                                icon: const Icon(Icons.settings),
+                                label: const Text('Open Settings'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    MobileScanner(
+                      controller: _controller!,
+                      fit: BoxFit.cover,
+                      onDetect: (BarcodeCapture capture) {
+                        if (_handled) return;
+                        for (final barcode in capture.barcodes) {
+                          final raw = barcode.rawValue?.trim();
+                          if (raw != null && raw.isNotEmpty) {
+                            _handled = true;
+                            Navigator.of(context).pop(raw);
+                            break;
+                          }
+                        }
+                      },
+                      errorBuilder: (ctx, error, child) {
+                        return Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.videocam_off_outlined,
+                                  size: 48,
+                                  color: theme.colorScheme.error,
+                                ),
+                                const SizedBox(height: 12),
+                                Text(
+                                  'Camera error (${error.errorCode.name}). Tap Restart Camera to reinitialize.',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(color: Colors.white),
+                                ),
+                                const SizedBox(height: 14),
+                                FilledButton.icon(
+                                  onPressed: _restartScanner,
+                                  icon: const Icon(Icons.refresh),
+                                  label: const Text('Restart Camera'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                    IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          width: 240,
+                          height: 240,
+                          decoration: BoxDecoration(
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.92),
+                              width: 3,
+                            ),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: 24,
+                      right: 24,
+                      bottom: 36,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.65),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Text(
+                          'Align the friend\'s MeshChat QR card inside the frame',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.white),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
     );
   }
 }

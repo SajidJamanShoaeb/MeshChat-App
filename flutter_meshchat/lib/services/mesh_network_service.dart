@@ -79,8 +79,8 @@ class MeshTextFrame {
 /// Combines pure-Dart UDP subnet broadcast + UDP multicast (239.255.77.77),
 /// Bonsoir mDNS (_meshchat._tcp), and length-prefixed JSON TCP sockets.
 class MeshNetworkService extends ChangeNotifier {
-  static const int tcpPort = 45454;
-  static const int udpDiscoveryPort = 45454;
+  static const int tcpPort = 45455;
+  static const int udpDiscoveryPort = 45456;
   static const String multicastAddress = '239.255.77.77';
   static const String mdnsServiceType = '_meshchat._tcp';
 

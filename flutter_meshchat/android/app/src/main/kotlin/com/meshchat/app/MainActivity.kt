@@ -180,7 +180,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var awareSubscribeSession: SubscribeDiscoverySession? = null
     private var awareNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var awareSelfUsername: String = ""
-    private var awareSelfPort: Int = 45454
+    private var awareSelfPort: Int = 45455
 
     private var compassEventSink: EventChannel.EventSink? = null
     private var sensorManager: SensorManager? = null
@@ -348,7 +348,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val username = call.argument<String>("username").orEmpty()
                         val displayName = call.argument<String>("displayName").orEmpty()
                         val fingerprint = call.argument<String>("fingerprint").orEmpty()
-                        val port = call.argument<Int>("port") ?: 45454
+                        val port = call.argument<Int>("port") ?: 45455
                         advertiseDnsSd(username, displayName, fingerprint, port)
                         result.success(true)
                     }
@@ -432,7 +432,7 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     "startWifiAware" -> {
                         val username = call.argument<String>("username").orEmpty()
-                        val port = call.argument<Int>("port") ?: 45454
+                        val port = call.argument<Int>("port") ?: 45455
                         result.success(startWifiAware(username, port))
                     }
                     "stopWifiAware" -> {
@@ -827,7 +827,7 @@ class MainActivity : FlutterFragmentActivity() {
                 if (username.isBlank()) return@setDnsSdResponseListeners
                 val displayName = record["n"]?.trim().orEmpty().ifBlank { username }
                 val fingerprint = record["k"].orEmpty()
-                val port = record["p"]?.toIntOrNull() ?: 45454
+                val port = record["p"]?.toIntOrNull() ?: 45455
                 mainHandler.post {
                     eventSink?.success(
                         mapOf(
@@ -1267,7 +1267,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val info = serviceSpecificInfo.toString(Charsets.UTF_8)
                         val parts = info.split("|")
                         val peerUser = parts.firstOrNull()?.trim()?.lowercase().orEmpty()
-                        val peerPort = parts.getOrNull(1)?.toIntOrNull() ?: 45454
+                        val peerPort = parts.getOrNull(1)?.toIntOrNull() ?: 45455
                         if (peerUser.isNotBlank() && peerUser != awareSelfUsername) {
                             runCatching {
                                 awareSubscribeSession?.sendMessage(
@@ -1295,7 +1295,7 @@ class MainActivity : FlutterFragmentActivity() {
         val text = message.toString(Charsets.UTF_8)
         val parts = text.split("|")
         val peerUser = parts.firstOrNull()?.trim()?.lowercase().orEmpty()
-        val peerPort = parts.getOrNull(1)?.toIntOrNull() ?: 45454
+        val peerPort = parts.getOrNull(1)?.toIntOrNull() ?: 45455
         if (peerUser.isNotBlank() && peerUser != awareSelfUsername) {
             emitWifiAwarePeer(peerUser, null, peerPort)
             if (isPublish) {
