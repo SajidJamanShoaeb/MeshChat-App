@@ -344,11 +344,19 @@ class VoiceCallEngine extends ChangeNotifier {
 
   void feedRelayedCallFrame({
     required String callId,
+    String? senderUsername,
     required bool isVideoFrame,
     required int seq,
     required Uint8List payload,
   }) {
     if (payload.isEmpty) return;
+    if (senderUsername != null &&
+        senderUsername.trim().isNotEmpty &&
+        _state.peerUsername.trim().isNotEmpty &&
+        senderUsername.trim().toLowerCase() !=
+            _state.peerUsername.trim().toLowerCase()) {
+      return;
+    }
     if (callId.isNotEmpty &&
         _state.callId.isNotEmpty &&
         callId != _state.callId) {

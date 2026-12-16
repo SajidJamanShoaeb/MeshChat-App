@@ -1344,8 +1344,12 @@ class _ChatScreenState extends State<ChatScreen> {
                 if (peer != null) ...[
                   Builder(
                     builder: (context) {
-                      final isBleOnly =
-                          peer.reachability == PeerReachability.bleOnly;
+                      final hasWifiIp =
+                          peer.effectiveWifiIp != null &&
+                              peer.effectiveWifiIp!.isNotEmpty;
+                      final isBleOnly = !hasWifiIp &&
+                          peer.effectiveBleDeviceId != null &&
+                          peer.reachability != PeerReachability.meshRelay;
                       final canWifiCall = peer.isFriend &&
                           !isBleOnly &&
                           (peer.reachability == PeerReachability.directWifi ||
