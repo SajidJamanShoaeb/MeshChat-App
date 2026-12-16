@@ -159,4 +159,18 @@ class ImageCompressionService {
     final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
     return p.join(mediaDir.path, 'voice_$sanitizedId.wav');
   }
+
+  static Future<String> partialMediaPath({
+    required String messageId,
+    required String fileName,
+  }) async {
+    final mediaDir = await ensureChatMediaDir();
+    final sanitizedId = messageId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+    final ext = p.extension(fileName);
+    final base = p.basenameWithoutExtension(fileName)
+        .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final safeBase = base.isEmpty ? 'media' : base;
+    final safeExt = ext.length <= 10 ? ext : '.bin';
+    return p.join(mediaDir.path, 'partial_${sanitizedId}_$safeBase$safeExt');
+  }
 }

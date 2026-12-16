@@ -5,14 +5,38 @@ import '../../models/mesh_models.dart';
 import '../../state/app_controller.dart';
 import '../widgets/user_avatar.dart';
 
-class VoiceCallOverlay extends StatelessWidget {
+class VoiceCallOverlay extends StatefulWidget {
   final AppController controller;
   const VoiceCallOverlay({super.key, required this.controller});
 
   @override
+  State<VoiceCallOverlay> createState() => _VoiceCallOverlayState();
+}
+
+class _VoiceCallOverlayState extends State<VoiceCallOverlay> {
+  bool _expandedIncoming = false;
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     final call = controller.voiceCallEngine.state;
-    if (call.phase == VoiceCallPhase.idle) return const SizedBox.shrink();
+    if (call.phase == VoiceCallPhase.idle) {
+      if (_expandedIncoming) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) setState(() => _expandedIncoming = false);
+        });
+      }
+      return const SizedBox.shrink();
+    }
+
+    if (call.phase == VoiceCallPhase.incomingRinging && !_expandedIncoming) {
+      return _IncomingCallBannerOverlay(
+        call: call,
+        onExpand: () => setState(() => _expandedIncoming = true),
+        onDecline: () => controller.meshEngine.declineOrEndCall(),
+        onAccept: () => controller.meshEngine.acceptIncomingCall(),
+      );
+    }
 
     if (call.isVideoCall) {
       return _VideoCallView(controller: controller, call: call);
@@ -21,6 +45,9 @@ class VoiceCallOverlay extends StatelessWidget {
     final theme = Theme.of(context);
     final mins = (call.durationSeconds ~/ 60).toString().padLeft(2, '0');
     final secs = (call.durationSeconds % 60).toString().padLeft(2, '0');
+    final relayBanner = (call.isMultiHopRelay || call.hopCount > 1)
+        ? 'Connected (Mesh Relay • ${call.hopCount} Hops)'
+        : 'UDP Audio (${call.packetsSent} tx / ${call.packetsReceived} rx)';
 
     return Material(
       color: theme.colorScheme.surface.withValues(alpha: 0.97),
@@ -48,12 +75,46 @@ class VoiceCallOverlay extends StatelessWidget {
                 const SizedBox(height: 6),
                 Text(
                   call.phase == VoiceCallPhase.active
-                      ? '$mins:$secs • UDP Audio (${call.packetsSent} tx / ${call.packetsReceived} rx)'
+                      ? '$mins:$secs • $relayBanner'
                       : call.statusNote,
+                  textAlign: TextAlign.center,
                   style: theme.textTheme.bodyMedium?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
+                if (call.isPausedForGsmCall) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: Colors.amber.shade700),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.phone_in_talk,
+                          size: 16,
+                          color: Colors.amber.shade800,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Paused for GSM Phone Call',
+                          style: TextStyle(
+                            color: Colors.amber.shade900,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 44),
                 if (call.phase == VoiceCallPhase.incomingRinging)
                   Row(
@@ -117,6 +178,118 @@ class VoiceCallOverlay extends StatelessWidget {
   }
 }
 
+class _IncomingCallBannerOverlay extends StatelessWidget {
+  final VoiceCallState call;
+  final VoidCallback onExpand;
+  final VoidCallback onDecline;
+  final VoidCallback onAccept;
+
+  const _IncomingCallBannerOverlay({
+    required this.call,
+    required this.onExpand,
+    required this.onDecline,
+    required this.onAccept,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final subtitle = call.isMultiHopRelay || call.hopCount > 1
+        ? 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • Mesh Relay (${call.hopCount} Hops)'
+        : 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • Offline Wi-Fi';
+
+    return SafeArea(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Material(
+              elevation: 12,
+              borderRadius: BorderRadius.circular(20),
+              color: const Color(0xFF132028),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(20),
+                onTap: onExpand,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      UserAvatar(
+                        displayName: call.peerDisplayName,
+                        avatarBase64: call.peerAvatarBase64,
+                        radius: 24,
+                        isOnline: true,
+                        onlineDotColor: AppTheme.meshAccentMint,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              call.peerDisplayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 15.5,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        tooltip: 'Decline Call',
+                        style: IconButton.styleFrom(
+                          backgroundColor: AppTheme.coralCall,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(48, 48),
+                        ),
+                        onPressed: onDecline,
+                        icon: const Icon(Icons.call_end),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        tooltip: 'Answer Call',
+                        style: IconButton.styleFrom(
+                          backgroundColor: AppTheme.meshAccentMint,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(48, 48),
+                        ),
+                        onPressed: onAccept,
+                        icon: Icon(
+                          call.isVideoCall ? Icons.videocam : Icons.call,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _VideoCallView extends StatelessWidget {
   final AppController controller;
   final VoiceCallState call;
@@ -128,6 +301,9 @@ class _VideoCallView extends StatelessWidget {
     final engine = controller.voiceCallEngine;
     final mins = (call.durationSeconds ~/ 60).toString().padLeft(2, '0');
     final secs = (call.durationSeconds % 60).toString().padLeft(2, '0');
+    final relaySuffix = (call.isMultiHopRelay || call.hopCount > 1)
+        ? ' • Mesh Relay (${call.hopCount} Hops)'
+        : '';
 
     return Material(
       color: Colors.black,
@@ -216,10 +392,22 @@ class _VideoCallView extends StatelessWidget {
                     ),
                     Text(
                       call.phase == VoiceCallPhase.active
-                          ? '$mins:$secs • ${call.videoFramesReceived} rx / ${call.videoFramesSent} tx frames'
+                          ? '$mins:$secs$relaySuffix • ${call.videoFramesReceived} rx / ${call.videoFramesSent} tx'
                           : call.statusNote,
                       style: const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
+                    if (call.isPausedForGsmCall)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 4),
+                        child: Text(
+                          'Paused for GSM Phone Call',
+                          style: TextStyle(
+                            color: Colors.amberAccent,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

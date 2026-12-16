@@ -849,6 +849,7 @@ class _ChatsAndFriendsPane extends StatefulWidget {
 
 class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
   final TextEditingController _searchCtrl = TextEditingController();
+  bool _requestsExpanded = false;
 
   @override
   void initState() {
@@ -876,6 +877,7 @@ class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
     final theme = Theme.of(context);
     final q = controller.peerSearchQuery.trim().toLowerCase();
     final friends = controller.friends;
+    final messageRequests = controller.messageRequests;
     final allGroups = controller.groups;
     final groups = q.isEmpty
         ? allGroups
@@ -944,6 +946,87 @@ class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
                     ),
                   ),
                 ),
+                if (messageRequests.isNotEmpty)
+                  Card(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    color: theme.colorScheme.secondaryContainer
+                        .withValues(alpha: 0.45),
+                    child: Column(
+                      children: [
+                        ListTile(
+                          dense: true,
+                          onTap: () => setState(
+                            () => _requestsExpanded = !_requestsExpanded,
+                          ),
+                          leading: Badge(
+                            label: Text('${messageRequests.length}'),
+                            child: const Icon(Icons.mark_chat_unread_outlined),
+                          ),
+                          title: Text(
+                            'Message Requests (${messageRequests.length})',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: const Text(
+                            'Unknown senders • Heavy media blocked until accepted',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Icon(
+                            _requestsExpanded
+                                ? Icons.keyboard_arrow_up
+                                : Icons.keyboard_arrow_down,
+                          ),
+                        ),
+                        if (_requestsExpanded) ...[
+                          const Divider(height: 1),
+                          ...messageRequests.map(
+                            (req) => ListTile(
+                              onTap: () => controller.openChat(req.username),
+                              leading: UserAvatar(
+                                displayName: req.displayName,
+                                avatarBase64: req.avatarBase64,
+                                isOnline: req.isActiveOnline,
+                                showStatusDot: true,
+                              ),
+                              title: PeerIdentityTitle(
+                                displayName: req.displayName,
+                                shortTag: req.shortTag,
+                                isVerified: false,
+                                compactBadge: true,
+                              ),
+                              subtitle: Text(
+                                req.lastMessagePreview.isNotEmpty
+                                    ? '@${req.username} • ${req.lastMessagePreview}'
+                                    : '@${req.username}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: Wrap(
+                                spacing: 4,
+                                children: [
+                                  FilledButton.tonal(
+                                    onPressed: () => controller
+                                        .acceptMessageRequest(req.username),
+                                    child: const Text('Accept'),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Block Sender',
+                                    color: theme.colorScheme.error,
+                                    onPressed: () =>
+                                        controller.blockMessageRequest(
+                                      req.username,
+                                      displayName: req.displayName,
+                                    ),
+                                    icon: const Icon(Icons.block, size: 20),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
               ],
             ),
           ),

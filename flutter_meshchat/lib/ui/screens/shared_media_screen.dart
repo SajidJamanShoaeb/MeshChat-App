@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../../models/mesh_models.dart';
 import '../../services/media_download_service.dart';
 import '../../state/app_controller.dart';
+import '../widgets/manage_storage_files_dialog.dart';
 
 class SharedMediaScreen extends StatefulWidget {
   final AppController controller;
@@ -85,6 +86,21 @@ class _SharedMediaScreenState extends State<SharedMediaScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: Text('Media • ${widget.title}'),
+          actions: [
+            IconButton(
+              tooltip: 'Manage & Select Files to Delete',
+              icon: const Icon(Icons.checklist_rtl),
+              onPressed: () async {
+                final deleted = await ManageStorageFilesDialog.show(
+                  context,
+                  widget.controller,
+                );
+                if (deleted) {
+                  await _load();
+                }
+              },
+            ),
+          ],
           bottom: TabBar(
             tabs: [
               Tab(text: 'Photos (${photos.length})'),

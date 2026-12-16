@@ -20,6 +20,7 @@ class RichMessageBubble extends StatelessWidget {
   final bool showSenderName;
   final String? senderTag;
   final double? transferProgress;
+  final TransferProgressInfo? transferInfo;
   final bool isDownloading;
   final VoiceNoteService voiceNoteService;
   final Map<String, double>? myLocation;
@@ -38,6 +39,9 @@ class RichMessageBubble extends StatelessWidget {
   final void Function(List<int> selectedIndices) onVotePoll;
   final void Function(String targetMessageId)? onJumpToMessage;
   final VoidCallback? onOpenRadar;
+  final VoidCallback? onPauseTransfer;
+  final VoidCallback? onResumeTransfer;
+  final VoidCallback? onCancelTransfer;
 
   const RichMessageBubble({
     super.key,
@@ -46,6 +50,7 @@ class RichMessageBubble extends StatelessWidget {
     required this.showSenderName,
     this.senderTag,
     required this.transferProgress,
+    this.transferInfo,
     required this.isDownloading,
     required this.voiceNoteService,
     required this.myLocation,
@@ -63,6 +68,9 @@ class RichMessageBubble extends StatelessWidget {
     required this.onVotePoll,
     this.onJumpToMessage,
     this.onOpenRadar,
+    this.onPauseTransfer,
+    this.onResumeTransfer,
+    this.onCancelTransfer,
   });
 
   bool get _hasDownloadableFile =>
@@ -378,6 +386,15 @@ class RichMessageBubble extends StatelessWidget {
               isOutgoing: isMe,
               foregroundColor: fg,
             ),
+            _LiveTransferControlsRow(
+              message: message,
+              transferInfo: transferInfo,
+              transferProgress: transferProgress,
+              fg: fg,
+              onPause: onPauseTransfer,
+              onResume: onResumeTransfer,
+              onCancel: onCancelTransfer,
+            ),
             if (_hasDownloadableFile) ...[
               const SizedBox(height: 6),
               _DownloadFooterRow(
@@ -413,12 +430,26 @@ class RichMessageBubble extends StatelessWidget {
         );
 
       case MessageKind.file:
-        return _FileAttachmentBubble(
-          message: message,
-          transferProgress: transferProgress,
-          isDownloading: isDownloading,
-          fg: fg,
-          onDownload: onDownload,
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _FileAttachmentBubble(
+              message: message,
+              transferProgress: transferProgress,
+              isDownloading: isDownloading,
+              fg: fg,
+              onDownload: onDownload,
+            ),
+            _LiveTransferControlsRow(
+              message: message,
+              transferInfo: transferInfo,
+              transferProgress: transferProgress,
+              fg: fg,
+              onPause: onPauseTransfer,
+              onResume: onResumeTransfer,
+              onCancel: onCancelTransfer,
+            ),
+          ],
         );
 
       case MessageKind.location:
@@ -863,6 +894,126 @@ class _FileAttachmentBubble extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _LiveTransferControlsRow extends StatelessWidget {
+  final ChatMessage message;
+  final TransferProgressInfo? transferInfo;
+  final double? transferProgress;
+  final Color fg;
+  final VoidCallback? onPause;
+  final VoidCallback? onResume;
+  final VoidCallback? onCancel;
+
+  const _LiveTransferControlsRow({
+    required this.message,
+    required this.transferInfo,
+    required this.transferProgress,
+    required this.fg,
+    this.onPause,
+    this.onResume,
+    this.onCancel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final info = transferInfo;
+    final rawPath = info?.partialFilePath ?? message.mediaLocalPath ?? '';
+    final fileNameLower = rawPath.split(Platform.pathSeparator).last.toLowerCase();
+    final isPartialOnDisk = rawPath.isNotEmpty &&
+        (fileNameLower.startsWith('partial_') || fileNameLower.endsWith('.part')) &&
+        File(rawPath).existsSync();
+    final partialLen = isPartialOnDisk ? File(rawPath).lengthSync() : 0;
+
+    final showActiveTransfer =
+        info != null && !info.isCancelled && (transferProgress != null || info.isPaused);
+    if (!showActiveTransfer && !(isPartialOnDisk && partialLen > 0 && !message.isOutgoing)) {
+      return const SizedBox.shrink();
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: SizedBox(
+        width: 248,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (showActiveTransfer) ...[
+              LinearProgressIndicator(
+                value: info.progress > 0 ? info.progress : null,
+                backgroundColor: fg.withValues(alpha: 0.18),
+                color: info.isPaused ? Colors.amber : Colors.lightGreenAccent,
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${info.percentLabel} • ${MediaDownloadService.formatBytes(info.transferredBytes)} / ${MediaDownloadService.formatBytes(info.totalBytes)} • ${info.speedLabel}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: fg.withValues(alpha: 0.9),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (info.isPaused && onResume != null)
+                    IconButton(
+                      tooltip: 'Resume transfer',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                      iconSize: 18,
+                      color: fg,
+                      onPressed: onResume,
+                      icon: const Icon(Icons.play_circle_outline),
+                    )
+                  else if (!info.isPaused && onPause != null)
+                    IconButton(
+                      tooltip: 'Pause transfer',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                      iconSize: 18,
+                      color: fg,
+                      onPressed: onPause,
+                      icon: const Icon(Icons.pause_circle_outline),
+                    ),
+                  if (onCancel != null)
+                    IconButton(
+                      tooltip: 'Cancel transfer',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                      iconSize: 18,
+                      color: Colors.redAccent.shade100,
+                      onPressed: onCancel,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                ],
+              ),
+            ],
+            if (!message.isOutgoing && isPartialOnDisk && partialLen > 0) ...[
+              const SizedBox(height: 4),
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                ),
+                onPressed: () => MediaDownloadService.openSaved(rawPath),
+                icon: const Icon(Icons.play_circle_outline, size: 16),
+                label: Text(
+                  'Play / Open Received Part (${MediaDownloadService.formatBytes(partialLen)})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

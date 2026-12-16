@@ -95,6 +95,9 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.MediaStore
 import android.provider.Settings
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.view.Surface
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
@@ -201,6 +204,11 @@ class MainActivity : FlutterFragmentActivity() {
     @Volatile private var lastCachedGpsLocation: Location? = null
     private val gpsPollingActive = AtomicBoolean(false)
     private var screenReceiverRegistered = false
+    private var gsmCallMonitorRegistered = false
+    private var telephonyCallback: Any? = null
+    @Suppress("DEPRECATION")
+    private var legacyPhoneListener: PhoneStateListener? = null
+    private var alertWakeLock: PowerManager.WakeLock? = null
     private val discoveryPulseStopRunnable = Runnable {
         val manager = wifiP2pManager
         val channel = p2pChannel
@@ -294,6 +302,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         registerScreenStateReceiver()
+        registerGsmCallMonitor()
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, "meshchat/wifi_p2p_events")
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -611,6 +620,11 @@ class MainActivity : FlutterFragmentActivity() {
                             mainHandler.post { result.success(bytes) }
                         }.start()
                     }
+                    "wakeScreenForAlert" -> {
+                        val durationMs = (call.argument<Number>("durationMs")?.toLong() ?: 3500L)
+                            .coerceIn(1000L, 10000L)
+                        result.success(wakeScreenForAlert(durationMs))
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -727,7 +741,7 @@ class MainActivity : FlutterFragmentActivity() {
             return false
         }
 
-        val frameBytes = 640
+        val frameBytes = 1280 // 40ms @ 16kHz 16-bit mono (25 pkt/s)
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -1842,13 +1856,108 @@ class MainActivity : FlutterFragmentActivity() {
         val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
+        val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val temperatureC = if (tempTenths > 0) tempTenths / 10.0 else 0.0
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { pm.currentThermalStatus }.getOrDefault(0)
+        } else {
+            0
+        }
+        val isThermalHot = temperatureC >= 41.0 || thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
         return mapOf(
             "batteryPercent" to percent,
             "isCharging" to isCharging,
             "isPowerSaveMode" to pm.isPowerSaveMode,
-            "isIgnoringOptimizations" to pm.isIgnoringBatteryOptimizations(packageName)
+            "isIgnoringOptimizations" to pm.isIgnoringBatteryOptimizations(packageName),
+            "temperatureC" to temperatureC,
+            "thermalStatus" to thermalStatus,
+            "isThermalHot" to isThermalHot
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenForAlert(durationMs: Long = 3500L): Boolean {
+        return runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isInteractive) {
+                runCatching {
+                    if (alertWakeLock?.isHeld == true) alertWakeLock?.release()
+                }
+                val wl = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "MeshChat:UrgentAlertWake"
+                )
+                wl.setReferenceCounted(false)
+                wl.acquire(durationMs)
+                alertWakeLock = wl
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun emitGsmCallState(inGsmCall: Boolean) {
+        mainHandler.post {
+            eventSink?.success(
+                mapOf(
+                    "event" to "gsmCallState",
+                    "inGsmCall" to inGsmCall
+                )
+            )
+        }
+    }
+
+    private fun registerGsmCallMonitor() {
+        if (gsmCallMonitorRegistered) return
+        gsmCallMonitorRegistered = true
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        runCatching {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                    override fun onCallStateChanged(state: Int) {
+                        emitGsmCallState(state != TelephonyManager.CALL_STATE_IDLE)
+                    }
+                }
+                tm.registerTelephonyCallback(mainExecutor, cb)
+                telephonyCallback = cb
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = object : PhoneStateListener() {
+                    @Deprecated("Deprecated in Java")
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                        emitGsmCallState(state != TelephonyManager.CALL_STATE_IDLE)
+                    }
+                }
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                legacyPhoneListener = listener
+            }
+        }
+    }
+
+    private fun unregisterGsmCallMonitor() {
+        if (!gsmCallMonitorRegistered) return
+        gsmCallMonitorRegistered = false
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (telephonyCallback as? TelephonyCallback)?.let {
+                    tm.unregisterTelephonyCallback(it)
+                }
+                telephonyCallback = null
+            } else {
+                @Suppress("DEPRECATION")
+                legacyPhoneListener?.let {
+                    tm.listen(it, PhoneStateListener.LISTEN_NONE)
+                }
+                legacyPhoneListener = null
+            }
+        }
     }
 
     private fun hasBluetoothPermissions(): Boolean {
@@ -2201,6 +2310,17 @@ class MainActivity : FlutterFragmentActivity() {
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                .setOnAudioFocusChangeListener({ focusChange ->
+                    when (focusChange) {
+                        AudioManager.AUDIOFOCUS_LOSS,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                            emitGsmCallState(true)
+                        }
+                        AudioManager.AUDIOFOCUS_GAIN -> {
+                            emitGsmCallState(false)
+                        }
+                    }
+                }, mainHandler)
                 .build()
             audioFocusRequest = req
             am.requestAudioFocus(req)
@@ -3188,6 +3308,11 @@ class MainActivity : FlutterFragmentActivity() {
             runCatching { unregisterReceiver(screenStateReceiver) }
             screenReceiverRegistered = false
         }
+        unregisterGsmCallMonitor()
+        runCatching {
+            if (alertWakeLock?.isHeld == true) alertWakeLock?.release()
+        }
+        alertWakeLock = null
         if (receiverRegistered) {
             runCatching { unregisterReceiver(p2pReceiver) }
         }

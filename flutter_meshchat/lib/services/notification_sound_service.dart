@@ -13,6 +13,10 @@ class NotificationSoundService {
   static const String _channelName = 'Incoming Messages & Alerts';
   static const String _channelDesc =
       'Messenger/WhatsApp-style popup alerts for incoming MeshChat messages, media, and SOS.';
+  static const String _urgentChannelId = 'meshchat_urgent_alerts_v1';
+  static const String _urgentChannelName = 'Incoming Calls & Emergency SOS';
+  static const String _urgentChannelDesc =
+      'High-priority full-screen alerts that wake the screen for calls and SOS beacons.';
 
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
@@ -61,6 +65,16 @@ class NotificationSoundService {
             _channelId,
             _channelName,
             description: _channelDesc,
+            importance: Importance.max,
+            playSound: false,
+            enableVibration: true,
+          ),
+        );
+        await androidImpl?.createNotificationChannel(
+          const AndroidNotificationChannel(
+            _urgentChannelId,
+            _urgentChannelName,
+            description: _urgentChannelDesc,
             importance: Importance.max,
             playSound: false,
             enableVibration: true,
@@ -123,6 +137,57 @@ class NotificationSoundService {
       );
     } catch (e) {
       debugPrint('showMessageNotification error: $e');
+    }
+  }
+
+  Future<void> showUrgentFullScreenNotification({
+    required String notificationKey,
+    required String title,
+    required String body,
+    bool isCall = false,
+  }) async {
+    if (!_initialized) {
+      await initialize(onTapNotification: _onTapCallback ?? (_) {});
+    }
+    try {
+      final androidDetails = AndroidNotificationDetails(
+        _urgentChannelId,
+        _urgentChannelName,
+        channelDescription: _urgentChannelDesc,
+        importance: Importance.max,
+        priority: Priority.max,
+        fullScreenIntent: true,
+        playSound: false,
+        enableVibration: true,
+        ongoing: isCall,
+        autoCancel: !isCall,
+        category: isCall
+            ? AndroidNotificationCategory.call
+            : AndroidNotificationCategory.alarm,
+        visibility: NotificationVisibility.public,
+        styleInformation: BigTextStyleInformation(body),
+      );
+      final linuxDetails = LinuxNotificationDetails(
+        urgency: LinuxNotificationUrgency.critical,
+      );
+      const windowsDetails = WindowsNotificationDetails(
+        duration: WindowsNotificationDuration.long,
+      );
+      final details = NotificationDetails(
+        android: androidDetails,
+        linux: linuxDetails,
+        windows: windowsDetails,
+      );
+      final id = ('urgent_$notificationKey').hashCode & 0x7FFFFFFF;
+      await _notifications.show(
+        id,
+        title,
+        body,
+        details,
+        payload: notificationKey,
+      );
+    } catch (e) {
+      debugPrint('showUrgentFullScreenNotification error: $e');
     }
   }
 

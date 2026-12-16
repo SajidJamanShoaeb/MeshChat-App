@@ -10,6 +10,7 @@ import 'ui/screens/app_lock_screen.dart';
 import 'ui/screens/auth_screen.dart';
 import 'ui/screens/home_shell.dart';
 import 'ui/widgets/silent_relay_onboarding_dialog.dart';
+import 'ui/widgets/welcome_onboarding_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -76,23 +77,37 @@ class _MeshChatRootAppState extends State<MeshChatRootApp>
   }
 
   Future<void> _maybeShowFirstLaunchRelayDialog() async {
-    if (!mounted ||
-        !Platform.isAndroid ||
-        _firstLaunchDialogOpen ||
-        !widget.controller.shouldShowFirstLaunchRelayPrompt) {
-      return;
-    }
+    if (!mounted || _firstLaunchDialogOpen) return;
+    final needsWelcome = widget.controller.shouldShowWelcomeOnboarding;
+    final needsRelay = Platform.isAndroid &&
+        widget.controller.shouldShowFirstLaunchRelayPrompt;
+    if (!needsWelcome && !needsRelay) return;
+
     final navCtx = _navKey.currentContext;
     if (navCtx == null) return;
     _firstLaunchDialogOpen = true;
     try {
-      await showDialog<void>(
-        context: navCtx,
-        barrierDismissible: false,
-        builder: (_) => SilentRelayOnboardingDialog(
-          controller: widget.controller,
-        ),
-      );
+      if (widget.controller.shouldShowWelcomeOnboarding && navCtx.mounted) {
+        await showDialog<void>(
+          context: navCtx,
+          barrierDismissible: false,
+          builder: (_) => WelcomeOnboardingDialog(
+            controller: widget.controller,
+          ),
+        );
+      }
+      if (mounted &&
+          Platform.isAndroid &&
+          widget.controller.shouldShowFirstLaunchRelayPrompt &&
+          navCtx.mounted) {
+        await showDialog<void>(
+          context: navCtx,
+          barrierDismissible: false,
+          builder: (_) => SilentRelayOnboardingDialog(
+            controller: widget.controller,
+          ),
+        );
+      }
     } finally {
       _firstLaunchDialogOpen = false;
     }

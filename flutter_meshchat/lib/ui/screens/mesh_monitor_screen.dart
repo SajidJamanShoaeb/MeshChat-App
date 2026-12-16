@@ -140,7 +140,7 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          'Local IP: ${engine.localIp ?? "Not assigned"}  •  '
+                          'Local IP: ${engine.localIp ?? "Not assigned"} (TCP ${engine.activeTcpPort} / UDP ${engine.activeUdpPort})  •  '
                           'Wi-Fi Mode: ${engine.isManualHotspotActive || engine.isWifiGroupOwner ? "Offline Hotspot Active" : (engine.isConnectedToRegularWifi ? "Existing Wi-Fi LAN (Internet Safe)" : "Standby / BLE Ready")}\n'
                           'Routes: ${allRoutes.length}  •  '
                           'Packets Relayed: ${engine.packetsRelayed}  •  '
@@ -148,8 +148,10 @@ class _MeshMonitorScreenState extends State<MeshMonitorScreen> {
                           'Relay Queue: ${engine.queuedRelayCount} (${engine.effectiveRelayRateCapPerSec} pkt/s ${engine.isDeviceScreenOn ? "Screen ON" : "Idle Boost"})  •  '
                           'BLE PHY: ${engine.blePhyLabel}'
                           '${engine.wifiAwareActive ? "  •  Wi-Fi Aware NAN Active" : ""}\n'
+                          'Thermal Guard: ${engine.thermalTempC > 0 ? "${engine.thermalTempC.toStringAsFixed(1)}°C" : "Cool"}'
+                          '${engine.isThermalThrottled ? " (OVERHEAT COOLING • Bulk Relay Paused)" : " (Normal)"}  •  '
                           'Battery Budget: ${engine.dailyBatteryUsedPct.toStringAsFixed(1)}/${WifiMeshEngine.dailyBatteryBudgetLimitPct.toInt()}%/day'
-                          '${engine.isBatteryBudgetExhausted ? " (CAP REACHED)" : (engine.isLowBatteryBulkPaused ? " (<20% Bulk Paused)" : "")}  •  '
+                          '${engine.isBatteryBudgetExhausted ? " (CAP REACHED)" : (engine.isLowBatteryBulkPaused ? " (<20% Bulk Paused)" : "")}\n'
                           '50 MB Segment Relay: ${engine.isMediaRelayCooldownActive ? "Resting ${engine.mediaRelayCooldownSecondsRemaining}s (Neighbor Continuing)" : "Ready (${engine.relayedMediaBurstMb}/50 MB)"}'
                           '${engine.legacyRangeBoosterActive ? "\nLegacy 100m+ Range Booster Active (20s pulse)" : ""}\n'
                           'Cluster Clients: ${engine.connectedWifiClusterClientCount}/${WifiMeshEngine.maxClusterClients}'

@@ -40,6 +40,8 @@ class AppController extends ChangeNotifier {
   bool _hardwarePromptRunning = false;
   bool _didAutoPromptThisSession = false;
   bool _shouldShowFirstLaunchRelayPrompt = false;
+  bool _shouldShowWelcomeOnboarding = false;
+  VoiceCallPhase _lastObservedCallPhase = VoiceCallPhase.idle;
 
   StreamSubscription<GpsFix>? _gpsSub;
   Timer? _breadcrumbTimer;
@@ -55,7 +57,7 @@ class AppController extends ChangeNotifier {
   Function(String conversationKey)? onNotificationOpenConversation;
 
   AppController() {
-    voiceCallEngine = VoiceCallEngine()..addListener(notifyListeners);
+    voiceCallEngine = VoiceCallEngine()..addListener(_onVoiceCallChanged);
     meshEngine = WifiMeshEngine(db: db, voiceCallEngine: voiceCallEngine)
       ..addListener(notifyListeners);
     meshEngine.onPeersUpdated = _reloadPeers;
@@ -83,17 +85,19 @@ class AppController extends ChangeNotifier {
           voiceCallEngine.state.phase == VoiceCallPhase.idle) {
         _isSosAlarmPlaying = true;
         unawaited(PlatformBridge.startSosAlarm());
+        if (Platform.isAndroid) {
+          unawaited(PlatformBridge.wakeScreenForAlert(durationMs: 5000));
+        }
         if (!_isForeground && _settings.messageNotificationsEnabled) {
           final kindLabel =
               alert.isPublicSos ? 'Public Disaster SOS' : 'Emergency SOS';
           unawaited(
-            _notificationSound.showMessageNotification(
-              conversationKey: 'sos:${alert.senderUsername}',
+            _notificationSound.showUrgentFullScreenNotification(
+              notificationKey: 'sos:${alert.senderUsername}',
               title: '🚨 $kindLabel: ${alert.taggedDisplayName}',
               body:
                   'Battery ${alert.batteryPercent}% • ${alert.hopCount} hop • Tap to open Tactical Radar',
-              showBanner: true,
-              playChime: false,
+              isCall: false,
             ),
           );
         }
@@ -117,12 +121,14 @@ class AppController extends ChangeNotifier {
   int _totalActiveMessagesCount = 0;
   final Map<String, PeerContact> _peersByUsername = {};
   final Set<String> _verifiedFriendUsernames = {};
+  List<PeerContact> _messageRequests = [];
   List<BlockedPeer> _blockedPeers = [];
 
   LocalAccount? get account => _account;
   UserMeshSettings get settings => _settings;
   List<PeerContact> get peers => _peers;
   List<PeerContact> get friends => _peers.where((p) => p.isFriend).toList();
+  List<PeerContact> get messageRequests => List.unmodifiable(_messageRequests);
   List<MeshGroup> get groups => _groups;
   List<ChatMessage> get activeMessages => _activeMessages;
   List<MeshStory> get stories => _stories;
@@ -150,6 +156,7 @@ class AppController extends ChangeNotifier {
   bool get isAppLocked => _isAppLocked;
   bool get shouldShowFirstLaunchRelayPrompt =>
       _shouldShowFirstLaunchRelayPrompt;
+  bool get shouldShowWelcomeOnboarding => _shouldShowWelcomeOnboarding;
   List<BlockedPeer> get blockedPeers => List.unmodifiable(_blockedPeers);
 
   bool isPeerBlocked(String username) =>
@@ -266,6 +273,9 @@ class AppController extends ChangeNotifier {
           await _persistAutoLoginPrefs(_account!);
         }
       }
+      final welcomeDone =
+          await db.getSetting('welcome_onboarding_done') == 'true';
+      _shouldShowWelcomeOnboarding = !welcomeDone;
       _hasPermissions = await PlatformBridge.hasWifiMeshPermissions();
       if (Platform.isAndroid) {
         final setupDone =
@@ -387,6 +397,49 @@ class AppController extends ChangeNotifier {
     } finally {
       _hardwarePromptRunning = false;
     }
+  }
+
+  void _onVoiceCallChanged() {
+    final st = voiceCallEngine.state;
+    if (st.phase == VoiceCallPhase.incomingRinging &&
+        _lastObservedCallPhase != VoiceCallPhase.incomingRinging) {
+      if (Platform.isAndroid) {
+        unawaited(PlatformBridge.wakeScreenForAlert(durationMs: 6000));
+      }
+      if (!_isForeground || Platform.isAndroid) {
+        final modeLabel = st.isVideoCall ? 'Video Call' : 'Voice Call';
+        final hopsLabel =
+            st.hopCount > 1 ? ' • Mesh Relay (${st.hopCount} Hops)' : '';
+        unawaited(
+          _notificationSound.showUrgentFullScreenNotification(
+            notificationKey: st.peerUsername.isNotEmpty
+                ? st.peerUsername
+                : 'call_${st.callId}',
+            title: 'Incoming $modeLabel from ${st.peerDisplayName}',
+            body: 'Offline Mesh Call$hopsLabel — Tap to answer or decline',
+            isCall: true,
+          ),
+        );
+      }
+    } else if (_lastObservedCallPhase == VoiceCallPhase.incomingRinging &&
+        st.phase != VoiceCallPhase.incomingRinging &&
+        st.peerUsername.isNotEmpty) {
+      unawaited(
+        _notificationSound.cancelNotificationForConversation(
+          'urgent_${st.peerUsername}',
+        ),
+      );
+    }
+    _lastObservedCallPhase = st.phase;
+    notifyListeners();
+  }
+
+  Future<void> completeWelcomeOnboarding() async {
+    try {
+      await db.setSetting('welcome_onboarding_done', 'true');
+    } catch (_) {}
+    _shouldShowWelcomeOnboarding = false;
+    notifyListeners();
   }
 
   Future<void> dismissFirstLaunchRelayPrompt() async {
@@ -690,6 +743,7 @@ class AppController extends ChangeNotifier {
     _isAppLocked = false;
     _backgroundedAt = null;
     _peers = [];
+    _messageRequests = [];
     _peersByUsername.clear();
     _verifiedFriendUsernames.clear();
     _blockedPeers = [];
@@ -937,11 +991,55 @@ class AppController extends ChangeNotifier {
     await _reloadPeers();
   }
 
+  Future<void> acceptMessageRequest(String username) async {
+    final self = _account;
+    if (self == null) return;
+    final norm = username.trim().toLowerCase();
+    final existing = await db.getPeer(self.username, norm) ?? _peersByUsername[norm];
+    if (existing == null) return;
+    await db.upsertPeer(existing.copyWith(isFriend: true));
+    await _reloadPeers();
+    unawaited(meshEngine.reconnectSavedFriendsBurst());
+  }
+
+  Future<void> blockMessageRequest(
+    String username, {
+    String displayName = '',
+  }) async {
+    await blockUser(username, displayName: displayName);
+  }
+
   Future<StorageBreakdown> getStorageBreakdown() =>
       StorageManagerService.getStorageBreakdown();
 
   Future<StorageClearResult> clearMediaCache() =>
       StorageManagerService.clearMediaCache();
+
+  Future<List<StorageFileItem>> listCachedFiles() =>
+      StorageManagerService.listAllCachedFiles();
+
+  Future<StorageClearResult> deleteSelectedCachedFiles(List<String> paths) =>
+      StorageManagerService.deleteSelectedFiles(paths);
+
+  void recalibrateDesktopAnchor() => meshEngine.recalibrateDesktopAnchor();
+
+  TransferProgressInfo? transferDetailsFor(String messageId) =>
+      meshEngine.transferDetailsFor(messageId);
+
+  Future<List<MediaSegmentInfo>> inspectMediaSegments(
+    String sourcePath,
+    String targetConversationKey,
+  ) =>
+      meshEngine.inspectMediaSegments(sourcePath, targetConversationKey);
+
+  Future<void> pauseTransfer(String messageId, String conversationKey) =>
+      meshEngine.pauseTransfer(messageId, conversationKey);
+
+  Future<void> resumeTransfer(String messageId, String conversationKey) =>
+      meshEngine.resumeTransfer(messageId, conversationKey);
+
+  Future<void> cancelTransfer(String messageId, String conversationKey) =>
+      meshEngine.cancelTransfer(messageId, conversationKey);
 
   Future<Map<String, dynamic>> shareOfflineInstaller() =>
       PlatformBridge.shareOfflineAppInstaller();
@@ -1434,14 +1532,31 @@ class AppController extends ChangeNotifier {
       offset: 0,
       friendsOnly: true,
     );
+    final rawRequests = await db.getPeersPage(
+      owner,
+      limit: 200,
+      offset: 0,
+      friendsOnly: false,
+    );
     final blockedSet = _blockedPeers.map((e) => e.blockedUsername).toSet();
     final filteredPage = page
         .where((p) => !blockedSet.contains(p.username.trim().toLowerCase()))
         .toList();
+    final filteredRequests = rawRequests
+        .where((p) {
+          final norm = p.username.trim().toLowerCase();
+          if (blockedSet.contains(norm) || p.isFriend) return false;
+          return p.lastMessagePreview.isNotEmpty || p.unreadCount > 0;
+        })
+        .toList();
     _verifiedFriendUsernames
       ..clear()
       ..addAll(allFriendsForLookup.map((p) => p.username.trim().toLowerCase()));
+    meshEngine.updateSavedFriends(_verifiedFriendUsernames);
     _peersByUsername.clear();
+    for (final p in filteredRequests) {
+      _peersByUsername[p.username.trim().toLowerCase()] = p;
+    }
     for (final p in allFriendsForLookup) {
       if (!blockedSet.contains(p.username.trim().toLowerCase())) {
         _peersByUsername[p.username.trim().toLowerCase()] = p;
@@ -1451,6 +1566,7 @@ class AppController extends ChangeNotifier {
       _peersByUsername[p.username.trim().toLowerCase()] = p;
     }
     _peers = filteredPage;
+    _messageRequests = filteredRequests;
     notifyListeners();
   }
 
@@ -1562,7 +1678,7 @@ class AppController extends ChangeNotifier {
     final self = _account;
     if (self == null) return;
     final fix = candidateFix ?? bestAvailableGps;
-    if (fix == null || !fix.isHighPrecision) return;
+    if (fix == null || !fix.isHighPrecision || fix.accuracy > 12.0) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (_breadcrumbs.isNotEmpty) {
       final last = _breadcrumbs.last;
@@ -1572,7 +1688,7 @@ class AppController extends ChangeNotifier {
         fix.lat,
         fix.lng,
       );
-      if (moved < 4.0 || fix.speed < 0.4) {
+      if (moved < 6.0) {
         return;
       }
     }

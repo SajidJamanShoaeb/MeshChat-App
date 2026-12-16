@@ -38,6 +38,13 @@ class PlatformBridge {
         .map((e) => e['isScreenOn'] as bool);
   }
 
+  static Stream<bool> gsmCallStateStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return wifiEventsStream()
+        .where((e) => e['event'] == 'gsmCallState' && e['inGsmCall'] is bool)
+        .map((e) => e['inGsmCall'] as bool);
+  }
+
   static Stream<Map<dynamic, dynamic>> bleWakeupEventsStream() {
     if (!Platform.isAndroid) return const Stream.empty();
     return _bleWakeupEvents
@@ -666,6 +673,18 @@ class PlatformBridge {
       return ok ?? true;
     } catch (_) {
       return true;
+    }
+  }
+
+  static Future<bool> wakeScreenForAlert({int durationMs = 3500}) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _serviceChannel
+          .invokeMethod<bool>('wakeScreenForAlert', {'durationMs': durationMs})
+          .timeout(const Duration(seconds: 2));
+      return ok ?? false;
+    } catch (_) {
+      return false;
     }
   }
 

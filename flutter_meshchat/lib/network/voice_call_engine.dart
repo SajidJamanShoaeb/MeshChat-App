@@ -11,13 +11,15 @@ import 'platform_bridge.dart';
 
 class VoiceCallEngine extends ChangeNotifier {
   static const int defaultVoiceUdpPort = 45457;
+  static const List<int> voiceUdpFallbackPorts = [45457, 45462, 45463, 0];
   static const int sampleRate = 16000;
+  static const int pcmFrameBytes = 1280; // 40ms @ 16kHz 16-bit mono (25 pkt/s)
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _videoMagic = 0x4D435632; // "MCV2"
   static const int _headerBytes = 8;
-  // 60ms pre-buffer (3 x 20ms PCM frames), capped at 120ms so total latency < 150ms
-  static const int _jitterPrebufferFrames = 3;
-  static const int _maxJitterFrames = 6;
+  // 80ms pre-buffer (2 x 40ms PCM frames), capped at 160ms (4 frames)
+  static const int _jitterPrebufferFrames = 2;
+  static const int _maxJitterFrames = 4;
 
   VoiceCallState _state = const VoiceCallState();
   VoiceCallState get state => _state;
@@ -26,10 +28,20 @@ class VoiceCallEngine extends ChangeNotifier {
   final ValueNotifier<Uint8List?> localVideoFrame = ValueNotifier<Uint8List?>(null);
   final ValueNotifier<Uint8List?> remoteVideoFrame = ValueNotifier<Uint8List?>(null);
 
+  void Function(
+    String targetPeerUsername,
+    String callId,
+    bool isVideoFrame,
+    int seq,
+    Uint8List payload,
+  )? onSendRoutedMediaFrame;
+
   RawDatagramSocket? _udpSocket;
   StreamSubscription<RawSocketEvent>? _udpSub;
   StreamSubscription<Uint8List>? _micSub;
   StreamSubscription<Uint8List>? _camSub;
+  StreamSubscription<bool>? _gsmCallSub;
+  final BytesBuilder _pcmAccumBuf = BytesBuilder(copy: false);
   Timer? _durationTimer;
   Timer? _punchTimer;
   Timer? _toneTimer;
@@ -48,21 +60,18 @@ class VoiceCallEngine extends ChangeNotifier {
 
   Future<int> ensureSocketBound() async {
     if (_udpSocket != null) return _udpSocket!.port;
-    try {
-      _udpSocket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        defaultVoiceUdpPort,
-        reuseAddress: true,
-      );
-    } catch (_) {
-      _udpSocket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        0,
-        reuseAddress: true,
-      );
+    for (final candidatePort in voiceUdpFallbackPorts) {
+      try {
+        _udpSocket = await RawDatagramSocket.bind(
+          InternetAddress.anyIPv4,
+          candidatePort,
+          reuseAddress: true,
+        );
+        break;
+      } catch (_) {}
     }
     _attachUdpListener();
-    return _udpSocket!.port;
+    return _udpSocket?.port ?? defaultVoiceUdpPort;
   }
 
   Future<bool> ensureMicrophonePermission() {
@@ -80,6 +89,8 @@ class VoiceCallEngine extends ChangeNotifier {
     String peerAvatarBase64 = '',
     required String? peerIp,
     bool isVideoCall = false,
+    bool isMultiHopRelay = false,
+    int hopCount = 1,
   }) {
     localVideoFrame.value = null;
     remoteVideoFrame.value = null;
@@ -94,9 +105,15 @@ class VoiceCallEngine extends ChangeNotifier {
       isVideoCall: isVideoCall,
       isCameraOn: isVideoCall,
       isFrontCamera: true,
+      isMultiHopRelay: isMultiHopRelay,
+      hopCount: hopCount < 1 ? 1 : hopCount,
       statusNote: isVideoCall
-          ? 'Video calling @$peerUsername over Wi-Fi...'
-          : 'Calling @$peerUsername over Wi-Fi...',
+          ? (isMultiHopRelay
+              ? 'Video calling @$peerUsername via Mesh Relay ($hopCount hops)...'
+              : 'Video calling @$peerUsername over Wi-Fi...')
+          : (isMultiHopRelay
+              ? 'Calling @$peerUsername via Mesh Relay ($hopCount hops)...'
+              : 'Calling @$peerUsername over Wi-Fi...'),
     );
     unawaited(_startRingOrDialTone(isIncoming: false));
     notifyListeners();
@@ -110,6 +127,8 @@ class VoiceCallEngine extends ChangeNotifier {
     required String? peerIp,
     required int peerUdpPort,
     bool isVideoCall = false,
+    bool isMultiHopRelay = false,
+    int hopCount = 1,
   }) {
     if (_state.phase != VoiceCallPhase.idle) return;
     if (callId.isNotEmpty && _handledCallIds.contains(callId)) return;
@@ -132,9 +151,15 @@ class VoiceCallEngine extends ChangeNotifier {
       isVideoCall: isVideoCall,
       isCameraOn: isVideoCall,
       isFrontCamera: true,
+      isMultiHopRelay: isMultiHopRelay,
+      hopCount: hopCount < 1 ? 1 : hopCount,
       statusNote: isVideoCall
-          ? 'Incoming Wi-Fi Video Call'
-          : 'Incoming Wi-Fi Voice Call',
+          ? (isMultiHopRelay
+              ? 'Incoming Mesh Video Call ($hopCount Hops)'
+              : 'Incoming Wi-Fi Video Call')
+          : (isMultiHopRelay
+              ? 'Incoming Mesh Voice Call ($hopCount Hops)'
+              : 'Incoming Wi-Fi Voice Call'),
     );
     unawaited(_startRingOrDialTone(isIncoming: true));
     notifyListeners();
@@ -215,6 +240,8 @@ class VoiceCallEngine extends ChangeNotifier {
     required String? remoteIp,
     required int remotePort,
     bool? isVideoCall,
+    bool? isMultiHopRelay,
+    int? hopCount,
   }) async {
     if (_state.phase == VoiceCallPhase.active) {
       final hasNewIp = remoteIp != null && remoteIp.isNotEmpty;
@@ -232,11 +259,13 @@ class VoiceCallEngine extends ChangeNotifier {
       return;
     }
 
+    final resolvedMultiHop = isMultiHopRelay ?? _state.isMultiHopRelay;
+    final resolvedHops = hopCount ?? _state.hopCount;
     final resolvedIp = (remoteIp != null && remoteIp.isNotEmpty)
         ? remoteIp
         : _state.peerIp;
-    if (resolvedIp == null || resolvedIp.isEmpty) {
-      await endCall('Direct 1-hop Wi-Fi IP required for calls');
+    if (!resolvedMultiHop && (resolvedIp == null || resolvedIp.isEmpty)) {
+      await endCall('Wi-Fi connection lost');
       return;
     }
     final resolvedPort = remotePort > 0 ? remotePort : _state.peerUdpPort;
@@ -244,6 +273,7 @@ class VoiceCallEngine extends ChangeNotifier {
 
     _lastVideoReceivedAt = null;
     _seq = 0;
+    _pcmAccumBuf.clear();
     _resetJitterBuffer();
     // Transition phase synchronously before awaiting tone/audio setup so duplicate
     // CALL_ACCEPT / VOICE_FRAME events never race or leave ringing active.
@@ -254,13 +284,16 @@ class VoiceCallEngine extends ChangeNotifier {
       isVideoCall: videoMode,
       isCameraOn: videoMode,
       isLowBandwidthAudioOnly: false,
+      isMultiHopRelay: resolvedMultiHop,
+      hopCount: resolvedHops < 1 ? 1 : resolvedHops,
+      isPausedForGsmCall: false,
       durationSeconds: 0,
       packetsSent: 0,
       packetsReceived: 0,
       videoFramesSent: 0,
       videoFramesReceived: 0,
-      statusNote: videoMode
-          ? 'Connected (1-Hop Direct UDP • $resolvedIp)'
+      statusNote: resolvedMultiHop
+          ? 'Connected (Mesh Relay • ${resolvedHops < 2 ? 2 : resolvedHops} Hops)'
           : 'Connected (1-Hop Direct UDP • $resolvedIp)',
     );
     notifyListeners();
@@ -272,13 +305,82 @@ class VoiceCallEngine extends ChangeNotifier {
     await PlatformBridge.startAudioPlayer(sampleRate: sampleRate);
     await PlatformBridge.setSpeakerphone(_state.isSpeakerOn);
 
+    _startGsmCallListener();
     _startDurationTimer();
     _startJitterPlayoutLoop();
-    _startUdpHolePunch();
+    if (!resolvedMultiHop) {
+      _startUdpHolePunch();
+    }
     await _startMicrophoneCapture();
     if (videoMode && _state.isCameraOn) {
       await _startVideoCapture();
     }
+  }
+
+  void _startGsmCallListener() {
+    _gsmCallSub?.cancel();
+    if (!Platform.isAndroid) return;
+    _gsmCallSub = PlatformBridge.gsmCallStateStream().listen((inGsmCall) {
+      setPausedForGsmCall(inGsmCall);
+    });
+  }
+
+  void setPausedForGsmCall(bool paused) {
+    if (_state.phase != VoiceCallPhase.active) return;
+    if (_state.isPausedForGsmCall == paused) return;
+    _state = _state.copyWith(
+      isPausedForGsmCall: paused,
+      statusNote: paused
+          ? 'Paused • Phone call in progress'
+          : (_state.isMultiHopRelay
+              ? 'Connected (Mesh Relay • ${_state.hopCount} Hops)'
+              : 'Connected (1-Hop Direct UDP • ${_state.peerIp ?? ""})'),
+    );
+    if (!paused && Platform.isAndroid) {
+      unawaited(PlatformBridge.setSpeakerphone(_state.isSpeakerOn));
+    }
+    notifyListeners();
+  }
+
+  void feedRelayedCallFrame({
+    required String callId,
+    required bool isVideoFrame,
+    required int seq,
+    required Uint8List payload,
+  }) {
+    if (payload.isEmpty) return;
+    if (callId.isNotEmpty &&
+        _state.callId.isNotEmpty &&
+        callId != _state.callId) {
+      return;
+    }
+    if (_state.phase == VoiceCallPhase.outgoingRinging) {
+      unawaited(
+        startActiveCall(
+          remoteIp: _state.peerIp,
+          remotePort: _state.peerUdpPort,
+          isVideoCall: isVideoFrame ? true : null,
+          isMultiHopRelay: true,
+          hopCount: _state.hopCount,
+        ),
+      );
+    } else if (_state.phase != VoiceCallPhase.active) {
+      return;
+    }
+    if (isVideoFrame) {
+      _lastVideoReceivedAt = DateTime.now();
+      remoteVideoFrame.value = Uint8List.fromList(payload);
+      _state = _state.copyWith(
+        videoFramesReceived: _state.videoFramesReceived + 1,
+        isLowBandwidthAudioOnly: false,
+      );
+    } else {
+      if (!_state.isPausedForGsmCall) {
+        _enqueueVoiceJitterFrame(seq, payload);
+      }
+      _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
+    }
+    _dirtyCounters = true;
   }
 
   void _resetJitterBuffer() {
@@ -317,10 +419,15 @@ class VoiceCallEngine extends ChangeNotifier {
 
   void _startJitterPlayoutLoop() {
     _jitterPlayoutTimer?.cancel();
-    _jitterPlayoutTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
+    _jitterPlayoutTimer = Timer.periodic(const Duration(milliseconds: 40), (_) {
       if (_state.phase != VoiceCallPhase.active) {
         _jitterPlayoutTimer?.cancel();
         _jitterPlayoutTimer = null;
+        return;
+      }
+      if (_state.isPausedForGsmCall) {
+        _voiceJitterBuffer.clear();
+        _jitterPrebuffered = false;
         return;
       }
       if (!_jitterPrebuffered) {
@@ -332,7 +439,7 @@ class VoiceCallEngine extends ChangeNotifier {
       }
       if (_voiceJitterBuffer.isEmpty) {
         _idlePlayoutTicks++;
-        if (_idlePlayoutTicks >= 8) {
+        if (_idlePlayoutTicks >= 6) {
           _jitterPrebuffered = false;
           _nextExpectedVoiceSeq = null;
           _missingSeqWaitTicks = 0;
@@ -348,7 +455,7 @@ class VoiceCallEngine extends ChangeNotifier {
         _missingSeqWaitTicks = 0;
         unawaited(PlatformBridge.writeAudioPcm(pcm));
       } else if (firstSeq - expected <= 1 && _missingSeqWaitTicks == 0) {
-        // Wait at most 1 tick (20ms) for an out-of-order UDP packet
+        // Wait at most 1 tick (40ms) for an out-of-order UDP packet
         _missingSeqWaitTicks = 1;
       } else {
         final pcm = _voiceJitterBuffer.remove(firstSeq)!;
@@ -406,6 +513,9 @@ class VoiceCallEngine extends ChangeNotifier {
     _durationTimer = null;
     _punchTimer?.cancel();
     _punchTimer = null;
+    _gsmCallSub?.cancel();
+    _gsmCallSub = null;
+    _pcmAccumBuf.clear();
     _resetJitterBuffer();
     _lastVideoReceivedAt = null;
     await _micSub?.cancel();
@@ -522,7 +632,7 @@ class VoiceCallEngine extends ChangeNotifier {
         if (dg.data.length > _headerBytes) {
           final payload = Uint8List.sublistView(dg.data, _headerBytes);
           if (magic == _voiceMagic) {
-            if (packetSeq >= 0) {
+            if (packetSeq >= 0 && !_state.isPausedForGsmCall) {
               _enqueueVoiceJitterFrame(packetSeq, payload);
             }
             _state = _state.copyWith(packetsReceived: _state.packetsReceived + 1);
@@ -549,26 +659,53 @@ class VoiceCallEngine extends ChangeNotifier {
       return;
     }
 
+    _pcmAccumBuf.clear();
     await _micSub?.cancel();
     _micSub = PlatformBridge.micPcmStream().listen((pcmBytes) {
       if (_state.phase != VoiceCallPhase.active || pcmBytes.isEmpty) return;
+      if (_state.isPausedForGsmCall) return;
 
-      final payload =
-          _state.isMuted ? Uint8List(pcmBytes.length) : pcmBytes;
+      _pcmAccumBuf.add(pcmBytes);
+      while (_pcmAccumBuf.length >= pcmFrameBytes) {
+        final full = _pcmAccumBuf.takeBytes();
+        final chunk = Uint8List.sublistView(full, 0, pcmFrameBytes);
+        if (full.length > pcmFrameBytes) {
+          _pcmAccumBuf.add(Uint8List.sublistView(full, pcmFrameBytes));
+        }
 
-      final targetIp = _state.peerIp;
-      final socket = _udpSocket;
-      if (targetIp != null && targetIp.isNotEmpty && socket != null) {
-        final frame = Uint8List(_headerBytes + payload.length);
-        final bd = ByteData.sublistView(frame, 0, _headerBytes);
-        bd.setInt32(0, _voiceMagic, Endian.big);
-        bd.setInt32(4, _seq++, Endian.big);
-        frame.setRange(_headerBytes, frame.length, payload);
-        try {
-          socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
+        final payload =
+            _state.isMuted ? Uint8List(pcmFrameBytes) : chunk;
+        final seqNum = _seq++;
+
+        if (_state.isMultiHopRelay &&
+            onSendRoutedMediaFrame != null &&
+            _state.peerUsername.isNotEmpty) {
+          onSendRoutedMediaFrame!.call(
+            _state.peerUsername,
+            _state.callId,
+            false,
+            seqNum,
+            payload,
+          );
           _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
           _dirtyCounters = true;
-        } catch (_) {}
+          continue;
+        }
+
+        final targetIp = _state.peerIp;
+        final socket = _udpSocket;
+        if (targetIp != null && targetIp.isNotEmpty && socket != null) {
+          final frame = Uint8List(_headerBytes + payload.length);
+          final bd = ByteData.sublistView(frame, 0, _headerBytes);
+          bd.setInt32(0, _voiceMagic, Endian.big);
+          bd.setInt32(4, seqNum, Endian.big);
+          frame.setRange(_headerBytes, frame.length, payload);
+          try {
+            socket.send(frame, InternetAddress(targetIp), _state.peerUdpPort);
+            _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
+            _dirtyCounters = true;
+          } catch (_) {}
+        }
       }
     });
 
@@ -604,17 +741,34 @@ class VoiceCallEngine extends ChangeNotifier {
       if (_state.phase != VoiceCallPhase.active ||
           !_state.isVideoCall ||
           !_state.isCameraOn ||
+          _state.isPausedForGsmCall ||
           jpegBytes.isEmpty) {
         return;
       }
       localVideoFrame.value = jpegBytes;
 
+      if (jpegBytes.length > 24000) return;
+
+      if (_state.isMultiHopRelay &&
+          onSendRoutedMediaFrame != null &&
+          _state.peerUsername.isNotEmpty) {
+        onSendRoutedMediaFrame!.call(
+          _state.peerUsername,
+          _state.callId,
+          true,
+          _seq++,
+          jpegBytes,
+        );
+        _state = _state.copyWith(videoFramesSent: _state.videoFramesSent + 1);
+        _dirtyCounters = true;
+        return;
+      }
+
       final targetIp = _state.peerIp;
       final socket = _udpSocket;
       if (targetIp != null &&
           targetIp.isNotEmpty &&
-          socket != null &&
-          jpegBytes.length <= 24000) {
+          socket != null) {
         try {
           final frame = Uint8List(_headerBytes + jpegBytes.length);
           final bd = ByteData.sublistView(frame, 0, _headerBytes);

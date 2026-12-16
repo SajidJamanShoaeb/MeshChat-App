@@ -13,6 +13,7 @@ import '../../services/permission_service.dart';
 import '../../services/voice_note_service.dart';
 import '../../state/app_controller.dart';
 import '../widgets/identity_badge.dart';
+import '../widgets/media_segment_picker_dialog.dart';
 import '../widgets/message_widgets.dart';
 import '../widgets/satellite_lock_dialog.dart';
 import '../widgets/user_avatar.dart';
@@ -266,6 +267,26 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     if (path == null || path.isEmpty) return;
 
+    List<int>? selectedSegments;
+    final srcFile = File(path);
+    if (await srcFile.exists()) {
+      final sizeBytes = await srcFile.length();
+      if (sizeBytes > MeshPacket.relaySegmentSizeBytes) {
+        final segments = await widget.controller.inspectMediaSegments(
+          path,
+          _conversationKey,
+        );
+        if (!mounted) return;
+        selectedSegments = await MediaSegmentPickerDialog.show(
+          context,
+          fileName: path.split(Platform.pathSeparator).last,
+          totalSizeBytes: sizeBytes,
+          segments: segments,
+        );
+        if (selectedSegments == null || selectedSegments.isEmpty) return;
+      }
+    }
+
     final reply = _replyingTo;
     setState(() => _replyingTo = null);
 
@@ -273,6 +294,7 @@ class _ChatScreenState extends State<ChatScreen> {
         ? await widget.controller.meshEngine.sendGroupVideoMessage(
             widget.group!,
             path,
+            selectedSegments: selectedSegments,
             replyToId: reply?.id,
             replyToSender: reply?.senderId,
             replyToPreview: reply != null ? _previewForReply(reply) : null,
@@ -280,6 +302,7 @@ class _ChatScreenState extends State<ChatScreen> {
         : await widget.controller.meshEngine.sendVideoMessage(
             widget.peer!.username,
             path,
+            selectedSegments: selectedSegments,
             replyToId: reply?.id,
             replyToSender: reply?.senderId,
             replyToPreview: reply != null ? _previewForReply(reply) : null,
@@ -296,6 +319,26 @@ class _ChatScreenState extends State<ChatScreen> {
     final path = res?.files.single.path;
     if (path == null || path.isEmpty) return;
 
+    List<int>? selectedSegments;
+    final srcFile = File(path);
+    if (await srcFile.exists()) {
+      final sizeBytes = await srcFile.length();
+      if (sizeBytes > MeshPacket.relaySegmentSizeBytes) {
+        final segments = await widget.controller.inspectMediaSegments(
+          path,
+          _conversationKey,
+        );
+        if (!mounted) return;
+        selectedSegments = await MediaSegmentPickerDialog.show(
+          context,
+          fileName: path.split(Platform.pathSeparator).last,
+          totalSizeBytes: sizeBytes,
+          segments: segments,
+        );
+        if (selectedSegments == null || selectedSegments.isEmpty) return;
+      }
+    }
+
     final reply = _replyingTo;
     setState(() => _replyingTo = null);
 
@@ -303,6 +346,7 @@ class _ChatScreenState extends State<ChatScreen> {
         ? await widget.controller.meshEngine.sendGroupFileMessage(
             widget.group!,
             path,
+            selectedSegments: selectedSegments,
             replyToId: reply?.id,
             replyToSender: reply?.senderId,
             replyToPreview: reply != null ? _previewForReply(reply) : null,
@@ -310,6 +354,7 @@ class _ChatScreenState extends State<ChatScreen> {
         : await widget.controller.meshEngine.sendFileMessage(
             widget.peer!.username,
             path,
+            selectedSegments: selectedSegments,
             replyToId: reply?.id,
             replyToSender: reply?.senderId,
             replyToPreview: reply != null ? _previewForReply(reply) : null,
@@ -1299,22 +1344,20 @@ class _ChatScreenState extends State<ChatScreen> {
                 if (peer != null) ...[
                   Builder(
                     builder: (context) {
-                      final canDirectCall =
-                          peer.reachability == PeerReachability.directWifi &&
-                          peer.hopCount <= 1 &&
-                          peer.effectiveWifiIp != null &&
-                          peer.effectiveWifiIp!.isNotEmpty;
-                      final blockedByHopOrBle =
-                          !canDirectCall &&
-                          (peer.isActiveOnline ||
+                      final isBleOnly =
+                          peer.reachability == PeerReachability.bleOnly;
+                      final canWifiCall = peer.isFriend &&
+                          !isBleOnly &&
+                          (peer.reachability == PeerReachability.directWifi ||
                               peer.reachability == PeerReachability.meshRelay);
+                      final blockedNotice = !peer.isFriend
+                          ? 'Save this sender as a Friend to enable Voice & Video calls.'
+                          : isBleOnly
+                              ? 'Voice & Video calls require Wi-Fi (BLE-only unsupported).'
+                              : 'Voice & Video calls work over direct Wi-Fi or multi-hop Saved Friend Wi-Fi chains.';
                       void showCallRestriction() {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text(
-                              'Voice & Video calls require a direct 1-hop Wi-Fi connection (relay & BLE-only disabled)',
-                            ),
-                          ),
+                          SnackBar(content: Text(blockedNotice)),
                         );
                       }
 
@@ -1322,40 +1365,40 @@ class _ChatScreenState extends State<ChatScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           IconButton(
-                            tooltip: canDirectCall
-                                ? 'Direct 1-Hop Wi-Fi Video Call'
-                                : 'Requires direct 1-hop Wi-Fi connection',
+                            tooltip: canWifiCall
+                                ? (peer.hopCount > 1
+                                    ? 'Mesh Relay Video Call (${peer.hopCount} Hops)'
+                                    : 'Wi-Fi Video Call')
+                                : blockedNotice,
                             icon: Icon(
                               Icons.videocam_outlined,
-                              color: blockedByHopOrBle
+                              color: !canWifiCall
                                   ? theme.colorScheme.onSurfaceVariant
                                       .withValues(alpha: 0.45)
                                   : null,
                             ),
-                            onPressed: canDirectCall
+                            onPressed: canWifiCall
                                 ? () => widget.controller.meshEngine
                                     .startVideoCall(peer)
-                                : (blockedByHopOrBle
-                                    ? showCallRestriction
-                                    : null),
+                                : showCallRestriction,
                           ),
                           IconButton(
-                            tooltip: canDirectCall
-                                ? 'Direct 1-Hop Wi-Fi Voice Call'
-                                : 'Requires direct 1-hop Wi-Fi connection',
+                            tooltip: canWifiCall
+                                ? (peer.hopCount > 1
+                                    ? 'Mesh Relay Voice Call (${peer.hopCount} Hops)'
+                                    : 'Wi-Fi Voice Call')
+                                : blockedNotice,
                             icon: Icon(
                               Icons.call,
-                              color: blockedByHopOrBle
+                              color: !canWifiCall
                                   ? theme.colorScheme.onSurfaceVariant
                                       .withValues(alpha: 0.45)
                                   : null,
                             ),
-                            onPressed: canDirectCall
+                            onPressed: canWifiCall
                                 ? () => widget.controller.meshEngine
                                     .startVoiceCall(peer)
-                                : (blockedByHopOrBle
-                                    ? showCallRestriction
-                                    : null),
+                                : showCallRestriction,
                           ),
                         ],
                       );
@@ -1599,6 +1642,45 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
         const Divider(height: 1),
+        if (peer != null && !peer.isFriend)
+          Material(
+            color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.55),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  const Icon(Icons.shield_outlined, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Message Request from @${peer.username}. Heavy media downloads stay blocked until accepted.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton.tonal(
+                    onPressed: () =>
+                        widget.controller.acceptMessageRequest(peer.username),
+                    child: const Text('Accept'),
+                  ),
+                  const SizedBox(width: 4),
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: theme.colorScheme.error,
+                    ),
+                    onPressed: () async {
+                      await widget.controller.blockMessageRequest(
+                        peer.username,
+                        displayName: peer.displayName,
+                      );
+                      widget.onBack?.call();
+                    },
+                    child: const Text('Block'),
+                  ),
+                ],
+              ),
+            ),
+          ),
         Expanded(
           child: messages.isEmpty
               ? Column(
@@ -1665,6 +1747,8 @@ class _ChatScreenState extends State<ChatScreen> {
                             : null,
                         transferProgress: widget.controller.meshEngine
                             .transferProgressFor(msg.id),
+                        transferInfo:
+                            widget.controller.transferDetailsFor(msg.id),
                         isDownloading: _downloadingIds.contains(msg.id),
                         voiceNoteService: _voiceNoteService,
                         myLocation: _myLocation,
@@ -1675,6 +1759,18 @@ class _ChatScreenState extends State<ChatScreen> {
                           _conversationKey,
                           msg.id,
                           emoji,
+                        ),
+                        onPauseTransfer: () => widget.controller.pauseTransfer(
+                          msg.id,
+                          _conversationKey,
+                        ),
+                        onResumeTransfer: () => widget.controller.resumeTransfer(
+                          msg.id,
+                          _conversationKey,
+                        ),
+                        onCancelTransfer: () => widget.controller.cancelTransfer(
+                          msg.id,
+                          _conversationKey,
                         ),
                         onReply: () {
                           setState(() {

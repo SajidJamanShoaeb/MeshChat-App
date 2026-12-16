@@ -9,6 +9,7 @@ import '../../services/storage_manager_service.dart';
 import '../../state/app_controller.dart';
 import '../widgets/about_developer_card.dart';
 import '../widgets/identity_badge.dart';
+import '../widgets/manage_storage_files_dialog.dart';
 import '../widgets/network_health_card.dart';
 import '../widgets/user_avatar.dart';
 import 'help_about_screen.dart';
@@ -1075,16 +1076,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       _storage.cacheApkBytes,
                     ),
                   ),
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: theme.colorScheme.error,
+                const SizedBox(height: 6),
+                Text(
+                  'Partial/incomplete downloads are kept safely for 14 days so you can resume or delete them anytime.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
                   ),
-                  onPressed: _storage.totalFiles == 0
-                      ? null
-                      : _confirmClearMediaCache,
-                  icon: const Icon(Icons.cleaning_services_outlined),
-                  label: const Text('Clear Media Cache'),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        final changed = await ManageStorageFilesDialog.show(
+                          context,
+                          ctrl,
+                        );
+                        if (changed) {
+                          await _refreshStorage();
+                        }
+                      },
+                      icon: const Icon(Icons.checklist_rtl, size: 18),
+                      label: const Text('Manage & Select Files to Delete'),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: theme.colorScheme.error,
+                      ),
+                      onPressed: _storage.totalFiles == 0
+                          ? null
+                          : _confirmClearMediaCache,
+                      icon: const Icon(Icons.cleaning_services_outlined),
+                      label: const Text('Clear Media Cache'),
+                    ),
+                  ],
                 ),
               ],
             ),

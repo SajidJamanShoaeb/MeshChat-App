@@ -721,6 +721,44 @@ class MeshRouter {
     }
   }
 
+  static bool areAllHopsSavedFriends(
+    MeshPacket packet, {
+    required String localUsername,
+    required Set<String> savedFriendUsernames,
+    String? directNeighborUsername,
+  }) {
+    final normLocal = localUsername.trim().toLowerCase();
+    final normFriends = savedFriendUsernames
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final normSender = packet.senderId.trim().toLowerCase();
+    if (normSender.isEmpty) return false;
+    if (normSender != normLocal && !normFriends.contains(normSender)) {
+      return false;
+    }
+    final normReceiver = packet.receiverId.trim().toLowerCase();
+    if (normReceiver.isNotEmpty &&
+        normReceiver != normLocal &&
+        normReceiver != MeshPacket.broadcastTarget &&
+        !normFriends.contains(normReceiver)) {
+      return false;
+    }
+    if (directNeighborUsername != null &&
+        directNeighborUsername.trim().isNotEmpty) {
+      final normNeighbor = directNeighborUsername.trim().toLowerCase();
+      if (normNeighbor != normLocal && !normFriends.contains(normNeighbor)) {
+        return false;
+      }
+    }
+    for (final hop in packet.effectivePathTrace) {
+      final normHop = hop.trim().toLowerCase();
+      if (normHop.isEmpty || normHop == normLocal) continue;
+      if (!normFriends.contains(normHop)) return false;
+    }
+    return true;
+  }
+
   MeshRoutingDecision handleIncomingPacket({
     required String fromLinkId,
     required MeshPacket packet,
@@ -730,6 +768,7 @@ class MeshRouter {
     bool allowBulkMediaRelay = true,
     int maxConfiguredHops = unlimitedHops,
     int linkRssiDbm = -50,
+    Set<String> savedFriendUsernames = const {},
   }) {
     final normLocal = localUsername.trim().toLowerCase();
     final normReceiver = packet.receiverId.trim().toLowerCase();
@@ -761,19 +800,27 @@ class MeshRouter {
       return DuplicateDroppedDecision();
     }
 
-    // Direct-only (1-hop Wi-Fi) call enforcement: reject BLE and multi-hop relay of calls
+    // Calls are allowed over unlimited Wi-Fi hops ONLY when sender, receiver,
+    // and every intermediate pathTrace hop are Saved Friends (BLE always blocked).
     if (isCallPacket(packet.type)) {
-      if (fromLinkId.startsWith('ble:') || packet.hopCount > 0) {
+      if (fromLinkId.startsWith('ble:')) {
+        return RelayBlockedDecision('Calls are blocked over BLE');
+      }
+      final directNeighbor = _directLinks[fromLinkId]?.username;
+      final trustedChain = areAllHopsSavedFriends(
+        packet,
+        localUsername: normLocal,
+        savedFriendUsernames: savedFriendUsernames,
+        directNeighborUsername: directNeighbor,
+      );
+      if (!trustedChain) {
         return RelayBlockedDecision(
-          'Calls require direct 1-hop Wi-Fi connection (BLE/relay blocked)',
+          'Calls allowed only across Saved Friends (stranger blocked)',
         );
       }
       if (normReceiver == normLocal) {
         return DeliverToLocalDecision(packet);
       }
-      return RelayBlockedDecision(
-        'Calls are direct 1-hop Wi-Fi only (no multi-hop forwarding)',
-      );
     }
 
     final effectiveMax = resolveEffectiveMaxHops(packet, maxConfiguredHops);
@@ -1011,13 +1058,16 @@ class MeshRouter {
       pathTrace: updatedTrace,
       metadataJson: nextMetaJson,
     );
-    final targets = resolveOutboundLinks(
+    var targets = resolveOutboundLinks(
       targetPeerId: isBroadcastOrGroup
           ? MeshPacket.broadcastTarget
           : normReceiver,
       excludeLinkId: fromLinkId,
       visitedNodes: updatedVisited.map((e) => e.toLowerCase()).toSet(),
     );
+    if (isCallPacket(packet.type)) {
+      targets = targets.where((id) => !id.startsWith('ble:')).toList();
+    }
     if (targets.isEmpty) {
       if (isBroadcastOrGroup) {
         return DeliverToLocalDecision(packet);

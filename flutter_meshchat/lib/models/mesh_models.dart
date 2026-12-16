@@ -26,6 +26,9 @@ enum MeshPacketType {
   videoChunk,
   fileStart,
   fileChunk,
+  filePause,
+  fileResume,
+  fileCancel,
   voiceNote,
   groupCreate,
   groupMsg,
@@ -851,6 +854,7 @@ class MeshPacket {
   final int chunkIndex;
   final int segmentIndex;
   final int totalSegments;
+  final List<int> selectedSegments;
   final String thumbnailBase64;
   final String groupId;
   final String groupName;
@@ -892,6 +896,7 @@ class MeshPacket {
     this.chunkIndex = 0,
     this.segmentIndex = 0,
     this.totalSegments = 0,
+    this.selectedSegments = const [],
     this.thumbnailBase64 = '',
     this.groupId = '',
     this.groupName = '',
@@ -923,6 +928,7 @@ class MeshPacket {
     List<String>? pathTrace,
     int? senderTcpPort,
     int? senderUdpPort,
+    List<int>? selectedSegments,
     String? metadataJson,
     String? senderSigningKey,
     String? signatureBase64,
@@ -953,6 +959,7 @@ class MeshPacket {
       chunkIndex: chunkIndex,
       segmentIndex: segmentIndex,
       totalSegments: totalSegments,
+      selectedSegments: selectedSegments ?? this.selectedSegments,
       thumbnailBase64: thumbnailBase64,
       groupId: groupId,
       groupName: groupName,
@@ -1000,6 +1007,7 @@ class MeshPacket {
         if (chunkIndex > 0) 'chunkIndex': chunkIndex,
         if (segmentIndex > 0) 'segmentIndex': segmentIndex,
         if (totalSegments > 0) 'totalSegments': totalSegments,
+        if (selectedSegments.isNotEmpty) 'selectedSegments': selectedSegments,
         if (thumbnailBase64.isNotEmpty) 'thumbnailBase64': thumbnailBase64,
         if (groupId.isNotEmpty) 'groupId': groupId,
         if (groupName.isNotEmpty) 'groupName': groupName,
@@ -1084,6 +1092,10 @@ class MeshPacket {
         chunkIndex: raw['chunkIndex'] as int? ?? 0,
         segmentIndex: raw['segmentIndex'] as int? ?? 0,
         totalSegments: raw['totalSegments'] as int? ?? 0,
+        selectedSegments: (raw['selectedSegments'] as List<dynamic>? ?? const [])
+            .whereType<num>()
+            .map((e) => e.toInt())
+            .toList(),
         thumbnailBase64: raw['thumbnailBase64'] as String? ?? '',
         groupId: raw['groupId'] as String? ?? '',
         groupName: raw['groupName'] as String? ?? '',
@@ -1460,6 +1472,9 @@ class VoiceCallState {
   final int videoFramesSent;
   final int videoFramesReceived;
   final String statusNote;
+  final bool isMultiHopRelay;
+  final int hopCount;
+  final bool isPausedForGsmCall;
 
   const VoiceCallState({
     this.phase = VoiceCallPhase.idle,
@@ -1481,6 +1496,9 @@ class VoiceCallState {
     this.videoFramesSent = 0,
     this.videoFramesReceived = 0,
     this.statusNote = '',
+    this.isMultiHopRelay = false,
+    this.hopCount = 1,
+    this.isPausedForGsmCall = false,
   });
 
   VoiceCallState copyWith({
@@ -1503,6 +1521,9 @@ class VoiceCallState {
     int? videoFramesSent,
     int? videoFramesReceived,
     String? statusNote,
+    bool? isMultiHopRelay,
+    int? hopCount,
+    bool? isPausedForGsmCall,
   }) {
     return VoiceCallState(
       phase: phase ?? this.phase,
@@ -1525,6 +1546,130 @@ class VoiceCallState {
       videoFramesSent: videoFramesSent ?? this.videoFramesSent,
       videoFramesReceived: videoFramesReceived ?? this.videoFramesReceived,
       statusNote: statusNote ?? this.statusNote,
+      isMultiHopRelay: isMultiHopRelay ?? this.isMultiHopRelay,
+      hopCount: hopCount ?? this.hopCount,
+      isPausedForGsmCall: isPausedForGsmCall ?? this.isPausedForGsmCall,
+    );
+  }
+}
+
+class MediaSegmentInfo {
+  final int segmentIndex;
+  final int startByte;
+  final int endByte;
+  final int sizeBytes;
+  final int sentBytes;
+  final bool isAlreadySent;
+  final bool isPartial;
+  final bool selected;
+
+  const MediaSegmentInfo({
+    required this.segmentIndex,
+    required this.startByte,
+    required this.endByte,
+    required this.sizeBytes,
+    this.sentBytes = 0,
+    this.isAlreadySent = false,
+    this.isPartial = false,
+    this.selected = true,
+  });
+
+  String get rangeLabel {
+    final startMb = (startByte / (1024 * 1024)).floor();
+    final endMb = (endByte / (1024 * 1024)).ceil();
+    return 'Part ${segmentIndex + 1}: $startMb–$endMb MB';
+  }
+
+  String get statusLabel {
+    if (isAlreadySent) return '✓ Already Sent';
+    if (isPartial && sentBytes > 0) {
+      final resumeMb = (sentBytes / (1024 * 1024)).toStringAsFixed(1);
+      return 'Resume from $resumeMb MB';
+    }
+    return 'Pending';
+  }
+
+  MediaSegmentInfo copyWith({bool? selected}) {
+    return MediaSegmentInfo(
+      segmentIndex: segmentIndex,
+      startByte: startByte,
+      endByte: endByte,
+      sizeBytes: sizeBytes,
+      sentBytes: sentBytes,
+      isAlreadySent: isAlreadySent,
+      isPartial: isPartial,
+      selected: selected ?? this.selected,
+    );
+  }
+}
+
+class TransferProgressInfo {
+  final String transferId;
+  final String fileName;
+  final int totalBytes;
+  final int transferredBytes;
+  final double speedBytesPerSec;
+  final bool isOutgoing;
+  final bool isPaused;
+  final bool isCancelled;
+  final String? partialFilePath;
+  final int playableBytes;
+  final List<int> selectedSegments;
+
+  const TransferProgressInfo({
+    required this.transferId,
+    this.fileName = '',
+    this.totalBytes = 0,
+    this.transferredBytes = 0,
+    this.speedBytesPerSec = 0.0,
+    this.isOutgoing = false,
+    this.isPaused = false,
+    this.isCancelled = false,
+    this.partialFilePath,
+    this.playableBytes = 0,
+    this.selectedSegments = const [],
+  });
+
+  double get progress {
+    if (totalBytes <= 0) return 0.0;
+    return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+  }
+
+  String get percentLabel => '${(progress * 100).round()}%';
+
+  String get speedLabel {
+    if (isPaused) return 'Paused';
+    if (speedBytesPerSec <= 0) return '...';
+    if (speedBytesPerSec >= 1024 * 1024) {
+      return '${(speedBytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    return '${(speedBytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+  }
+
+  TransferProgressInfo copyWith({
+    String? fileName,
+    int? totalBytes,
+    int? transferredBytes,
+    double? speedBytesPerSec,
+    bool? isOutgoing,
+    bool? isPaused,
+    bool? isCancelled,
+    String? partialFilePath,
+    int? playableBytes,
+    List<int>? selectedSegments,
+  }) {
+    return TransferProgressInfo(
+      transferId: transferId,
+      fileName: fileName ?? this.fileName,
+      totalBytes: totalBytes ?? this.totalBytes,
+      transferredBytes: transferredBytes ?? this.transferredBytes,
+      speedBytesPerSec: speedBytesPerSec ?? this.speedBytesPerSec,
+      isOutgoing: isOutgoing ?? this.isOutgoing,
+      isPaused: isPaused ?? this.isPaused,
+      isCancelled: isCancelled ?? this.isCancelled,
+      partialFilePath: partialFilePath ?? this.partialFilePath,
+      playableBytes: playableBytes ?? this.playableBytes,
+      selectedSegments: selectedSegments ?? this.selectedSegments,
     );
   }
 }

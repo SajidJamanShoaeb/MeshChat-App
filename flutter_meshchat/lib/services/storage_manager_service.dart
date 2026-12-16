@@ -54,6 +54,24 @@ class StorageClearResult {
   });
 }
 
+class StorageFileItem {
+  final String path;
+  final String name;
+  final int sizeBytes;
+  final int modifiedAtMs;
+  final bool isPartial;
+  final String category;
+
+  const StorageFileItem({
+    required this.path,
+    required this.name,
+    required this.sizeBytes,
+    required this.modifiedAtMs,
+    this.isPartial = false,
+    this.category = 'Media',
+  });
+}
+
 class StorageManagerService {
   static String formatBytes(int bytes) {
     if (bytes <= 0) return '0 B';
@@ -193,6 +211,130 @@ class StorageManagerService {
     );
   }
 
+  static Future<List<StorageFileItem>> listAllCachedFiles() async {
+    final items = <StorageFileItem>[];
+    final mediaDir = await _chatMediaDir();
+    if (mediaDir != null) {
+      try {
+        await for (final entity in mediaDir.list(followLinks: false)) {
+          if (entity is! File) continue;
+          final name = p.basename(entity.path);
+          final lower = name.toLowerCase();
+          if (lower.endsWith('.ckpt.json') || lower.endsWith('.thumb.jpg')) {
+            continue;
+          }
+          try {
+            final len = await entity.length();
+            final mod = await entity.lastModified();
+            final isPart =
+                lower.endsWith('.part') || lower.startsWith('partial_');
+            final cat = isPart
+                ? 'Incomplete / Partial'
+                : lower.startsWith('vid_')
+                    ? 'Video'
+                    : lower.startsWith('img_story_')
+                        ? 'Story'
+                        : lower.startsWith('img_')
+                            ? 'Photo'
+                            : lower.startsWith('voice_')
+                                ? 'Voice'
+                                : 'File';
+            items.add(
+              StorageFileItem(
+                path: entity.path,
+                name: name,
+                sizeBytes: len,
+                modifiedAtMs: mod.millisecondsSinceEpoch,
+                isPartial: isPart,
+                category: cat,
+              ),
+            );
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    for (final shareDir in await _shareCacheDirs()) {
+      try {
+        await for (final entity in shareDir.list(followLinks: false)) {
+          if (entity is! File) continue;
+          try {
+            final len = await entity.length();
+            final mod = await entity.lastModified();
+            items.add(
+              StorageFileItem(
+                path: entity.path,
+                name: p.basename(entity.path),
+                sizeBytes: len,
+                modifiedAtMs: mod.millisecondsSinceEpoch,
+                isPartial: false,
+                category: 'APK / Cache',
+              ),
+            );
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    items.sort((a, b) => b.modifiedAtMs.compareTo(a.modifiedAtMs));
+    return items;
+  }
+
+  static Future<StorageClearResult> deleteSelectedFiles(
+    List<String> paths,
+  ) async {
+    var deletedFiles = 0;
+    var freedBytes = 0;
+    for (final path in paths) {
+      if (path.trim().isEmpty) continue;
+      final file = File(path);
+      try {
+        if (await file.exists()) {
+          final len = await file.length();
+          await file.delete();
+          deletedFiles++;
+          freedBytes += len;
+        }
+      } catch (_) {}
+      // Clean sibling checkpoint / thumb / temp parts if present
+      for (final suffix in ['.ckpt.json', '.part', '.thumb.jpg']) {
+        final sibling = File('$path$suffix');
+        try {
+          if (await sibling.exists()) {
+            final len = await sibling.length();
+            await sibling.delete();
+            deletedFiles++;
+            freedBytes += len;
+          }
+        } catch (_) {}
+      }
+      final base = p.basename(path);
+      if (base.startsWith('partial_')) {
+        final dir = p.dirname(path);
+        final idx = base.indexOf('_', 8);
+        if (idx > 8) {
+          final idPart = base.substring(8, idx);
+          final dirObj = Directory(dir);
+          try {
+            await for (final e in dirObj.list(followLinks: false)) {
+              if (e is! File) continue;
+              final bn = p.basename(e.path);
+              if (bn.contains(idPart) &&
+                  (bn.endsWith('.ckpt.json') || bn.endsWith('.part'))) {
+                final len = await e.length();
+                await e.delete();
+                deletedFiles++;
+                freedBytes += len;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    return StorageClearResult(
+      deletedFiles: deletedFiles,
+      freedBytes: freedBytes,
+    );
+  }
+
   static Future<int> autoCleanExpiredCache() async {
     var cleaned = 0;
     final now = DateTime.now();
@@ -205,13 +347,16 @@ class StorageManagerService {
           final name = p.basename(entity.path).toLowerCase();
           try {
             final modified = await entity.lastModified();
-            // Purge expired 24h story media (with 2h grace) & leftover temp parts
+            // Purge expired 24h story media (with 2h grace)
             if (name.startsWith('img_story_') &&
                 now.difference(modified).inHours >= 26) {
               await entity.delete();
               cleaned++;
-            } else if (name.endsWith('.part') &&
-                now.difference(modified).inHours >= 24) {
+            } else if ((name.endsWith('.part') ||
+                    name.startsWith('partial_') ||
+                    name.endsWith('.ckpt.json')) &&
+                now.difference(modified).inHours >= 336) {
+              // Keep incomplete/partial downloads & resume checkpoints for 14 days (336h)
               await entity.delete();
               cleaned++;
             }

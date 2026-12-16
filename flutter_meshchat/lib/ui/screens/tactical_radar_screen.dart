@@ -447,6 +447,40 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
                               fontWeight: FontWeight.w600,
                             ),
                           ),
+                        if (!Platform.isAndroid && ctrl.relayedPhoneGps != null)
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                            ),
+                            onPressed: () {
+                              ctrl.recalibrateDesktopAnchor();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Desktop GPS anchor unlocked — waiting for next phone GPS beacon...',
+                                  ),
+                                ),
+                              );
+                            },
+                            icon: Icon(
+                              ctrl.meshEngine.isDesktopAnchorLocked
+                                  ? Icons.lock_outline
+                                  : Icons.my_location,
+                              size: 14,
+                            ),
+                            label: Text(
+                              ctrl.meshEngine.isDesktopAnchorLocked
+                                  ? 'Re-calibrate Anchor'
+                                  : 'Locking Anchor...',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
