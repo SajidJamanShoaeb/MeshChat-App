@@ -9,6 +9,13 @@ import '../models/mesh_models.dart';
 import '../services/permission_service.dart';
 import 'platform_bridge.dart';
 
+class _TimedVoiceFrame {
+  final Uint8List pcm;
+  final int receivedAtMs;
+
+  const _TimedVoiceFrame(this.pcm, this.receivedAtMs);
+}
+
 class VoiceCallEngine extends ChangeNotifier {
   static const int defaultVoiceUdpPort = 45456;
   static const int legacyVoiceUdpPort = 45457;
@@ -18,9 +25,10 @@ class VoiceCallEngine extends ChangeNotifier {
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _videoMagic = 0x4D435632; // "MCV2"
   static const int _headerBytes = 8;
-  // 80ms pre-buffer (2 x 40ms PCM frames), capped at 160ms (4 frames)
+  // 80ms target buffer (2 x 40ms PCM frames), capped at 160ms; drop frames > 250ms old
   static const int _jitterPrebufferFrames = 2;
   static const int _maxJitterFrames = 4;
+  static const int _maxFrameAgeMs = 250;
 
   VoiceCallState _state = const VoiceCallState();
   VoiceCallState get state => _state;
@@ -59,7 +67,7 @@ class VoiceCallEngine extends ChangeNotifier {
   Timer? _punchTimer;
   Timer? _toneTimer;
   Timer? _jitterPlayoutTimer;
-  final SplayTreeMap<int, Uint8List> _voiceJitterBuffer = SplayTreeMap();
+  final SplayTreeMap<int, _TimedVoiceFrame> _voiceJitterBuffer = SplayTreeMap();
   int? _nextExpectedVoiceSeq;
   bool _jitterPrebuffered = false;
   int _missingSeqWaitTicks = 0;
@@ -470,8 +478,22 @@ class VoiceCallEngine extends ChangeNotifier {
     _idlePlayoutTicks = 0;
   }
 
+  void _purgeExpiredJitterFrames(int nowMs) {
+    while (_voiceJitterBuffer.isNotEmpty) {
+      final oldestSeq = _voiceJitterBuffer.firstKey()!;
+      final entry = _voiceJitterBuffer[oldestSeq]!;
+      if (nowMs - entry.receivedAtMs <= _maxFrameAgeMs) break;
+      _voiceJitterBuffer.remove(oldestSeq);
+      if (_nextExpectedVoiceSeq != null && oldestSeq >= _nextExpectedVoiceSeq!) {
+        _nextExpectedVoiceSeq = oldestSeq + 1;
+      }
+    }
+  }
+
   void _enqueueVoiceJitterFrame(int seq, Uint8List payload) {
     if (seq < 0 || payload.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _purgeExpiredJitterFrames(nowMs);
     final expected = _nextExpectedVoiceSeq;
     if (expected != null && seq < expected - 2) {
       return;
@@ -479,7 +501,7 @@ class VoiceCallEngine extends ChangeNotifier {
     if (_nextExpectedVoiceSeq == null && _voiceJitterBuffer.isEmpty) {
       _nextExpectedVoiceSeq = seq;
     }
-    _voiceJitterBuffer[seq] = Uint8List.fromList(payload);
+    _voiceJitterBuffer[seq] = _TimedVoiceFrame(Uint8List.fromList(payload), nowMs);
     while (_voiceJitterBuffer.length > _maxJitterFrames) {
       final droppedSeq = _voiceJitterBuffer.firstKey();
       if (droppedSeq == null) break;
@@ -507,6 +529,8 @@ class VoiceCallEngine extends ChangeNotifier {
         _jitterPrebuffered = false;
         return;
       }
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      _purgeExpiredJitterFrames(nowMs);
       if (!_jitterPrebuffered) {
         if (_voiceJitterBuffer.length >= _jitterPrebufferFrames) {
           _jitterPrebuffered = true;
@@ -523,22 +547,33 @@ class VoiceCallEngine extends ChangeNotifier {
         }
         return;
       }
+      // Trim excess buffered backlog down toward 80ms (2 frames) so lag never builds up.
+      while (_voiceJitterBuffer.length > _jitterPrebufferFrames + 1) {
+        final oldestSeq = _voiceJitterBuffer.firstKey()!;
+        _voiceJitterBuffer.remove(oldestSeq);
+        _nextExpectedVoiceSeq = oldestSeq + 1;
+        _missingSeqWaitTicks = 0;
+      }
       _idlePlayoutTicks = 0;
       final firstSeq = _voiceJitterBuffer.firstKey()!;
       final expected = _nextExpectedVoiceSeq ?? firstSeq;
       if (_voiceJitterBuffer.containsKey(expected)) {
-        final pcm = _voiceJitterBuffer.remove(expected)!;
+        final frame = _voiceJitterBuffer.remove(expected)!;
         _nextExpectedVoiceSeq = expected + 1;
         _missingSeqWaitTicks = 0;
-        unawaited(PlatformBridge.writeAudioPcm(pcm));
+        if (nowMs - frame.receivedAtMs <= _maxFrameAgeMs) {
+          unawaited(PlatformBridge.writeAudioPcm(frame.pcm));
+        }
       } else if (firstSeq - expected <= 1 && _missingSeqWaitTicks == 0) {
         // Wait at most 1 tick (40ms) for an out-of-order UDP packet
         _missingSeqWaitTicks = 1;
       } else {
-        final pcm = _voiceJitterBuffer.remove(firstSeq)!;
+        final frame = _voiceJitterBuffer.remove(firstSeq)!;
         _nextExpectedVoiceSeq = firstSeq + 1;
         _missingSeqWaitTicks = 0;
-        unawaited(PlatformBridge.writeAudioPcm(pcm));
+        if (nowMs - frame.receivedAtMs <= _maxFrameAgeMs) {
+          unawaited(PlatformBridge.writeAudioPcm(frame.pcm));
+        }
       }
     });
   }

@@ -402,6 +402,55 @@ class PlatformBridge {
         .map((e) => e.cast<String, dynamic>());
   }
 
+  static Stream<Map<String, dynamic>> callActionStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return wifiEventsStream()
+        .where((e) => e['event'] == 'callAction')
+        .map((e) => e.cast<String, dynamic>());
+  }
+
+  static Future<Map<String, dynamic>?> consumeTransientIncomingCall() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _serviceChannel
+          .invokeMethod<Map>('consumeTransientIncomingCall')
+          .timeout(const Duration(seconds: 2));
+      return raw?.cast<String, dynamic>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> showIncomingCallNotification({
+    required String peerUsername,
+    required String peerDisplayName,
+    required String callId,
+    bool isVideo = false,
+    int hopCount = 1,
+    bool silent = true,
+  }) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_serviceChannel, 'showIncomingCallNotification', {
+      'peerUsername': peerUsername,
+      'peerDisplayName': peerDisplayName,
+      'callId': callId,
+      'isVideo': isVideo,
+      'hopCount': hopCount,
+      'silent': silent,
+    });
+  }
+
+  static Future<void> cancelIncomingCallNotification({
+    String? peerUsername,
+    String? callId,
+  }) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_serviceChannel, 'cancelIncomingCallNotification', {
+      if (peerUsername != null) 'peerUsername': peerUsername,
+      if (callId != null) 'callId': callId,
+    });
+  }
+
   static Future<bool> isIgnoringBatteryOptimizations() async {
     if (!Platform.isAndroid) return true;
     try {

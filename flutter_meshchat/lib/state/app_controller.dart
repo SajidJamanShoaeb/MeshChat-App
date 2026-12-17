@@ -42,9 +42,15 @@ class AppController extends ChangeNotifier {
   bool _shouldShowFirstLaunchRelayPrompt = false;
   bool _shouldShowWelcomeOnboarding = false;
   VoiceCallPhase _lastObservedCallPhase = VoiceCallPhase.idle;
+  String _lastObservedCallPeer = '';
+  String _lastObservedCallId = '';
+  String? _pendingAutoAcceptPeer;
+  String? _pendingAutoAcceptCallId;
+  int _pendingAutoAcceptUntilMs = 0;
 
   StreamSubscription<GpsFix>? _gpsSub;
   StreamSubscription<Map<String, dynamic>>? _bgLaunchSub;
+  StreamSubscription<Map<String, dynamic>>? _callActionSub;
   Timer? _breadcrumbTimer;
   List<BreadcrumbPoint> _breadcrumbs = [];
   bool _isSosAlarmPlaying = false;
@@ -322,12 +328,26 @@ class AppController extends ChangeNotifier {
         }
         _bgLaunchSub ??= PlatformBridge.notificationLaunchStream().listen((ev) {
           final conv = (ev['conversationKey'] as String? ?? '').trim();
+          final act = (ev['action'] as String? ?? '').trim();
+          final cid = (ev['callId'] as String? ?? '').trim();
           if (conv.isNotEmpty) {
             unawaited(
               _consumeBackgroundPacketsAndLaunchRoute(
                 overrideConversationKey: conv,
+                overrideAction: act,
+                overrideCallId: cid,
               ),
             );
+          }
+        });
+        _callActionSub ??= PlatformBridge.callActionStream().listen((ev) {
+          final act = (ev['action'] as String? ?? '').trim();
+          if (act == 'decline') {
+            _pendingAutoAcceptPeer = null;
+            _pendingAutoAcceptCallId = null;
+            if (voiceCallEngine.state.phase == VoiceCallPhase.incomingRinging) {
+              unawaited(meshEngine.declineOrEndCall());
+            }
           }
         });
       }
@@ -430,8 +450,31 @@ class AppController extends ChangeNotifier {
 
   void _onVoiceCallChanged() {
     final st = voiceCallEngine.state;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (st.phase == VoiceCallPhase.incomingRinging &&
         _lastObservedCallPhase != VoiceCallPhase.incomingRinging) {
+      _lastObservedCallPeer = st.peerUsername;
+      _lastObservedCallId = st.callId;
+
+      final matchesAutoAccept = _pendingAutoAcceptPeer != null &&
+          nowMs <= _pendingAutoAcceptUntilMs &&
+          (_pendingAutoAcceptPeer == st.peerUsername.trim().toLowerCase() ||
+              (_pendingAutoAcceptCallId != null &&
+                  _pendingAutoAcceptCallId!.isNotEmpty &&
+                  _pendingAutoAcceptCallId == st.callId));
+      if (matchesAutoAccept) {
+        _pendingAutoAcceptPeer = null;
+        _pendingAutoAcceptCallId = null;
+        _lastObservedCallPhase = st.phase;
+        unawaited(_notificationSound.cancelUrgentNotification(
+          st.peerUsername,
+          callId: st.callId,
+        ));
+        unawaited(meshEngine.acceptIncomingCall());
+        notifyListeners();
+        return;
+      }
+
       if (Platform.isAndroid) {
         unawaited(PlatformBridge.wakeScreenForAlert(durationMs: 6000));
       }
@@ -447,17 +490,35 @@ class AppController extends ChangeNotifier {
             title: 'Incoming $modeLabel from ${st.peerDisplayName}',
             body: 'Offline Mesh Call$hopsLabel — Tap to answer or decline',
             isCall: true,
+            peerUsername: st.peerUsername,
+            peerDisplayName: st.peerDisplayName,
+            callId: st.callId,
+            isVideo: st.isVideoCall,
+            hopCount: st.hopCount,
           ),
         );
       }
+    } else if (st.phase == VoiceCallPhase.incomingRinging) {
+      if (st.peerUsername.isNotEmpty) {
+        _lastObservedCallPeer = st.peerUsername;
+      }
+      if (st.callId.isNotEmpty) {
+        _lastObservedCallId = st.callId;
+      }
     } else if (_lastObservedCallPhase == VoiceCallPhase.incomingRinging &&
-        st.phase != VoiceCallPhase.incomingRinging &&
-        st.peerUsername.isNotEmpty) {
+        st.phase != VoiceCallPhase.incomingRinging) {
+      final prevPeer =
+          st.peerUsername.isNotEmpty ? st.peerUsername : _lastObservedCallPeer;
+      final prevCallId =
+          st.callId.isNotEmpty ? st.callId : _lastObservedCallId;
       unawaited(
-        _notificationSound.cancelNotificationForConversation(
-          'urgent_${st.peerUsername}',
+        _notificationSound.cancelUrgentNotification(
+          prevPeer,
+          callId: prevCallId.isNotEmpty ? prevCallId : null,
         ),
       );
+      _lastObservedCallPeer = '';
+      _lastObservedCallId = '';
     }
     _lastObservedCallPhase = st.phase;
     notifyListeners();
@@ -587,6 +648,8 @@ class AppController extends ChangeNotifier {
   void dispose() {
     unawaited(_bgLaunchSub?.cancel());
     _bgLaunchSub = null;
+    unawaited(_callActionSub?.cancel());
+    _callActionSub = null;
     unawaited(_gpsSub?.cancel());
     _gpsSub = null;
     _breadcrumbTimer?.cancel();
@@ -739,10 +802,15 @@ class AppController extends ChangeNotifier {
 
   Future<void> _consumeBackgroundPacketsAndLaunchRoute({
     String? overrideConversationKey,
+    String? overrideAction,
+    String? overrideCallId,
   }) async {
     if (!Platform.isAndroid || _account == null || _consumingBgPackets) {
       if (overrideConversationKey != null &&
           overrideConversationKey.isNotEmpty) {
+        if (overrideAction == 'answer_call') {
+          await _handleAnswerCallLaunch(overrideConversationKey, overrideCallId);
+        }
         await openConversationFromNotification(overrideConversationKey);
       }
       return;
@@ -750,8 +818,13 @@ class AppController extends ChangeNotifier {
     _consumingBgPackets = true;
     try {
       final cached = await PlatformBridge.consumeBackgroundCachedPackets();
-      if (cached.isNotEmpty) {
-        await meshEngine.ingestBackgroundCachedPackets(cached);
+      final transientCall = await PlatformBridge.consumeTransientIncomingCall();
+      final combined = <Map<String, dynamic>>[
+        ...cached,
+        if (transientCall != null) transientCall,
+      ];
+      if (combined.isNotEmpty) {
+        await meshEngine.ingestBackgroundCachedPackets(combined);
         await _reloadPeers();
         await _reloadGroups();
         final activeConv = _selectedGroupId != null
@@ -762,9 +835,16 @@ class AppController extends ChangeNotifier {
         }
       }
       var targetConv = overrideConversationKey?.trim() ?? '';
+      var targetAction = overrideAction?.trim() ?? '';
+      var targetCallId = overrideCallId?.trim() ?? '';
       if (targetConv.isEmpty) {
         final route = await PlatformBridge.consumePendingLaunchRoute();
         targetConv = (route?['conversationKey'] as String? ?? '').trim();
+        targetAction = (route?['action'] as String? ?? '').trim();
+        targetCallId = (route?['callId'] as String? ?? '').trim();
+      }
+      if (targetAction == 'answer_call' && targetConv.isNotEmpty) {
+        await _handleAnswerCallLaunch(targetConv, targetCallId);
       }
       if (targetConv.isNotEmpty) {
         if (_onNotificationOpenConversation != null && !_isAppLocked) {
@@ -777,6 +857,27 @@ class AppController extends ChangeNotifier {
     } catch (_) {
     } finally {
       _consumingBgPackets = false;
+    }
+  }
+
+  Future<void> _handleAnswerCallLaunch(
+    String peerUsername,
+    String? callId,
+  ) async {
+    final normPeer = peerUsername.trim().toLowerCase();
+    final cur = voiceCallEngine.state;
+    if (cur.phase == VoiceCallPhase.incomingRinging &&
+        (cur.peerUsername.trim().toLowerCase() == normPeer ||
+            (callId != null && callId.isNotEmpty && cur.callId == callId))) {
+      await _notificationSound.cancelUrgentNotification(
+        cur.peerUsername,
+        callId: cur.callId,
+      );
+      await meshEngine.acceptIncomingCall();
+    } else if (normPeer.isNotEmpty) {
+      _pendingAutoAcceptPeer = normPeer;
+      _pendingAutoAcceptCallId = callId;
+      _pendingAutoAcceptUntilMs = DateTime.now().millisecondsSinceEpoch + 10000;
     }
   }
 

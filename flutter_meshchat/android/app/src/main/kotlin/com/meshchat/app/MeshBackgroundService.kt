@@ -22,12 +22,14 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Base64
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
 import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -44,6 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MeshBackgroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var lastPeerCount: Int = 0
     private var lastRelayedCount: Int = 0
@@ -59,6 +62,9 @@ class MeshBackgroundService : Service() {
     private var tcpThread: Thread? = null
     private var tcpClientPool: ExecutorService? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val callAutoCancelRunnable = Runnable {
+        cancelIncomingCallNotification(applicationContext, activeCallPeerId, activeCallId)
+    }
 
     private val seenPacketIds = Collections.synchronizedMap(
         object : LinkedHashMap<String, Long>(256, 0.75f, true) {
@@ -85,8 +91,11 @@ class MeshBackgroundService : Service() {
             isRunning = false
             isFlutterUiActive = false
             MeshRestartReceiver.cancelRestart(applicationContext)
+            mainHandler.removeCallbacks(callAutoCancelRunnable)
+            cancelIncomingCallNotification(applicationContext, activeCallPeerId, activeCallId)
             stopBackgroundSockets()
             unregisterBleHardwareWakeup()
+            releaseWifiAndMulticastLocks()
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -96,8 +105,10 @@ class MeshBackgroundService : Service() {
         prefs.edit().putBoolean(PREF_MANUAL_STOP, false).apply()
         MeshRestartReceiver.cancelRestart(applicationContext)
 
-        ensureAllNotificationChannels()
+        ensureAllNotificationChannels(this)
         isRunning = true
+        // Keep Wi-Fi awake across screen-off / doze whenever Mesh Auto-Pilot is active.
+        acquireWifiAndMulticastLocks()
 
         when (action) {
             ACTION_HANDOVER_TO_FLUTTER -> {
@@ -170,7 +181,7 @@ class MeshBackgroundService : Service() {
         if (lastRescueMode && !isFlutterUiActive) {
             acquireWakeLock(durationMs = 12 * 60 * 60 * 1000L)
         } else {
-            // Normal standby keeps CPU asleep; wake locks are only acquired briefly on active packet RX.
+            // Normal standby keeps CPU asleep; wake locks are acquired on active RX and WifiLock keeps NIC awake.
             releaseWakeLock()
         }
 
@@ -199,6 +210,7 @@ class MeshBackgroundService : Service() {
             // 1. Schedule immediate 1-second AlarmManager restart in case OEM kills the process.
             MeshRestartReceiver.scheduleRestart(applicationContext, delayMs = 800L)
             // 2. Immediately claim UDP 45456, TCP 45455 & BLE hardware filter if OS keeps service alive.
+            acquireWifiAndMulticastLocks()
             registerBleHardwareWakeup()
             startBackgroundSocketsIfNeeded()
         }
@@ -210,8 +222,10 @@ class MeshBackgroundService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        mainHandler.removeCallbacks(callAutoCancelRunnable)
         stopBackgroundSockets()
         unregisterBleHardwareWakeup()
+        releaseWifiAndMulticastLocks()
         releaseWakeLock()
         if (!isManuallyStopped(applicationContext)) {
             MeshRestartReceiver.scheduleRestart(applicationContext, delayMs = 1000L)
@@ -289,7 +303,7 @@ class MeshBackgroundService : Service() {
     private fun startBackgroundSocketsIfNeeded() {
         if (isFlutterUiActive) return
         if (bgListenersRunning.compareAndSet(false, true)) {
-            acquireMulticastLock()
+            acquireWifiAndMulticastLocks()
             tcpClientPool = Executors.newCachedThreadPool()
             udpThread = Thread({ runUdpListenerLoop() }, "MeshBg-Udp").apply {
                 isDaemon = true
@@ -314,7 +328,6 @@ class MeshBackgroundService : Service() {
         tcpThread = null
         runCatching { tcpClientPool?.shutdownNow() }
         tcpClientPool = null
-        releaseMulticastLock()
     }
 
     private fun runUdpListenerLoop() {
@@ -522,32 +535,40 @@ class MeshBackgroundService : Service() {
 
         if (type == "CALL_INVITE" || type == "CALL_VIDEO_INVITE") {
             if (peerMeta != null && !peerMeta.isFriend) return
-            val callId = obj.optString("callId").ifEmpty { "sig_call_${senderId}_${System.currentTimeMillis()}" }
+            val nowMs = System.currentTimeMillis()
+            val pktTs = obj.optLong("timestamp", 0L)
+            if (pktTs > 0L && (nowMs - pktTs) > CALL_INVITE_EXPIRY_MS) return
+            val callId = obj.optString("callId").ifEmpty { "sig_call_${senderId}_$nowMs" }
             if (!markPacketSeen("sig:$callId")) return
             val isVideo = type == "CALL_VIDEO_INVITE" || obj.optBoolean("isVideo", false)
+            val replyUdpPort = obj.optInt("udpPort", 45456).let { if (it > 0) it else 45456 }
 
-            acquireWakeLock(durationMs = 15_000L)
-            MeshBgPacketStore.savePacket(
-                context = applicationContext,
+            acquireWakeLock(durationMs = 25_000L)
+            // Store call only transiently in memory (max 25s); NEVER persist to SQLite queue.
+            transientIncomingCall = TransientIncomingCall(
                 id = callId,
-                kind = "call",
                 senderId = senderId,
                 senderName = displayName,
-                conversationKey = senderId,
                 packetFormat = "signal",
                 rawPayload = rawJson,
                 senderIp = senderIp,
-                senderPort = senderPort,
-                receivedAtMs = System.currentTimeMillis(),
+                senderPort = replyUdpPort,
+                isVideo = isVideo,
+                receivedAtMs = nowMs,
             )
+            scheduleCallAutoCancel(callId = callId, senderId = senderId)
             showIncomingCallNotification(
+                context = applicationContext,
                 senderId = senderId,
                 senderName = displayName,
+                callId = callId,
                 isVideo = isVideo,
-                hopCount = 1
+                hopCount = 1,
+                silent = false,
             )
         } else if (type == "CALL_DECLINE" || type == "CALL_END") {
-            cancelUrgentNotification(senderId)
+            val endedCallId = obj.optString("callId").trim().ifEmpty { null }
+            cancelIncomingCallNotification(applicationContext, senderId, endedCallId)
         }
     }
 
@@ -612,33 +633,44 @@ class MeshBackgroundService : Service() {
         when (type) {
             "callOffer", "videoCallOffer", "CALL_INVITE", "CALL_VIDEO_INVITE" -> {
                 if (peerMeta != null && !peerMeta.isFriend) return
+                val nowMs = System.currentTimeMillis()
+                val pktTs = obj.optLong("timestamp", 0L)
+                if (pktTs > 0L && (nowMs - pktTs) > CALL_INVITE_EXPIRY_MS) return
                 val isVideo = type == "videoCallOffer" ||
                     type == "CALL_VIDEO_INVITE" ||
                     obj.optBoolean("isVideo", false)
-                acquireWakeLock(durationMs = 15_000L)
-                MeshBgPacketStore.savePacket(
-                    context = applicationContext,
+                val replyUdpPort = obj.optInt("senderUdpPort", senderPort).let { if (it > 0) it else 45456 }
+                acquireWakeLock(durationMs = 25_000L)
+                // Hold call only in memory (max 25s); never persist call offers to SQLite storage.
+                transientIncomingCall = TransientIncomingCall(
                     id = packetId,
-                    kind = "call",
                     senderId = senderId,
                     senderName = senderName,
-                    conversationKey = senderId,
                     packetFormat = "mesh_pkt",
                     rawPayload = jsonStr,
                     senderIp = senderIp,
-                    senderPort = senderPort,
-                    receivedAtMs = System.currentTimeMillis(),
+                    senderPort = replyUdpPort,
+                    isVideo = isVideo,
+                    receivedAtMs = nowMs,
                 )
+                scheduleCallAutoCancel(callId = packetId, senderId = senderId)
                 showIncomingCallNotification(
+                    context = applicationContext,
                     senderId = senderId,
                     senderName = senderName,
+                    callId = packetId,
                     isVideo = isVideo,
-                    hopCount = hopCount
+                    hopCount = hopCount,
+                    silent = false,
                 )
             }
 
             "callDecline", "callEnd", "videoCallDecline", "videoCallEnd", "CALL_DECLINE", "CALL_END" -> {
-                cancelUrgentNotification(senderId)
+                val endedCallId = obj.optString("ackForPacketId")
+                    .ifEmpty { obj.optString("callId") }
+                    .trim()
+                    .ifEmpty { null }
+                cancelIncomingCallNotification(applicationContext, senderId, endedCallId)
             }
 
             "sosAlert", "SOS_ALERT" -> {
@@ -849,15 +881,25 @@ class MeshBackgroundService : Service() {
         }
     }
 
+    private fun scheduleCallAutoCancel(callId: String, senderId: String) {
+        mainHandler.removeCallbacks(callAutoCancelRunnable)
+        mainHandler.postDelayed({
+            if (activeCallId == callId || activeCallPeerId == senderId) {
+                cancelIncomingCallNotification(applicationContext, senderId, callId)
+            }
+        }, CALL_INVITE_EXPIRY_MS)
+    }
+
     @SuppressLint("MissingPermission")
     private fun showIncomingMessageNotification(
         conversationKey: String,
         title: String,
         body: String,
     ) {
-        if (!canPostNotifications()) return
-        ensureAllNotificationChannels()
+        if (!canPostNotifications(this)) return
+        ensureAllNotificationChannels(this)
         val openPending = buildLaunchPendingIntent(
+            context = this,
             conversationKey = conversationKey,
             actionType = "chat",
             requestCode = (conversationKey.hashCode() and 0x7FFF) + 1000
@@ -880,54 +922,16 @@ class MeshBackgroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun showIncomingCallNotification(
-        senderId: String,
-        senderName: String,
-        isVideo: Boolean,
-        hopCount: Int,
-    ) {
-        if (!canPostNotifications()) return
-        ensureAllNotificationChannels()
-        val convKey = senderId
-        val openPending = buildLaunchPendingIntent(
-            conversationKey = convKey,
-            actionType = "call",
-            requestCode = ("call_$senderId".hashCode() and 0x7FFF) + 2000
-        )
-        val modeLabel = if (isVideo) "Video Call" else "Voice Call"
-        val hopsText = if (hopCount > 1) " • Mesh Relay ($hopCount Hops)" else ""
-        val body = "Incoming Offline Mesh $modeLabel$hopsText — Tap to answer"
-
-        val notif = NotificationCompat.Builder(this, URGENT_CHANNEL_ID)
-            .setSmallIcon(applicationInfo.icon)
-            .setContentTitle("Incoming $modeLabel from $senderName")
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setOngoing(true)
-            .setAutoCancel(true)
-            .setTimeoutAfter(45_000L)
-            .setFullScreenIntent(openPending, true)
-            .setContentIntent(openPending)
-            .build()
-
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(("urgent_$senderId").hashCode() and 0x7FFFFFFF, notif)
-    }
-
-    @SuppressLint("MissingPermission")
     private fun showIncomingSosNotification(
         senderId: String,
         title: String,
         body: String,
     ) {
-        if (!canPostNotifications()) return
-        ensureAllNotificationChannels()
+        if (!canPostNotifications(this)) return
+        ensureAllNotificationChannels(this)
         val convKey = "sos:$senderId"
         val openPending = buildLaunchPendingIntent(
+            context = this,
             conversationKey = convKey,
             actionType = "sos",
             requestCode = ("sos_$senderId".hashCode() and 0x7FFF) + 3000
@@ -953,36 +957,6 @@ class MeshBackgroundService : Service() {
     private fun cancelUrgentNotification(key: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(("urgent_$key").hashCode() and 0x7FFFFFFF)
-    }
-
-    private fun buildLaunchPendingIntent(
-        conversationKey: String,
-        actionType: String,
-        requestCode: Int,
-    ): PendingIntent {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(EXTRA_LAUNCH_CONVERSATION, conversationKey)
-            putExtra(EXTRA_LAUNCH_ACTION, actionType)
-        }
-        return PendingIntent.getActivity(
-            this,
-            requestCode,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
-
-    private fun canPostNotifications(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-        return true
     }
 
     private fun acquireWakeLock(durationMs: Long) {
@@ -1011,11 +985,26 @@ class MeshBackgroundService : Service() {
         }
     }
 
-    private fun acquireMulticastLock() {
+    private fun acquireWifiAndMulticastLocks() {
         runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return
+            if (wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "MeshChat::BgWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                wifiLock?.acquire()
+            }
             if (multicastLock == null) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                multicastLock = wm?.createMulticastLock("MeshChat::BgMulticastLock")?.apply {
+                multicastLock = wm.createMulticastLock("MeshChat::BgMulticastLock")?.apply {
                     setReferenceCounted(false)
                 }
             }
@@ -1025,62 +1014,17 @@ class MeshBackgroundService : Service() {
         }
     }
 
-    private fun releaseMulticastLock() {
+    private fun releaseWifiAndMulticastLocks() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
         runCatching {
             if (multicastLock?.isHeld == true) {
                 multicastLock?.release()
             }
         }
-    }
-
-    private fun ensureAllNotificationChannels() {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val serviceChannel = NotificationChannel(
-            SERVICE_CHANNEL_ID,
-            "MeshChat Offline Mesh Background Service",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Keeps offline Wi-Fi/BLE relay & message listeners alive when the app is closed."
-            setShowBadge(false)
-            setSound(null, null)
-            enableVibration(false)
-        }
-        manager.createNotificationChannel(serviceChannel)
-
-        val msgSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        val msgAudioAttr = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val msgChannel = NotificationChannel(
-            MSG_CHANNEL_ID,
-            "Incoming Offline Messages (Background)",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Heads-up alerts for messages & voice notes arriving while MeshChat is closed."
-            enableVibration(true)
-            setSound(msgSoundUri, msgAudioAttr)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        }
-        manager.createNotificationChannel(msgChannel)
-
-        val ringSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        val callAudioAttr = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val urgentChannel = NotificationChannel(
-            URGENT_CHANNEL_ID,
-            "Incoming Offline Calls & SOS (Background)",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Full-screen heads-up alerts for calls and SOS beacons while MeshChat is closed."
-            enableVibration(true)
-            setSound(ringSoundUri, callAudioAttr)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        }
-        manager.createNotificationChannel(urgentChannel)
     }
 
     private fun buildServiceNotification(
@@ -1150,7 +1094,9 @@ class MeshBackgroundService : Service() {
         private const val SERVICE_CHANNEL_ID = "meshchat_bg_channel"
         private const val MSG_CHANNEL_ID = "meshchat_bg_messages_v2"
         private const val URGENT_CHANNEL_ID = "meshchat_bg_urgent_v2"
+        private const val URGENT_SILENT_CHANNEL_ID = "meshchat_bg_urgent_silent_v1"
         private const val SERVICE_NOTIFICATION_ID = 4102
+        private const val CALL_INVITE_EXPIRY_MS = 25_000L
 
         private const val MULTICAST_GROUP = "239.255.77.77"
         private const val MAX_TCP_FRAME_BYTES = 1_500_000
@@ -1164,6 +1110,7 @@ class MeshBackgroundService : Service() {
         const val ACTION_HANDOVER_TO_FLUTTER = "com.meshchat.app.MESH_HANDOVER_TO_FLUTTER"
         const val ACTION_RECLAIM_FROM_FLUTTER = "com.meshchat.app.MESH_RECLAIM_FROM_FLUTTER"
         const val ACTION_STOP = "com.meshchat.app.MESH_STOP"
+        const val ACTION_ANSWER_CALL = "answer_call"
 
         const val EXTRA_PEER_COUNT = "peer_count"
         const val EXTRA_RELAYED_COUNT = "relayed_count"
@@ -1172,6 +1119,19 @@ class MeshBackgroundService : Service() {
         const val EXTRA_WAKEUP_REASON = "wakeup_reason"
         const val EXTRA_LAUNCH_CONVERSATION = "mesh_launch_conversation"
         const val EXTRA_LAUNCH_ACTION = "mesh_launch_action"
+        const val EXTRA_CALL_ID = "mesh_call_id"
+
+        data class TransientIncomingCall(
+            val id: String,
+            val senderId: String,
+            val senderName: String,
+            val packetFormat: String,
+            val rawPayload: String,
+            val senderIp: String,
+            val senderPort: Int,
+            val isVideo: Boolean,
+            val receivedAtMs: Long,
+        )
 
         @Volatile
         var activeInstance: MeshBackgroundService? = null
@@ -1187,6 +1147,295 @@ class MeshBackgroundService : Service() {
 
         @Volatile
         private var lastBleAlertMs: Long = 0L
+
+        @Volatile
+        private var transientIncomingCall: TransientIncomingCall? = null
+
+        @Volatile
+        private var activeCallNotificationId: Int = 0
+
+        @Volatile
+        private var activeCallPeerId: String? = null
+
+        @Volatile
+        private var activeCallId: String? = null
+
+        private fun canPostNotifications(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+            return true
+        }
+
+        fun ensureAllNotificationChannels(context: Context) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+            val serviceChannel = NotificationChannel(
+                SERVICE_CHANNEL_ID,
+                "MeshChat Offline Mesh Background Service",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps offline Wi-Fi/BLE relay & message listeners alive when the app is closed."
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+            }
+            manager.createNotificationChannel(serviceChannel)
+
+            val msgSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val msgAudioAttr = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val msgChannel = NotificationChannel(
+                MSG_CHANNEL_ID,
+                "Incoming Offline Messages (Background)",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Heads-up alerts for messages & voice notes arriving while MeshChat is closed."
+                enableVibration(true)
+                setSound(msgSoundUri, msgAudioAttr)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            manager.createNotificationChannel(msgChannel)
+
+            val ringSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val callAudioAttr = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val urgentChannel = NotificationChannel(
+                URGENT_CHANNEL_ID,
+                "Incoming Offline Calls & SOS (Background)",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Full-screen heads-up alerts for calls and SOS beacons while MeshChat is closed."
+                enableVibration(true)
+                setSound(ringSoundUri, callAudioAttr)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            manager.createNotificationChannel(urgentChannel)
+
+            val urgentSilentChannel = NotificationChannel(
+                URGENT_SILENT_CHANNEL_ID,
+                "Incoming Offline Calls (Foreground UI Active)",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Heads-up CallStyle controls while MeshChat active ringtone is playing."
+                enableVibration(false)
+                setSound(null, null)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            manager.createNotificationChannel(urgentSilentChannel)
+        }
+
+        private fun buildLaunchPendingIntent(
+            context: Context,
+            conversationKey: String,
+            actionType: String,
+            callId: String = "",
+            requestCode: Int,
+        ): PendingIntent {
+            val launchIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_LAUNCH_CONVERSATION, conversationKey)
+                putExtra(EXTRA_LAUNCH_ACTION, actionType)
+                if (callId.isNotEmpty()) {
+                    putExtra(EXTRA_CALL_ID, callId)
+                }
+            }
+            return PendingIntent.getActivity(
+                context,
+                requestCode,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        @SuppressLint("MissingPermission")
+        fun showIncomingCallNotification(
+            context: Context,
+            senderId: String,
+            senderName: String,
+            callId: String,
+            isVideo: Boolean,
+            hopCount: Int,
+            silent: Boolean = false,
+        ) {
+            val appCtx = context.applicationContext
+            if (!canPostNotifications(appCtx)) return
+            ensureAllNotificationChannels(appCtx)
+
+            val cleanSenderId = senderId.trim().lowercase()
+            val convKey = cleanSenderId.ifEmpty { "call" }
+            val callerLabel = senderName.trim().ifEmpty {
+                if (cleanSenderId.isNotEmpty()) "@$cleanSenderId" else "MeshChat Caller"
+            }
+            val hopsText = if (hopCount > 1) " • Mesh Relay ($hopCount Hops)" else ""
+            val contentText = if (isVideo) {
+                "Incoming Offline Mesh Video Call$hopsText"
+            } else {
+                "Incoming Offline Mesh Voice Call$hopsText"
+            }
+
+            val baseCode = ("call_${convKey}_$callId".hashCode() and 0x3FFF) + 2000
+            val openPending = buildLaunchPendingIntent(
+                context = appCtx,
+                conversationKey = convKey,
+                actionType = "call",
+                callId = callId,
+                requestCode = baseCode,
+            )
+            val answerPending = buildLaunchPendingIntent(
+                context = appCtx,
+                conversationKey = convKey,
+                actionType = ACTION_ANSWER_CALL,
+                callId = callId,
+                requestCode = baseCode + 1,
+            )
+            val declineIntent = Intent(appCtx, MeshCallActionReceiver::class.java).apply {
+                action = MeshCallActionReceiver.ACTION_DECLINE_CALL
+                putExtra(EXTRA_LAUNCH_CONVERSATION, convKey)
+                putExtra(EXTRA_CALL_ID, callId)
+                putExtra(MeshCallActionReceiver.EXTRA_IS_VIDEO, isVideo)
+            }
+            val declinePending = PendingIntent.getBroadcast(
+                appCtx,
+                baseCode + 2,
+                declineIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val callerPerson = Person.Builder()
+                .setName(callerLabel)
+                .setImportant(true)
+                .build()
+            val callStyle = NotificationCompat.CallStyle.forIncomingCall(
+                callerPerson,
+                declinePending,
+                answerPending
+            ).setIsVideo(isVideo)
+
+            val channelId = if (silent) URGENT_SILENT_CHANNEL_ID else URGENT_CHANNEL_ID
+            val builder = NotificationCompat.Builder(appCtx, channelId)
+                .setSmallIcon(appCtx.applicationInfo.icon)
+                .setContentTitle(callerLabel)
+                .setContentText(contentText)
+                .setStyle(callStyle)
+                .addPerson(callerPerson)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(true)
+                .setTimeoutAfter(CALL_INVITE_EXPIRY_MS)
+                .setFullScreenIntent(openPending, true)
+                .setContentIntent(openPending)
+            if (silent) {
+                builder.setSilent(true)
+            } else {
+                builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+            }
+
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // Dismiss any earlier BLE wakeup alert so CallStyle stands alone cleanly.
+            nm.cancel(("ble_alert_call_$cleanSenderId").hashCode() and 0x7FFFFFFF)
+            val notifId = ("urgent_$convKey").hashCode() and 0x7FFFFFFF
+            activeCallNotificationId = notifId
+            activeCallPeerId = cleanSenderId
+            activeCallId = callId
+            nm.notify(notifId, builder.build())
+        }
+
+        fun cancelIncomingCallNotification(
+            context: Context,
+            senderId: String? = null,
+            callId: String? = null,
+        ) {
+            val appCtx = context.applicationContext
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val cleanSender = senderId?.trim()?.lowercase().orEmpty()
+            if (cleanSender.isNotEmpty()) {
+                nm.cancel(("urgent_$cleanSender").hashCode() and 0x7FFFFFFF)
+                nm.cancel(("ble_alert_call_$cleanSender").hashCode() and 0x7FFFFFFF)
+            }
+            val trackedId = activeCallNotificationId
+            if (trackedId != 0) {
+                nm.cancel(trackedId)
+            }
+            val cur = transientIncomingCall
+            if (cur != null) {
+                val matchesSender = cleanSender.isEmpty() || cur.senderId == cleanSender
+                val matchesCall = callId.isNullOrBlank() || cur.id == callId
+                if (matchesSender && matchesCall) {
+                    transientIncomingCall = null
+                }
+            }
+            if (cleanSender.isEmpty() || activeCallPeerId == cleanSender) {
+                activeCallNotificationId = 0
+                activeCallPeerId = null
+                activeCallId = null
+            }
+        }
+
+        fun handleDeclineFromNotification(
+            context: Context,
+            senderId: String,
+            callId: String,
+            isVideo: Boolean,
+        ) {
+            val appCtx = context.applicationContext
+            val pending = transientIncomingCall
+            cancelIncomingCallNotification(appCtx, senderId, callId)
+            MainActivity.stopActiveRinging()
+            if (pending != null && pending.senderIp.isNotEmpty()) {
+                val selfUser = MeshBgPacketStore.readActiveUsername(appCtx)
+                val declineType = if (isVideo) "CALL_VIDEO_DECLINE" else "CALL_DECLINE"
+                val replyIp = pending.senderIp
+                val replyPort = if (pending.senderPort > 0) pending.senderPort else 45456
+                Thread {
+                    runCatching {
+                        val json = JSONObject().apply {
+                            put("type", declineType)
+                            put("callId", callId.ifEmpty { pending.id })
+                            put("senderId", selfUser)
+                            put("receiverId", senderId)
+                            put("timestamp", System.currentTimeMillis())
+                        }
+                        val bytes = "MESHCHAT_SIGNAL|$json".toByteArray(Charsets.UTF_8)
+                        DatagramSocket().use { sock ->
+                            sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(replyIp), replyPort))
+                        }
+                    }
+                }.start()
+            }
+        }
+
+        fun consumeTransientIncomingCall(): Map<String, Any>? {
+            val cur = transientIncomingCall
+            transientIncomingCall = null
+            if (cur == null) return null
+            if ((System.currentTimeMillis() - cur.receivedAtMs) > CALL_INVITE_EXPIRY_MS) {
+                return null
+            }
+            return mapOf(
+                "id" to cur.id,
+                "kind" to "call",
+                "senderId" to cur.senderId,
+                "senderName" to cur.senderName,
+                "conversationKey" to cur.senderId,
+                "packetFormat" to cur.packetFormat,
+                "rawPayload" to cur.rawPayload,
+                "senderIp" to cur.senderIp,
+                "senderPort" to cur.senderPort,
+                "receivedAtMs" to cur.receivedAtMs,
+            )
+        }
 
         fun isManuallyStopped(context: Context): Boolean {
             return context.applicationContext

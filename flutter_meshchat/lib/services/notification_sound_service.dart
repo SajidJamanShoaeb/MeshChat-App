@@ -4,6 +4,8 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../network/platform_bridge.dart';
+
 class NotificationSoundService {
   static final NotificationSoundService _instance = NotificationSoundService._();
   factory NotificationSoundService() => _instance;
@@ -145,7 +147,27 @@ class NotificationSoundService {
     required String title,
     required String body,
     bool isCall = false,
+    String? peerUsername,
+    String? peerDisplayName,
+    String? callId,
+    bool isVideo = false,
+    int hopCount = 1,
   }) async {
+    if (isCall && Platform.isAndroid) {
+      await PlatformBridge.showIncomingCallNotification(
+        peerUsername: (peerUsername != null && peerUsername.isNotEmpty)
+            ? peerUsername
+            : notificationKey,
+        peerDisplayName: (peerDisplayName != null && peerDisplayName.isNotEmpty)
+            ? peerDisplayName
+            : title,
+        callId: callId ?? '',
+        isVideo: isVideo,
+        hopCount: hopCount,
+        silent: true,
+      );
+      return;
+    }
     if (!_initialized) {
       await initialize(onTapNotification: _onTapCallback ?? (_) {});
     }
@@ -218,6 +240,25 @@ class NotificationSoundService {
     if (!_initialized) return;
     try {
       await _notifications.cancel(conversationKey.hashCode & 0x7FFFFFFF);
+    } catch (_) {}
+  }
+
+  Future<void> cancelUrgentNotification(
+    String notificationKey, {
+    String? callId,
+  }) async {
+    if (Platform.isAndroid) {
+      await PlatformBridge.cancelIncomingCallNotification(
+        peerUsername: notificationKey,
+        callId: callId,
+      );
+    }
+    if (!_initialized) return;
+    try {
+      await _notifications.cancel(
+        ('urgent_$notificationKey').hashCode & 0x7FFFFFFF,
+      );
+      await _notifications.cancel(notificationKey.hashCode & 0x7FFFFFFF);
     } catch (_) {}
   }
 

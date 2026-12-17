@@ -74,7 +74,7 @@ class MeshBgPacketStore private constructor(context: Context) :
             senderPort: Int,
             receivedAtMs: Long,
         ) {
-            if (id.isBlank() || rawPayload.isBlank()) return
+            if (id.isBlank() || rawPayload.isBlank() || kind == "call") return
             runCatching {
                 val db = getInstance(context).writableDatabase
                 val values = ContentValues().apply {
@@ -131,6 +131,8 @@ class MeshBgPacketStore private constructor(context: Context) :
                 val db = getInstance(context).writableDatabase
                 db.beginTransaction()
                 try {
+                    // Never replay persisted call invites from offline storage.
+                    db.delete(TABLE_PACKETS, "kind = ?", arrayOf("call"))
                     db.query(
                         TABLE_PACKETS,
                         arrayOf(
@@ -152,10 +154,12 @@ class MeshBgPacketStore private constructor(context: Context) :
                         "received_at_ms ASC"
                     ).use { cursor ->
                         while (cursor.moveToNext()) {
+                            val rowKind = cursor.getString(1).orEmpty()
+                            if (rowKind == "call") continue
                             out.add(
                                 mapOf(
                                     "id" to cursor.getString(0).orEmpty(),
-                                    "kind" to cursor.getString(1).orEmpty(),
+                                    "kind" to rowKind,
                                     "senderId" to cursor.getString(2).orEmpty(),
                                     "senderName" to cursor.getString(3).orEmpty(),
                                     "conversationKey" to cursor.getString(4).orEmpty(),

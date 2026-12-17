@@ -148,6 +148,7 @@ class WifiMeshEngine extends ChangeNotifier {
   static const double dailyBatteryBudgetLimitPct = 12.0;
   static const int mediaRelayBurstLimitBytes = MeshPacket.relaySegmentSizeBytes;
   static const int mediaRelayCooldownMs = 20000;
+  static const int callInviteMaxAgeMs = 25000;
   static const int wakeFlagChat = 1;
   static const int wakeFlagMedia = 2;
   static const int wakeFlagCall = 3;
@@ -3777,25 +3778,10 @@ class WifiMeshEngine extends ChangeNotifier {
           if (pkt == null) continue;
           final isCallOffer = pkt.type == MeshPacketType.callOffer ||
               pkt.type == MeshPacketType.videoCallOffer;
-          if (isCallOffer && (nowMs - receivedAtMs) > 45000) {
-            final isVideo = pkt.type == MeshPacketType.videoCallOffer;
-            await db.insertMessage(
-              ChatMessage(
-                id: 'missed_${pkt.packetId}',
-                ownerUsername: self.username,
-                peerUsername: pkt.senderId,
-                senderId: pkt.senderId,
-                receiverId: self.username,
-                content: '📞 Missed ${isVideo ? "Video" : "Voice"} Call',
-                kind: MessageKind.text,
-                timestamp: pkt.timestamp,
-                isOutgoing: false,
-                status: DeliveryStatus.delivered,
-                hopCount: (item['hopCount'] as num?)?.toInt() ?? pkt.hopCount,
-              ),
-            );
-            onMessagesUpdated?.call(pkt.senderId);
-            onPeersUpdated?.call();
+          if (isCallOffer &&
+              ((nowMs - receivedAtMs) > callInviteMaxAgeMs ||
+                  (pkt.timestamp > 0 && (nowMs - pkt.timestamp) > callInviteMaxAgeMs))) {
+            // Strictly drop stale call invites older than 25 seconds.
             continue;
           }
           await _processIncomingPacket(
@@ -3804,36 +3790,21 @@ class WifiMeshEngine extends ChangeNotifier {
             directSocketIp: _isValidIpv4(senderIp) ? senderIp : null,
           );
         } else if (format == 'signal') {
-          if ((nowMs - receivedAtMs) <= 45000) {
-            _handleIncomingUdpSignal(rawPayload, senderIp, senderPort, self);
-          } else {
-            final sig = jsonDecode(rawPayload);
-            if (sig is Map) {
-              final senderId =
-                  (sig['senderId'] as String? ?? '').trim().toLowerCase();
-              final callId = (sig['callId'] as String? ?? '').trim();
-              final isVideo = (sig['type'] == 'CALL_VIDEO_INVITE') ||
-                  (sig['isVideo'] as bool? ?? false);
-              if (senderId.isNotEmpty) {
-                await db.insertMessage(
-                  ChatMessage(
-                    id: 'missed_${callId.isNotEmpty ? callId : receivedAtMs}',
-                    ownerUsername: self.username,
-                    peerUsername: senderId,
-                    senderId: senderId,
-                    receiverId: self.username,
-                    content: '📞 Missed ${isVideo ? "Video" : "Voice"} Call',
-                    kind: MessageKind.text,
-                    timestamp: receivedAtMs,
-                    isOutgoing: false,
-                    status: DeliveryStatus.delivered,
-                    hopCount: (item['hopCount'] as num?)?.toInt() ?? 0,
-                  ),
-                );
-                onMessagesUpdated?.call(senderId);
-                onPeersUpdated?.call();
-              }
+          final sig = jsonDecode(rawPayload);
+          if (sig is Map) {
+            final sigType = sig['type'] as String? ?? '';
+            final sigTs = (sig['timestamp'] as num?)?.toInt() ?? 0;
+            final isCallSig =
+                sigType == 'CALL_INVITE' || sigType == 'CALL_VIDEO_INVITE';
+            if (isCallSig &&
+                ((nowMs - receivedAtMs) > callInviteMaxAgeMs ||
+                    (sigTs > 0 && (nowMs - sigTs) > callInviteMaxAgeMs))) {
+              // Strictly drop stale call signals older than 25 seconds.
+              continue;
             }
+          }
+          if ((nowMs - receivedAtMs) <= callInviteMaxAgeMs) {
+            _handleIncomingUdpSignal(rawPayload, senderIp, senderPort, self);
           }
         } else if (format == 'sos_wire' && rawPayload.startsWith('SOS|')) {
           final parts = rawPayload.split('|');
@@ -4143,6 +4114,12 @@ class WifiMeshEngine extends ChangeNotifier {
       final avatar = map['senderAvatarBase64'] as String? ?? '';
 
       if (type == 'CALL_INVITE' || type == 'CALL_VIDEO_INVITE') {
+        final sigTs = (map['timestamp'] as num?)?.toInt() ?? 0;
+        if (sigTs > 0 &&
+            (DateTime.now().millisecondsSinceEpoch - sigTs) > callInviteMaxAgeMs) {
+          _appendEvent('Dropped expired CALL_INVITE via UDP from @$senderId');
+          return;
+        }
         if (!_savedFriendUsernames.contains(senderId)) {
           _appendEvent('Blocked incoming call from unverified peer @$senderId');
           return;
@@ -4186,6 +4163,12 @@ class WifiMeshEngine extends ChangeNotifier {
         if (callId.isNotEmpty) {
           _incomingCallReplyRoutes.remove(callId);
         }
+        unawaited(
+          PlatformBridge.cancelIncomingCallNotification(
+            peerUsername: senderId,
+            callId: callId.isNotEmpty ? callId : null,
+          ),
+        );
         unawaited(voiceCallEngine.endCall('Call ended by @$senderId'));
         notifyListeners();
       }
@@ -5652,6 +5635,12 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     } else if (packet.type == MeshPacketType.callOffer ||
         packet.type == MeshPacketType.videoCallOffer) {
+      if (packet.timestamp > 0 &&
+          (DateTime.now().millisecondsSinceEpoch - packet.timestamp) >
+              callInviteMaxAgeMs) {
+        _appendEvent('Dropped expired CALL_INVITE from @${packet.senderId}');
+        return;
+      }
       final isVideo = packet.type == MeshPacketType.videoCallOffer;
       final isBleOrigin = fromLinkId.startsWith('ble:');
       final existing = await db.getPeer(self.username, packet.senderId);
@@ -5779,6 +5768,12 @@ class WifiMeshEngine extends ChangeNotifier {
       } else {
         _incomingCallReplyRoutes.clear();
       }
+      unawaited(
+        PlatformBridge.cancelIncomingCallNotification(
+          peerUsername: packet.senderId,
+          callId: packet.ackForPacketId.isNotEmpty ? packet.ackForPacketId : null,
+        ),
+      );
       await voiceCallEngine.endCall('Call ended by @${packet.senderId}');
     }
   }
@@ -9630,6 +9625,16 @@ class WifiMeshEngine extends ChangeNotifier {
     required String targetPeerId,
     String? mediaLocalPath,
   }) async {
+    if (packet.type == MeshPacketType.callOffer ||
+        packet.type == MeshPacketType.videoCallOffer ||
+        packet.type == MeshPacketType.callAccept ||
+        packet.type == MeshPacketType.videoCallAccept ||
+        packet.type == MeshPacketType.callDecline ||
+        packet.type == MeshPacketType.videoCallDecline ||
+        packet.type == MeshPacketType.callEnd ||
+        packet.type == MeshPacketType.videoCallEnd) {
+      return;
+    }
     final self = _account;
     if (self == null || targetPeerId.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -9657,7 +9662,9 @@ class WifiMeshEngine extends ChangeNotifier {
         final rawMap =
             jsonDecode(entry.serializedPacketJson) as Map<String, dynamic>;
         final pkt = MeshPacket.fromJson(rawMap);
-        if (pkt == null) {
+        if (pkt == null ||
+            pkt.type == MeshPacketType.callOffer ||
+            pkt.type == MeshPacketType.videoCallOffer) {
           await db.removePendingRelay(entry.id);
           continue;
         }
@@ -9944,6 +9951,7 @@ class WifiMeshEngine extends ChangeNotifier {
       'tcpPort': activeTcpPort,
       'udpPort': activeUdpPort,
       'voiceUdpPort': advertisedUdpPort,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
     };
 
     // Emit urgent CALL BLE wakeup pulse so nearby sleeping phones wake immediately.
@@ -10012,6 +10020,13 @@ class WifiMeshEngine extends ChangeNotifier {
     final self = _account;
     final call = voiceCallEngine.state;
     if (self == null || call.phase != VoiceCallPhase.incomingRinging) return;
+
+    unawaited(
+      PlatformBridge.cancelIncomingCallNotification(
+        peerUsername: call.peerUsername,
+        callId: call.callId,
+      ),
+    );
 
     final permOk = call.isVideoCall
         ? await voiceCallEngine.ensureVideoPermissions()
@@ -10143,6 +10158,12 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> declineOrEndCall() async {
     final self = _account;
     final call = voiceCallEngine.state;
+    unawaited(
+      PlatformBridge.cancelIncomingCallNotification(
+        peerUsername: call.peerUsername.isNotEmpty ? call.peerUsername : null,
+        callId: call.callId.isNotEmpty ? call.callId : null,
+      ),
+    );
     if (call.callId.isNotEmpty) {
       _incomingCallReplyRoutes.remove(call.callId);
     }

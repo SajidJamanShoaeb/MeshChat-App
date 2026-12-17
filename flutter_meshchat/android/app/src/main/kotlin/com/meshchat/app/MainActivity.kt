@@ -90,6 +90,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -117,6 +118,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.lang.ref.WeakReference
 import java.net.Inet6Address
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
@@ -128,11 +130,39 @@ import kotlin.math.sin
 
 class MainActivity : FlutterFragmentActivity() {
 
+    private data class PcmQueueItem(
+        val data: ByteArray,
+        val enqueuedElapsedMs: Long,
+    )
+
     companion object {
         private const val REQ_LOCATION_ENABLE = 4801
         private const val REQ_WIFI_ENABLE = 4802
         private const val REQ_BLUETOOTH_ENABLE = 4803
         private const val REQ_NOTIFICATION_PERM = 4804
+
+        @Volatile
+        private var activeActivityRef: WeakReference<MainActivity>? = null
+
+        fun stopActiveRinging() {
+            val act = activeActivityRef?.get() ?: return
+            act.mainHandler.post { act.stopRingAndDialTones() }
+        }
+
+        fun notifyCallDeclinedFromNotification(senderId: String, callId: String) {
+            val act = activeActivityRef?.get() ?: return
+            act.mainHandler.post {
+                act.stopRingAndDialTones()
+                act.eventSink?.success(
+                    mapOf(
+                        "event" to "callAction",
+                        "action" to "decline",
+                        "senderId" to senderId,
+                        "callId" to callId
+                    )
+                )
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -148,7 +178,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var audioTrack: AudioTrack? = null
     private val playerRunning = AtomicBoolean(false)
     private var playerThread: Thread? = null
-    private val playQueue = ArrayBlockingQueue<ByteArray>(48)
+    private val playQueue = ArrayBlockingQueue<PcmQueueItem>(12)
     private var audioFocusRequest: AudioFocusRequest? = null
     private var speakerRoutingEnabled = true
 
@@ -269,14 +299,29 @@ class MainActivity : FlutterFragmentActivity() {
         val act = intent?.getStringExtra(MeshBackgroundService.EXTRA_LAUNCH_ACTION)
             ?.trim()
             .orEmpty()
+        val callId = intent?.getStringExtra(MeshBackgroundService.EXTRA_CALL_ID)
+            ?.trim()
+            .orEmpty()
+        if (act == MeshBackgroundService.ACTION_ANSWER_CALL || act == "call") {
+            MeshBackgroundService.cancelIncomingCallNotification(
+                applicationContext,
+                conv,
+                callId.ifEmpty { null }
+            )
+            if (act == MeshBackgroundService.ACTION_ANSWER_CALL) {
+                stopRingAndDialTones()
+            }
+        }
         return mapOf(
             "conversationKey" to conv,
-            "action" to act
+            "action" to act,
+            "callId" to callId
         )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeActivityRef = WeakReference(this)
         captureLaunchPayload(intent)?.let { pendingLaunchPayload = it }
         MeshBackgroundService.isMainActivityAlive = true
         MeshBackgroundService.isFlutterUiActive = true
@@ -287,6 +332,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activeActivityRef = WeakReference(this)
         MeshBackgroundService.isMainActivityAlive = true
         MeshBackgroundService.isFlutterUiActive = true
         MeshRestartReceiver.cancelRestart(applicationContext)
@@ -304,7 +350,8 @@ class MainActivity : FlutterFragmentActivity() {
                     mapOf(
                         "event" to "notificationLaunch",
                         "conversationKey" to (payload["conversationKey"] ?: ""),
-                        "action" to (payload["action"] ?: "")
+                        "action" to (payload["action"] ?: ""),
+                        "callId" to (payload["callId"] ?: "")
                     )
                 )
             }
@@ -634,6 +681,37 @@ class MainActivity : FlutterFragmentActivity() {
                         pendingLaunchPayload = null
                         result.success(route)
                     }
+                    "consumeTransientIncomingCall" -> {
+                        result.success(MeshBackgroundService.consumeTransientIncomingCall())
+                    }
+                    "showIncomingCallNotification" -> {
+                        val senderId = call.argument<String>("peerUsername").orEmpty()
+                        val senderName = call.argument<String>("peerDisplayName").orEmpty()
+                        val callId = call.argument<String>("callId").orEmpty()
+                        val isVideo = call.argument<Boolean>("isVideo") ?: false
+                        val hopCount = call.argument<Int>("hopCount") ?: 1
+                        val silent = call.argument<Boolean>("silent") ?: true
+                        MeshBackgroundService.showIncomingCallNotification(
+                            context = applicationContext,
+                            senderId = senderId,
+                            senderName = senderName,
+                            callId = callId,
+                            isVideo = isVideo,
+                            hopCount = hopCount,
+                            silent = silent,
+                        )
+                        result.success(true)
+                    }
+                    "cancelIncomingCallNotification" -> {
+                        val senderId = call.argument<String>("peerUsername")
+                        val callId = call.argument<String>("callId")
+                        MeshBackgroundService.cancelIncomingCallNotification(
+                            context = applicationContext,
+                            senderId = senderId,
+                            callId = callId,
+                        )
+                        result.success(true)
+                    }
                     "isIgnoringBatteryOptimizations" -> {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                         result.success(pm.isIgnoringBatteryOptimizations(packageName))
@@ -710,9 +788,13 @@ class MainActivity : FlutterFragmentActivity() {
                     "writePcm" -> {
                         val bytes = call.argument<ByteArray>("pcm")
                         if (bytes != null && bytes.isNotEmpty() && playerRunning.get()) {
-                            if (!playQueue.offer(bytes)) {
+                            while (playQueue.size >= 4) {
                                 playQueue.poll()
-                                playQueue.offer(bytes)
+                            }
+                            val item = PcmQueueItem(bytes, SystemClock.elapsedRealtime())
+                            if (!playQueue.offer(item)) {
+                                playQueue.poll()
+                                playQueue.offer(item)
                             }
                         }
                         result.success(true)
@@ -811,12 +893,15 @@ class MainActivity : FlutterFragmentActivity() {
             return false
         }
 
+        // Switch HAL to MODE_IN_COMMUNICATION BEFORE creating AudioRecord so hardware AEC/NS engage cleanly.
+        configureAudioRoute(speakerRoutingEnabled)
+
         val frameBytes = 1280 // 40ms @ 16kHz 16-bit mono (25 pkt/s)
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(frameBytes * 4)
+        ).coerceAtLeast(frameBytes * 3)
 
         var rec = runCatching {
             AudioRecord(
@@ -2300,7 +2385,8 @@ class MainActivity : FlutterFragmentActivity() {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        val bufSize = (minBuf.coerceAtLeast(1920) * 2).coerceAtLeast(3840)
+        // Target ~80ms (2 x 40ms = 2560B) low-latency hardware buffer while honoring HAL minimum.
+        val bufSize = minBuf.coerceAtLeast(2560)
 
         val track = runCatching {
             AudioTrack.Builder()
@@ -2340,11 +2426,22 @@ class MainActivity : FlutterFragmentActivity() {
                 )
             }
             while (playerRunning.get()) {
-                val pcm = runCatching {
+                var item = runCatching {
                     playQueue.poll(40, TimeUnit.MILLISECONDS)
                 }.getOrNull() ?: continue
+
+                // Drop frames older than 250ms and keep queue trimmed near ~80ms (<= 2 frames).
+                var nowElapsed = SystemClock.elapsedRealtime()
+                while (nowElapsed - item.enqueuedElapsedMs > 250L || playQueue.size > 2) {
+                    val newer = playQueue.poll() ?: break
+                    item = newer
+                    nowElapsed = SystemClock.elapsedRealtime()
+                }
+                if (nowElapsed - item.enqueuedElapsedMs > 250L) {
+                    continue
+                }
                 runCatching {
-                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    track.write(item.data, 0, item.data.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
         }.apply {
@@ -3354,6 +3451,9 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        if (activeActivityRef?.get() === this) {
+            activeActivityRef = null
+        }
         pendingLocationResult = null
         pendingWifiResult = null
         pendingBluetoothResult = null
