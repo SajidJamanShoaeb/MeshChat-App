@@ -44,6 +44,7 @@ class AppController extends ChangeNotifier {
   VoiceCallPhase _lastObservedCallPhase = VoiceCallPhase.idle;
 
   StreamSubscription<GpsFix>? _gpsSub;
+  StreamSubscription<Map<String, dynamic>>? _bgLaunchSub;
   Timer? _breadcrumbTimer;
   List<BreadcrumbPoint> _breadcrumbs = [];
   bool _isSosAlarmPlaying = false;
@@ -51,10 +52,29 @@ class AppController extends ChangeNotifier {
   bool _sosBtnSnapRight = true;
   double _sosBtnYFraction = 0.48;
   bool _isAppLocked = false;
+  bool _consumingBgPackets = false;
+  String? _pendingLaunchConversationKey;
   DateTime? _backgroundedAt;
   final SurvivalToolsService survivalTools = SurvivalToolsService();
   final NotificationSoundService _notificationSound = NotificationSoundService();
-  Function(String conversationKey)? onNotificationOpenConversation;
+  Function(String conversationKey)? _onNotificationOpenConversation;
+
+  Function(String conversationKey)? get onNotificationOpenConversation =>
+      _onNotificationOpenConversation;
+  set onNotificationOpenConversation(
+    Function(String conversationKey)? handler,
+  ) {
+    _onNotificationOpenConversation = handler;
+    final pending = _pendingLaunchConversationKey;
+    if (handler != null &&
+        pending != null &&
+        pending.isNotEmpty &&
+        _account != null &&
+        !_isAppLocked) {
+      _pendingLaunchConversationKey = null;
+      Future.microtask(() => openConversationFromNotification(pending));
+    }
+  }
 
   AppController() {
     voiceCallEngine = VoiceCallEngine()..addListener(_onVoiceCallChanged);
@@ -299,8 +319,17 @@ class AppController extends ChangeNotifier {
               rescueMode: _settings.disasterRescueModeEnabled,
             ),
           );
-          unawaited(PlatformBridge.registerBleWakeupFilter());
         }
+        _bgLaunchSub ??= PlatformBridge.notificationLaunchStream().listen((ev) {
+          final conv = (ev['conversationKey'] as String? ?? '').trim();
+          if (conv.isNotEmpty) {
+            unawaited(
+              _consumeBackgroundPacketsAndLaunchRoute(
+                overrideConversationKey: conv,
+              ),
+            );
+          }
+        });
       }
       unawaited(StorageManagerService.autoCleanExpiredCache());
       if (_account != null) {
@@ -316,6 +345,7 @@ class AppController extends ChangeNotifier {
         await _loadBreadcrumbs(_account!.username);
         unawaited(_syncGpsAndBreadcrumbs());
         unawaited(_syncMeshSafely());
+        unawaited(_consumeBackgroundPacketsAndLaunchRoute());
       }
     } catch (_) {
       // Proceed cleanly to Auth screen if local startup checks fail
@@ -379,7 +409,6 @@ class AppController extends ChangeNotifier {
         extenderOn: _settings.meshExtenderEnabled,
         rescueMode: _settings.disasterRescueModeEnabled,
       );
-      await PlatformBridge.registerBleWakeupFilter();
 
       await db.setSetting('first_launch_relay_setup_done', 'true');
       _shouldShowFirstLaunchRelayPrompt = false;
@@ -539,6 +568,7 @@ class AppController extends ChangeNotifier {
         _hasPermissions = latestPerm;
         notifyListeners();
       }
+      unawaited(_consumeBackgroundPacketsAndLaunchRoute());
     }
     unawaited(_syncMeshSafely());
   }
@@ -551,6 +581,17 @@ class AppController extends ChangeNotifier {
     try {
       await meshEngine.stopMesh().timeout(const Duration(milliseconds: 800));
     } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    unawaited(_bgLaunchSub?.cancel());
+    _bgLaunchSub = null;
+    unawaited(_gpsSub?.cancel());
+    _gpsSub = null;
+    _breadcrumbTimer?.cancel();
+    _breadcrumbTimer = null;
+    super.dispose();
   }
 
   Future<void> register({
@@ -690,7 +731,53 @@ class AppController extends ChangeNotifier {
         isForeground: _isForeground,
       );
       await _syncGpsAndBreadcrumbs();
+      if (_account != null && meshEngine.isRunning) {
+        unawaited(_consumeBackgroundPacketsAndLaunchRoute());
+      }
     } catch (_) {}
+  }
+
+  Future<void> _consumeBackgroundPacketsAndLaunchRoute({
+    String? overrideConversationKey,
+  }) async {
+    if (!Platform.isAndroid || _account == null || _consumingBgPackets) {
+      if (overrideConversationKey != null &&
+          overrideConversationKey.isNotEmpty) {
+        await openConversationFromNotification(overrideConversationKey);
+      }
+      return;
+    }
+    _consumingBgPackets = true;
+    try {
+      final cached = await PlatformBridge.consumeBackgroundCachedPackets();
+      if (cached.isNotEmpty) {
+        await meshEngine.ingestBackgroundCachedPackets(cached);
+        await _reloadPeers();
+        await _reloadGroups();
+        final activeConv = _selectedGroupId != null
+            ? 'group:$_selectedGroupId'
+            : _selectedPeerUsername;
+        if (activeConv != null) {
+          await _reloadMessages(activeConv);
+        }
+      }
+      var targetConv = overrideConversationKey?.trim() ?? '';
+      if (targetConv.isEmpty) {
+        final route = await PlatformBridge.consumePendingLaunchRoute();
+        targetConv = (route?['conversationKey'] as String? ?? '').trim();
+      }
+      if (targetConv.isNotEmpty) {
+        if (_onNotificationOpenConversation != null && !_isAppLocked) {
+          _pendingLaunchConversationKey = null;
+          await openConversationFromNotification(targetConv);
+        } else {
+          _pendingLaunchConversationKey = targetConv;
+        }
+      }
+    } catch (_) {
+    } finally {
+      _consumingBgPackets = false;
+    }
   }
 
   Future<void> updateDisplayName(String newName) async {
@@ -1274,6 +1361,13 @@ class AppController extends ChangeNotifier {
       _isAppLocked = false;
       _backgroundedAt = null;
       notifyListeners();
+      final pending = _pendingLaunchConversationKey;
+      if (pending != null &&
+          pending.isNotEmpty &&
+          _onNotificationOpenConversation != null) {
+        _pendingLaunchConversationKey = null;
+        Future.microtask(() => openConversationFromNotification(pending));
+      }
     }
     return ok;
   }
@@ -1290,6 +1384,13 @@ class AppController extends ChangeNotifier {
       _isAppLocked = false;
       _backgroundedAt = null;
       notifyListeners();
+      final pending = _pendingLaunchConversationKey;
+      if (pending != null &&
+          pending.isNotEmpty &&
+          _onNotificationOpenConversation != null) {
+        _pendingLaunchConversationKey = null;
+        Future.microtask(() => openConversationFromNotification(pending));
+      }
     }
     return ok;
   }
@@ -1302,6 +1403,13 @@ class AppController extends ChangeNotifier {
       _isAppLocked = false;
       _backgroundedAt = null;
       notifyListeners();
+      final pending = _pendingLaunchConversationKey;
+      if (pending != null &&
+          pending.isNotEmpty &&
+          _onNotificationOpenConversation != null) {
+        _pendingLaunchConversationKey = null;
+        Future.microtask(() => openConversationFromNotification(pending));
+      }
     }
     return ok;
   }

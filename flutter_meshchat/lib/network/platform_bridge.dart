@@ -357,6 +357,51 @@ class PlatformBridge {
     await _safeInvoke(_serviceChannel, 'stopForegroundMesh');
   }
 
+  static Future<void> handoverBackgroundSocketsToFlutter() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_serviceChannel, 'handoverBackgroundSocketsToFlutter');
+  }
+
+  static Future<void> notifyFlutterNetworkStopped() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_serviceChannel, 'notifyFlutterNetworkStopped');
+  }
+
+  static Future<List<Map<String, dynamic>>> consumeBackgroundCachedPackets() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _serviceChannel
+          .invokeMethod<List<dynamic>>('consumeBackgroundCachedPackets')
+          .timeout(const Duration(seconds: 4));
+      if (raw == null) return const [];
+      return raw
+          .whereType<Map>()
+          .map((m) => m.cast<String, dynamic>())
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<Map<String, dynamic>?> consumePendingLaunchRoute() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _serviceChannel
+          .invokeMethod<Map>('consumePendingLaunchRoute')
+          .timeout(const Duration(seconds: 2));
+      return raw?.cast<String, dynamic>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Stream<Map<String, dynamic>> notificationLaunchStream() {
+    if (!Platform.isAndroid) return const Stream.empty();
+    return wifiEventsStream()
+        .where((e) => e['event'] == 'notificationLaunch')
+        .map((e) => e.cast<String, dynamic>());
+  }
+
   static Future<bool> isIgnoringBatteryOptimizations() async {
     if (!Platform.isAndroid) return true;
     try {

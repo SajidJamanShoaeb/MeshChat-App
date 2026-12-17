@@ -1022,6 +1022,9 @@ class WifiMeshEngine extends ChangeNotifier {
             : 'Android Wi-Fi + BLE GATT Mesh Active')
         : 'Desktop BLE GATT + Wi-Fi mDNS Mesh Active';
 
+    if (Platform.isAndroid) {
+      await PlatformBridge.handoverBackgroundSocketsToFlutter();
+    }
     await _startTcpServer();
     await _startUdpBeaconListener();
     await _startMdns(account);
@@ -1302,6 +1305,9 @@ class WifiMeshEngine extends ChangeNotifier {
   }
 
   Future<void> _ensurePersistentListenersAlive() async {
+    if (Platform.isAndroid && (_serverSocket == null || _udpSocket == null)) {
+      await PlatformBridge.handoverBackgroundSocketsToFlutter();
+    }
     if (_serverSocket == null) {
       await _startTcpServer();
     }
@@ -1440,7 +1446,11 @@ class WifiMeshEngine extends ChangeNotifier {
       await PlatformBridge.removeWifiDirectGroup();
       await PlatformBridge.releaseMulticastLock();
       await PlatformBridge.stopWifiP2p();
-      await PlatformBridge.stopForegroundMesh();
+      if (self != null && _settings.backgroundRunningEnabled) {
+        await PlatformBridge.notifyFlutterNetworkStopped();
+      } else {
+        await PlatformBridge.stopForegroundMesh();
+      }
     }
 
     if (self != null) {
@@ -3739,6 +3749,149 @@ class WifiMeshEngine extends ChangeNotifier {
         onError: (_) {},
       );
     } catch (_) {}
+  }
+
+  /// Replays packets captured natively by [MeshBackgroundService] while the
+  /// Flutter UI was closed/swiped away so encrypted messages are decrypted cleanly
+  /// and fresh incoming calls or SOS alerts activate immediately.
+  Future<void> ingestBackgroundCachedPackets(
+    List<Map<String, dynamic>> cachedItems,
+  ) async {
+    final self = _account;
+    if (self == null || cachedItems.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    for (final item in cachedItems) {
+      try {
+        final format = (item['packetFormat'] as String?) ?? '';
+        final rawPayload = (item['rawPayload'] as String?) ?? '';
+        final senderIp = (item['senderIp'] as String?) ?? '';
+        final senderPort = (item['senderPort'] as num?)?.toInt() ?? meshUdpPort;
+        final receivedAtMs = (item['receivedAtMs'] as num?)?.toInt() ?? nowMs;
+        final kind = (item['kind'] as String?) ?? '';
+        if (rawPayload.isEmpty) continue;
+
+        if (format == 'mesh_pkt') {
+          final decoded = jsonDecode(rawPayload);
+          if (decoded is! Map) continue;
+          final pkt = MeshPacket.fromJson(decoded.cast<String, dynamic>());
+          if (pkt == null) continue;
+          final isCallOffer = pkt.type == MeshPacketType.callOffer ||
+              pkt.type == MeshPacketType.videoCallOffer;
+          if (isCallOffer && (nowMs - receivedAtMs) > 45000) {
+            final isVideo = pkt.type == MeshPacketType.videoCallOffer;
+            await db.insertMessage(
+              ChatMessage(
+                id: 'missed_${pkt.packetId}',
+                ownerUsername: self.username,
+                peerUsername: pkt.senderId,
+                senderId: pkt.senderId,
+                receiverId: self.username,
+                content: '📞 Missed ${isVideo ? "Video" : "Voice"} Call',
+                kind: MessageKind.text,
+                timestamp: pkt.timestamp,
+                isOutgoing: false,
+                status: DeliveryStatus.delivered,
+              ),
+            );
+            onMessagesUpdated?.call(pkt.senderId);
+            onPeersUpdated?.call();
+            continue;
+          }
+          await _processIncomingPacket(
+            self,
+            pkt,
+            directSocketIp: _isValidIpv4(senderIp) ? senderIp : null,
+            fromLinkId: 'bg_cache',
+          );
+        } else if (format == 'signal') {
+          if ((nowMs - receivedAtMs) <= 45000) {
+            _handleIncomingUdpSignal(rawPayload, senderIp, senderPort, self);
+          } else {
+            final sig = jsonDecode(rawPayload);
+            if (sig is Map) {
+              final senderId =
+                  (sig['senderId'] as String? ?? '').trim().toLowerCase();
+              final callId = (sig['callId'] as String? ?? '').trim();
+              final isVideo = (sig['type'] == 'CALL_VIDEO_INVITE') ||
+                  (sig['isVideo'] as bool? ?? false);
+              if (senderId.isNotEmpty) {
+                await db.insertMessage(
+                  ChatMessage(
+                    id: 'missed_${callId.isNotEmpty ? callId : receivedAtMs}',
+                    ownerUsername: self.username,
+                    peerUsername: senderId,
+                    senderId: senderId,
+                    receiverId: self.username,
+                    content: '📞 Missed ${isVideo ? "Video" : "Voice"} Call',
+                    kind: MessageKind.text,
+                    timestamp: receivedAtMs,
+                    isOutgoing: false,
+                    status: DeliveryStatus.delivered,
+                  ),
+                );
+                onMessagesUpdated?.call(senderId);
+                onPeersUpdated?.call();
+              }
+            }
+          }
+        } else if (format == 'sos_wire' && rawPayload.startsWith('SOS|')) {
+          final parts = rawPayload.split('|');
+          if (parts.length >= 9) {
+            final alertId = parts[1].trim();
+            final sender = parts[2].trim().toLowerCase();
+            final name = parts[3].trim();
+            final lat = double.tryParse(parts[4]) ?? 0.0;
+            final lng = double.tryParse(parts[5]) ?? 0.0;
+            final acc = double.tryParse(parts[6]) ?? 0.0;
+            final alt = double.tryParse(parts[7]) ?? 0.0;
+            final bat = int.tryParse(parts[8]) ?? 100;
+            final ts = parts.length >= 10
+                ? (int.tryParse(parts[9]) ?? receivedAtMs)
+                : receivedAtMs;
+            final scope = parts.length >= 11
+                ? SosScope.fromWire(parts[10])
+                : SosScope.publicAll;
+            final targets = parts.length >= 12
+                ? parts[11]
+                    .split(',')
+                    .map((e) => e.trim().toLowerCase())
+                    .where((e) => e.isNotEmpty)
+                    .toList()
+                : const <String>[];
+            if (sender.isNotEmpty &&
+                sender != self.username.toLowerCase() &&
+                !isPeerBlocked(sender)) {
+              await _handleIncomingSosAlert(
+                self: self,
+                alertId: alertId.isNotEmpty ? alertId : '$sender:$ts',
+                senderUsername: sender,
+                senderDisplayName: name.isNotEmpty ? name : sender,
+                senderAvatarBase64: '',
+                lat: lat,
+                lng: lng,
+                accuracy: acc,
+                altitude: alt,
+                batteryPercent: bat,
+                timestampMs: ts,
+                viaPath: sender,
+                hopCount: 1,
+                sosScope: scope,
+                targetFriendIds: targets,
+              );
+            }
+          }
+        } else if (format == 'sos_stop_wire' &&
+            (kind == 'sos_stop' || rawPayload.startsWith('SOS_STOP|'))) {
+          final parts = rawPayload.split('|');
+          if (parts.length >= 2) {
+            final sender = parts[1].trim().toLowerCase();
+            if (sender.isNotEmpty && sender != self.username.toLowerCase()) {
+              _handleIncomingSosStop(sender);
+            }
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   void _dispatchIncomingUdpMeshPacket({

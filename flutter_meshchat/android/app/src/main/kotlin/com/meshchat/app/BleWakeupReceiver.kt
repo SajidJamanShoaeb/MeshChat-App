@@ -82,10 +82,15 @@ class BleWakeupReceiver : BroadcastReceiver() {
             else -> "chat"
         }
 
-        MeshRelayService.pulseWakeupTransfer(
+        MeshBackgroundService.pulseWakeupTransfer(
             context = ctx,
             reason = kind.uppercase()
         )
+        if (!MeshBackgroundService.isFlutterUiActive &&
+            (kind == "sos" || kind == "call")
+        ) {
+            MeshBackgroundService.notifyBleWakeupAlert(ctx, kind, bestPeerTag)
+        }
 
         val payload = mapOf(
             "event" to "bleHardwareWakeup",

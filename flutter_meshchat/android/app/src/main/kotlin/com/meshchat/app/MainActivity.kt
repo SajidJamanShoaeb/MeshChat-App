@@ -259,6 +259,57 @@ class MainActivity : FlutterFragmentActivity() {
     private var cameraTargetHeight: Int = 210
     private val lastCameraFrameMs = AtomicLong(0L)
     private val cameraActive = AtomicBoolean(false)
+    @Volatile private var pendingLaunchPayload: Map<String, String>? = null
+
+    private fun captureLaunchPayload(intent: Intent?): Map<String, String>? {
+        val conv = intent?.getStringExtra(MeshBackgroundService.EXTRA_LAUNCH_CONVERSATION)
+            ?.trim()
+            .orEmpty()
+        if (conv.isEmpty()) return null
+        val act = intent?.getStringExtra(MeshBackgroundService.EXTRA_LAUNCH_ACTION)
+            ?.trim()
+            .orEmpty()
+        return mapOf(
+            "conversationKey" to conv,
+            "action" to act
+        )
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        captureLaunchPayload(intent)?.let { pendingLaunchPayload = it }
+        MeshBackgroundService.isMainActivityAlive = true
+        MeshBackgroundService.isFlutterUiActive = true
+        MeshRestartReceiver.cancelRestart(applicationContext)
+        MeshBackgroundService.handoverToFlutter(this)
+        MeshBackgroundService.autoStartFromLauncher(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        MeshBackgroundService.isMainActivityAlive = true
+        MeshBackgroundService.isFlutterUiActive = true
+        MeshRestartReceiver.cancelRestart(applicationContext)
+        MeshBackgroundService.autoStartFromLauncher(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val payload = captureLaunchPayload(intent)
+        if (payload != null) {
+            pendingLaunchPayload = payload
+            mainHandler.post {
+                eventSink?.success(
+                    mapOf(
+                        "event" to "notificationLaunch",
+                        "conversationKey" to (payload["conversationKey"] ?: ""),
+                        "action" to (payload["action"] ?: "")
+                    )
+                )
+            }
+        }
+    }
 
     private val p2pReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -557,12 +608,31 @@ class MainActivity : FlutterFragmentActivity() {
                         val relayed = call.argument<Int>("relayedCount") ?: 0
                         val extenderOn = call.argument<Boolean>("extenderOn") ?: true
                         val rescueMode = call.argument<Boolean>("rescueMode") ?: false
-                        MeshRelayService.startOrUpdate(this, peers, relayed, extenderOn, rescueMode)
+                        MeshBackgroundService.startOrUpdate(this, peers, relayed, extenderOn, rescueMode)
                         result.success(true)
                     }
                     "stopForegroundMesh" -> {
-                        MeshRelayService.stop(this)
+                        MeshBackgroundService.stop(this)
                         result.success(true)
+                    }
+                    "handoverBackgroundSocketsToFlutter" -> {
+                        MeshBackgroundService.handoverToFlutter(this)
+                        result.success(true)
+                    }
+                    "notifyFlutterNetworkStopped" -> {
+                        MeshBackgroundService.reclaimFromFlutter(this)
+                        result.success(true)
+                    }
+                    "consumeBackgroundCachedPackets" -> {
+                        Thread {
+                            val cached = MeshBgPacketStore.consumeAllPackets(applicationContext)
+                            mainHandler.post { result.success(cached) }
+                        }.start()
+                    }
+                    "consumePendingLaunchRoute" -> {
+                        val route = pendingLaunchPayload
+                        pendingLaunchPayload = null
+                        result.success(route)
                     }
                     "isIgnoringBatteryOptimizations" -> {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -2021,7 +2091,7 @@ class MainActivity : FlutterFragmentActivity() {
             "locationPermOk" to hasLocationPermission(),
             "notificationPermOk" to hasNotificationPermission(),
             "isIgnoringBatteryOptimizations" to pm.isIgnoringBatteryOptimizations(packageName),
-            "foregroundServiceActive" to MeshRelayService.isRunning
+            "foregroundServiceActive" to MeshBackgroundService.isRunning
         )
     }
 
@@ -3275,6 +3345,7 @@ class MainActivity : FlutterFragmentActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        MeshBackgroundService.autoStartFromLauncher(this)
         if (requestCode == REQ_NOTIFICATION_PERM) {
             val res = pendingNotificationResult
             pendingNotificationResult = null
@@ -3315,6 +3386,10 @@ class MainActivity : FlutterFragmentActivity() {
         alertWakeLock = null
         if (receiverRegistered) {
             runCatching { unregisterReceiver(p2pReceiver) }
+        }
+        if (!isChangingConfigurations) {
+            MeshBackgroundService.isMainActivityAlive = false
+            MeshBackgroundService.reclaimFromFlutter(applicationContext)
         }
         super.onDestroy()
     }
