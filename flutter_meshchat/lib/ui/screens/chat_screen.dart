@@ -1344,21 +1344,20 @@ class _ChatScreenState extends State<ChatScreen> {
                 if (peer != null) ...[
                   Builder(
                     builder: (context) {
-                      final hasWifiIp =
-                          peer.effectiveWifiIp != null &&
-                              peer.effectiveWifiIp!.isNotEmpty;
-                      final isBleOnly = !hasWifiIp &&
-                          peer.effectiveBleDeviceId != null &&
-                          peer.reachability != PeerReachability.meshRelay;
-                      final canWifiCall = peer.isFriend &&
-                          !isBleOnly &&
-                          (peer.reachability == PeerReachability.directWifi ||
-                              peer.reachability == PeerReachability.meshRelay);
+                      final engine = widget.controller.meshEngine;
+                      final hasWifi = (peer.effectiveWifiIp != null &&
+                              peer.effectiveWifiIp!.isNotEmpty) ||
+                          peer.reachability == PeerReachability.directWifi ||
+                          peer.reachability == PeerReachability.meshRelay ||
+                          engine.hasWifiOrUdpTarget(peer.username);
+                      final hasBle = (peer.effectiveBleDeviceId != null &&
+                              peer.effectiveBleDeviceId!.isNotEmpty) ||
+                          engine.hasBlePeer(peer.username);
+                      final canCall = peer.isFriend && (hasWifi || hasBle);
+                      final isBleFallback = !hasWifi && hasBle;
                       final blockedNotice = !peer.isFriend
                           ? 'Save this sender as a Friend to enable Voice & Video calls.'
-                          : isBleOnly
-                              ? 'Voice & Video calls require Wi-Fi (BLE-only unsupported).'
-                              : 'Voice & Video calls work over direct Wi-Fi or multi-hop Saved Friend Wi-Fi chains.';
+                          : 'Friend is offline — move within Wi-Fi or Bluetooth range to call.';
                       void showCallRestriction() {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text(blockedNotice)),
@@ -1369,37 +1368,41 @@ class _ChatScreenState extends State<ChatScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           IconButton(
-                            tooltip: canWifiCall
+                            tooltip: canCall
                                 ? (peer.hopCount > 1
                                     ? 'Mesh Relay Video Call (${peer.hopCount} Hops)'
-                                    : 'Wi-Fi Video Call')
+                                    : isBleFallback
+                                        ? 'Video Call (BLE Audio + Wi-Fi Auto-Handoff)'
+                                        : 'Wi-Fi Video Call')
                                 : blockedNotice,
                             icon: Icon(
                               Icons.videocam_outlined,
-                              color: !canWifiCall
+                              color: !canCall
                                   ? theme.colorScheme.onSurfaceVariant
                                       .withValues(alpha: 0.45)
                                   : null,
                             ),
-                            onPressed: canWifiCall
+                            onPressed: canCall
                                 ? () => widget.controller.meshEngine
                                     .startVideoCall(peer)
                                 : showCallRestriction,
                           ),
                           IconButton(
-                            tooltip: canWifiCall
+                            tooltip: canCall
                                 ? (peer.hopCount > 1
                                     ? 'Mesh Relay Voice Call (${peer.hopCount} Hops)'
-                                    : 'Wi-Fi Voice Call')
+                                    : isBleFallback
+                                        ? 'BLE Fallback Voice Call (Wi-Fi Auto-Handoff)'
+                                        : 'Wi-Fi Voice Call')
                                 : blockedNotice,
                             icon: Icon(
                               Icons.call,
-                              color: !canWifiCall
+                              color: !canCall
                                   ? theme.colorScheme.onSurfaceVariant
                                       .withValues(alpha: 0.45)
                                   : null,
                             ),
-                            onPressed: canWifiCall
+                            onPressed: canCall
                                 ? () => widget.controller.meshEngine
                                     .startVoiceCall(peer)
                                 : showCallRestriction,

@@ -45,9 +45,13 @@ class _VoiceCallOverlayState extends State<VoiceCallOverlay> {
     final theme = Theme.of(context);
     final mins = (call.durationSeconds ~/ 60).toString().padLeft(2, '0');
     final secs = (call.durationSeconds % 60).toString().padLeft(2, '0');
-    final relayBanner = (call.isMultiHopRelay || call.hopCount > 1)
-        ? 'Connected (Mesh Relay • ${call.hopCount} Hops)'
-        : 'UDP Audio (${call.packetsSent} tx / ${call.packetsReceived} rx)';
+    final isBleActive =
+        call.isBleFallback && (call.peerIp == null || call.peerIp!.isEmpty);
+    final relayBanner = isBleActive
+        ? 'BLE Audio Fallback (${call.packetsSent} tx / ${call.packetsReceived} rx)'
+        : (call.isMultiHopRelay || call.hopCount > 1)
+            ? 'Connected (Mesh Relay • ${call.hopCount} Hops)'
+            : 'Wi-Fi UDP 45456 (${call.packetsSent} tx / ${call.packetsReceived} rx)';
 
     return Material(
       color: theme.colorScheme.surface.withValues(alpha: 0.97),
@@ -193,9 +197,13 @@ class _IncomingCallBannerOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final subtitle = call.isMultiHopRelay || call.hopCount > 1
-        ? 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • Mesh Relay (${call.hopCount} Hops)'
-        : 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • Offline Wi-Fi';
+    final isBleIncoming =
+        call.isBleFallback && (call.peerIp == null || call.peerIp!.isEmpty);
+    final subtitle = isBleIncoming
+        ? 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • BLE Fallback'
+        : call.isMultiHopRelay || call.hopCount > 1
+            ? 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • Mesh Relay (${call.hopCount} Hops)'
+            : 'Incoming ${call.isVideoCall ? "Video" : "Voice"} Call • Offline Wi-Fi';
 
     return SafeArea(
       child: Align(
@@ -353,11 +361,15 @@ class _VideoCallView extends StatelessWidget {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            call.isLowBandwidthAudioOnly
-                                ? 'Audio-only fallback • Weak Wi-Fi link'
-                                : call.phase == VoiceCallPhase.active
-                                    ? 'Waiting for peer camera...'
-                                    : call.statusNote,
+                            call.isBleFallback &&
+                                    (call.peerIp == null ||
+                                        call.peerIp!.isEmpty)
+                                ? 'BLE Audio Fallback • Waiting for Wi-Fi IP'
+                                : call.isLowBandwidthAudioOnly
+                                    ? 'Audio-only fallback • Weak Wi-Fi link'
+                                    : call.phase == VoiceCallPhase.active
+                                        ? 'Waiting for peer camera...'
+                                        : call.statusNote,
                             style: const TextStyle(color: Colors.white70),
                           ),
                         ],

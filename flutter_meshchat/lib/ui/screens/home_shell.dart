@@ -359,14 +359,32 @@ class _SosAlertBanner extends StatefulWidget {
 class _SosAlertBannerState extends State<_SosAlertBanner>
     with SingleTickerProviderStateMixin {
   late final AnimationController _flashCtrl;
+  bool _minimized = false;
+  String _lastPrimaryKey = '';
 
   @override
   void initState() {
     super.initState();
+    final first = widget.alerts.first;
+    _lastPrimaryKey = '${first.senderUsername}:${first.timestampMs}';
     _flashCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 700),
     )..repeat(reverse: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant _SosAlertBanner oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final first = widget.alerts.first;
+    final nextKey = '${first.senderUsername}:${first.timestampMs}';
+    if (nextKey != _lastPrimaryKey) {
+      _lastPrimaryKey = nextKey;
+      // Auto-expand to slim bar whenever a brand-new SOS alert arrives.
+      if (_minimized) {
+        _minimized = false;
+      }
+    }
   }
 
   @override
@@ -380,10 +398,15 @@ class _SosAlertBannerState extends State<_SosAlertBanner>
     final primary = widget.alerts.first;
     final hasAnyUnmuted =
         widget.controller.isSosAlarmPlaying || widget.alerts.any((a) => !a.isMuted);
-    final coordsText = primary.hasValidCoordinates
-        ? '${primary.lat.toStringAsFixed(4)}, ${primary.lng.toStringAsFixed(4)}'
-        : 'No GPS lock';
-    final batText = ' • Battery ${primary.batteryPercent}%';
+    final scopeTag = primary.isPublicSos ? 'PUBLIC' : 'FRIEND';
+    final countTag =
+        widget.alerts.length > 1 ? ' (${widget.alerts.length})' : '';
+    final ownGps = widget.controller.bestAvailableGps;
+    final distSuffix = (ownGps != null &&
+            OfflineLocationHelper.isValidCoordinate(ownGps.lat, ownGps.lng) &&
+            primary.hasValidCoordinates)
+        ? ' • ${OfflineLocationHelper.formatDistance(OfflineLocationHelper.stabilizedDisplayDistanceMeters(ownGps.lat, ownGps.lng, primary.lat, primary.lng))}'
+        : '';
 
     return AnimatedBuilder(
       animation: _flashCtrl,
@@ -395,109 +418,103 @@ class _SosAlertBannerState extends State<_SosAlertBanner>
         )!;
         return Material(
           color: bgColor,
-          elevation: 4,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Icon(Icons.warning_amber_rounded,
-                        color: Colors.white, size: 22),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 4,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: primary.isPublicSos
-                                      ? Colors.amber.shade300
-                                      : Colors.white24,
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Text(
-                                  primary.isPublicSos
-                                      ? 'PUBLIC DISASTER SOS'
-                                      : 'FRIENDS-ONLY SOS',
-                                  style: TextStyle(
-                                    color: primary.isPublicSos
-                                        ? Colors.black87
-                                        : Colors.white,
-                                    fontWeight: FontWeight.w800,
-                                    fontSize: 10,
-                                    letterSpacing: 0.4,
-                                  ),
-                                ),
+          elevation: 3,
+          child: _minimized
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.sos, color: Colors.white, size: 16),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => widget.onViewRadar(primary),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Text(
+                              'SOS$countTag: ${primary.senderDisplayName}$distSuffix',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 12,
                               ),
-                              Text(
-                                widget.alerts.length > 1
-                                    ? 'SOS DISTRESS (${widget.alerts.length} active): ${primary.senderDisplayName} #${primary.shortTag}'
-                                    : 'SOS DISTRESS: ${primary.senderDisplayName} #${primary.shortTag} (@${primary.senderUsername})',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 13.5,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '${primary.message} • $coordsText$batText • ${OfflineLocationHelper.formatAge(primary.timestampMs)}',
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 11.5,
                             ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
                           ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  children: [
-                    FilledButton.tonalIcon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white,
-                        foregroundColor: const Color(0xFFB71C1C),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      onPressed: () => widget.onViewRadar(primary),
-                      icon: const Icon(Icons.radar, size: 16),
-                      label: const Text('View on Radar'),
-                    ),
-                    if (hasAnyUnmuted)
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          side: const BorderSide(color: Colors.white70),
-                          visualDensity: VisualDensity.compact,
                         ),
-                        onPressed: widget.controller.muteSosAlarm,
-                        icon: const Icon(Icons.volume_off, size: 16),
-                        label: const Text('Mute Alarm'),
                       ),
-                  ],
+                      if (hasAnyUnmuted)
+                        IconButton(
+                          tooltip: 'Mute SOS Alarm',
+                          padding: EdgeInsets.zero,
+                          onPressed: widget.controller.muteSosAlarm,
+                          icon: const Icon(Icons.volume_off,
+                              color: Colors.white, size: 18),
+                        ),
+                      IconButton(
+                        tooltip: 'Expand SOS Bar',
+                        padding: EdgeInsets.zero,
+                        onPressed: () => setState(() => _minimized = false),
+                        icon: const Icon(Icons.add,
+                            color: Colors.white, size: 20),
+                      ),
+                    ],
+                  ),
+                )
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.warning_amber_rounded,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => widget.onViewRadar(primary),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            child: Text(
+                              'SOS$countTag: ${primary.senderDisplayName} #${primary.shortTag} • $scopeTag$distSuffix • ${primary.batteryPercent}%',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'View on Radar',
+                        padding: EdgeInsets.zero,
+                        onPressed: () => widget.onViewRadar(primary),
+                        icon: const Icon(Icons.radar,
+                            color: Colors.white, size: 20),
+                      ),
+                      if (hasAnyUnmuted)
+                        IconButton(
+                          tooltip: 'Mute SOS Alarm',
+                          padding: EdgeInsets.zero,
+                          onPressed: widget.controller.muteSosAlarm,
+                          icon: const Icon(Icons.volume_off,
+                              color: Colors.white, size: 20),
+                        ),
+                      IconButton(
+                        tooltip: 'Hide / Minimize SOS Banner',
+                        padding: EdgeInsets.zero,
+                        onPressed: () => setState(() => _minimized = true),
+                        icon: const Icon(Icons.remove,
+                            color: Colors.white, size: 20),
+                      ),
+                    ],
+                  ),
                 ),
-              ],
-            ),
-          ),
         );
       },
     );

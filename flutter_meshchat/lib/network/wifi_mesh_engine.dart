@@ -249,6 +249,7 @@ class WifiMeshEngine extends ChangeNotifier {
   Timer? _p2pReleaseTimer;
   int _boundTcpPort = meshTcpPort;
   int _boundUdpPort = meshUdpPort;
+  bool _bleVoiceSendInFlight = false;
 
   // Offline GPS Relay, Tactical Radar Pins & Emergency SOS State
   GpsFix? _latestOwnGps;
@@ -325,6 +326,35 @@ class WifiMeshEngine extends ChangeNotifier {
         ),
       );
     };
+    voiceCallEngine.onSendUdpDatagram = (datagram, targetIp, targetPort) {
+      final sock = _udpSocket;
+      if (sock == null || !_isValidIpv4(targetIp)) return false;
+      try {
+        sock.send(
+          datagram,
+          InternetAddress(targetIp),
+          targetPort > 0 ? targetPort : activeUdpPort,
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+    voiceCallEngine.onSendBleAudioFrame = (
+      targetPeerUsername,
+      callId,
+      seq,
+      compressedUlawBytes,
+    ) {
+      unawaited(
+        _sendBleCallAudioFrame(
+          targetPeerUsername: targetPeerUsername,
+          callId: callId,
+          seq: seq,
+          compressedUlawBytes: compressedUlawBytes,
+        ),
+      );
+    };
   }
 
   bool get isRunning => _isRunning;
@@ -332,6 +362,20 @@ class WifiMeshEngine extends ChangeNotifier {
   bool get hasUdpSocketBound => _udpSocket != null;
   int get activeTcpPort => _boundTcpPort;
   int get activeUdpPort => _boundUdpPort;
+  bool hasBlePeer(String username) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    final devId = _bleService.deviceIdForUsername(norm) ??
+        _discoveredPeers[norm]?.bleDeviceId;
+    return devId != null && devId.isNotEmpty;
+  }
+  bool hasWifiOrUdpTarget(String username) {
+    final norm = username.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    if (_resolveLockedWifiIp(norm) != null) return true;
+    final route = _router.getRoute(norm);
+    return route != null && route.isWifiTransport;
+  }
   bool get internetSosBridgeConnected => _internetSosBridge.isConnected;
   bool get isLowPowerStandby => _isLowPowerStandby;
   bool get isManualHotspotActive => _manualHotspotActive;
@@ -2247,6 +2291,14 @@ class WifiMeshEngine extends ChangeNotifier {
       udpPort: udpPort > 0 ? udpPort : meshUdpPort,
       lockedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
+    final activeCall = voiceCallEngine.state;
+    if (activeCall.phase != VoiceCallPhase.idle &&
+        activeCall.peerUsername.trim().toLowerCase() == normUser) {
+      voiceCallEngine.upgradeToWifiEndpoint(
+        ip,
+        udpPort: udpPort > 0 ? udpPort : activeUdpPort,
+      );
+    }
   }
 
   String? _resolveLockedWifiIp(String username) {
@@ -3496,11 +3548,14 @@ class WifiMeshEngine extends ChangeNotifier {
           while (true) {
             final dg = boundSock.receive();
             if (dg == null) break;
-            final msg = utf8.decode(dg.data, allowMalformed: true);
             final senderIp = dg.address.address;
             if (_localIps.contains(senderIp)) continue;
             final self = _account;
             if (self == null) continue;
+            if (voiceCallEngine.tryIngestUdpDatagram(dg.data, senderIp, dg.port)) {
+              continue;
+            }
+            final msg = utf8.decode(dg.data, allowMalformed: true);
 
             if (msg.startsWith('SOS_STOP|')) {
               final parts = msg.split('|');
@@ -3910,10 +3965,6 @@ class WifiMeshEngine extends ChangeNotifier {
           !_isValidIpv4(senderIp)) {
         return;
       }
-      final existingRoute = _router.getRoute(senderId);
-      if (existingRoute != null && existingRoute.hopCount > 1) {
-        return;
-      }
       final senderTcpPort = (map['tcpPort'] as num?)?.toInt() ?? meshTcpPort;
       final peerCtrlUdpPort = (map['udpPort'] as num?)?.toInt() ?? meshUdpPort;
       _recordPeerHeartbeat(
@@ -3933,7 +3984,8 @@ class WifiMeshEngine extends ChangeNotifier {
 
       final senderName = (map['senderName'] as String? ?? senderId).trim();
       final callId = map['callId'] as String? ?? '';
-      final udpAudioPort = map['voiceUdpPort'] as int? ?? voiceUdpPort;
+      final udpAudioPort =
+          (map['voiceUdpPort'] as num?)?.toInt() ?? activeUdpPort;
       final avatar = map['senderAvatarBase64'] as String? ?? '';
 
       if (type == 'CALL_INVITE' || type == 'CALL_VIDEO_INVITE') {
@@ -3959,8 +4011,9 @@ class WifiMeshEngine extends ChangeNotifier {
           peerDisplayName: senderName,
           peerAvatarBase64: avatar,
           peerIp: senderIp,
-          peerUdpPort: udpAudioPort,
+          peerUdpPort: udpAudioPort > 0 ? udpAudioPort : activeUdpPort,
           isVideoCall: isVideo,
+          isBleFallback: false,
         );
         notifyListeners();
       } else if (type == 'CALL_ACCEPT' || type == 'CALL_VIDEO_ACCEPT') {
@@ -3969,8 +4022,9 @@ class WifiMeshEngine extends ChangeNotifier {
         unawaited(
           voiceCallEngine.startActiveCall(
             remoteIp: senderIp,
-            remotePort: udpAudioPort,
+            remotePort: udpAudioPort > 0 ? udpAudioPort : activeUdpPort,
             isVideoCall: isVideo ? true : null,
+            isBleFallback: false,
           ),
         );
         notifyListeners();
@@ -4825,20 +4879,51 @@ class WifiMeshEngine extends ChangeNotifier {
 
     if (packet.type == MeshPacketType.voicePcm ||
         packet.type == MeshPacketType.videoFrame) {
-      if (fromLinkId.startsWith('ble:')) return;
+      if (packet.type == MeshPacketType.videoFrame &&
+          fromLinkId.startsWith('ble:')) {
+        return;
+      }
       final normSender = packet.senderId.trim().toLowerCase();
       if (!_savedFriendUsernames.contains(normSender)) return;
       try {
         final meta = _decodeMetadata(packet.metadataJson);
         final seq = (meta['seq'] as num?)?.toInt() ?? 0;
-        final bytes = base64Decode(packet.encryptedPayload);
-        voiceCallEngine.feedRelayedCallFrame(
-          callId: packet.ackForPacketId,
-          senderUsername: packet.senderId,
-          isVideoFrame: packet.type == MeshPacketType.videoFrame,
-          seq: seq,
-          payload: bytes,
-        );
+        final codec = (meta['codec'] as String?) ?? 'pcm16';
+        final rawBytes = base64Decode(packet.encryptedPayload);
+        if (packet.type == MeshPacketType.voicePcm && codec == 'ulaw8k') {
+          final pcm16 = VoiceCallEngine.decodeUlaw8kToPcm16(rawBytes);
+          const frameBytes = VoiceCallEngine.pcmFrameBytes;
+          var frameIdx = 0;
+          for (var offset = 0;
+              offset + frameBytes <= pcm16.length;
+              offset += frameBytes) {
+            voiceCallEngine.feedRelayedCallFrame(
+              callId: packet.ackForPacketId,
+              senderUsername: packet.senderId,
+              isVideoFrame: false,
+              seq: seq + frameIdx,
+              payload: Uint8List.sublistView(pcm16, offset, offset + frameBytes),
+            );
+            frameIdx++;
+          }
+          if (frameIdx == 0 && pcm16.isNotEmpty) {
+            voiceCallEngine.feedRelayedCallFrame(
+              callId: packet.ackForPacketId,
+              senderUsername: packet.senderId,
+              isVideoFrame: false,
+              seq: seq,
+              payload: pcm16,
+            );
+          }
+        } else {
+          voiceCallEngine.feedRelayedCallFrame(
+            callId: packet.ackForPacketId,
+            senderUsername: packet.senderId,
+            isVideoFrame: packet.type == MeshPacketType.videoFrame,
+            seq: seq,
+            payload: rawBytes,
+          );
+        }
       } catch (_) {}
       return;
     }
@@ -5401,12 +5486,7 @@ class WifiMeshEngine extends ChangeNotifier {
     } else if (packet.type == MeshPacketType.callOffer ||
         packet.type == MeshPacketType.videoCallOffer) {
       final isVideo = packet.type == MeshPacketType.videoCallOffer;
-      if (fromLinkId.startsWith('ble:')) {
-        _appendEvent(
-          'Ignored ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE from @${packet.senderId} (BLE calls disabled)',
-        );
-        return;
-      }
+      final isBleOrigin = fromLinkId.startsWith('ble:');
       final existing = await db.getPeer(self.username, packet.senderId);
       final normSender = packet.senderId.trim().toLowerCase();
       final isSenderFriend =
@@ -5416,11 +5496,12 @@ class WifiMeshEngine extends ChangeNotifier {
         if (isSenderFriend) normSender,
       };
       final trustedChain = isSenderFriend &&
-          MeshRouter.areAllHopsSavedFriends(
-            packet,
-            localUsername: self.username,
-            savedFriendUsernames: friendSet,
-          );
+          ((isBleOrigin && packet.hopsTraversed <= 1) ||
+              MeshRouter.areAllHopsSavedFriends(
+                packet,
+                localUsername: self.username,
+                savedFriendUsernames: friendSet,
+              ));
       if (!trustedChain) {
         _appendEvent(
           'Blocked ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE from non-friend or untrusted relay @${packet.senderId}',
@@ -5428,20 +5509,21 @@ class WifiMeshEngine extends ChangeNotifier {
         return;
       }
 
-      final candidateIp = directSocketIp ??
-          _resolveLockedWifiIp(packet.senderId) ??
-          packet.senderIp;
-      final hasDirectIp = packet.hopsTraversed <= 1 &&
-          candidateIp != null &&
-          _isValidIpv4(candidateIp);
-      final isMultiHop = packet.hopsTraversed > 1 || !hasDirectIp;
-      if (!isMultiHop && (candidateIp == null || !_isValidIpv4(candidateIp))) {
-        return;
-      }
+      final candidateIp = [
+        directSocketIp,
+        _resolveLockedWifiIp(packet.senderId),
+        packet.senderIp,
+      ].firstWhere(
+        (ip) => ip != null && _isValidIpv4(ip),
+        orElse: () => null,
+      );
+      final hasDirectIp = candidateIp != null && _isValidIpv4(candidateIp);
+      final isMultiHop = !isBleOrigin && packet.hopsTraversed > 1 && !hasDirectIp;
+      final isBleFallback = !hasDirectIp && !isMultiHop;
       if (packet.packetId.isNotEmpty) {
         final prev = _incomingCallReplyRoutes[packet.packetId];
         _incomingCallReplyRoutes[packet.packetId] = (
-          tcpLinkId: fromLinkId.isNotEmpty && !fromLinkId.startsWith('ble:')
+          tcpLinkId: fromLinkId.isNotEmpty && !isBleOrigin
               ? fromLinkId
               : prev?.tcpLinkId,
           udpIp: hasDirectIp ? candidateIp : prev?.udpIp,
@@ -5456,7 +5538,9 @@ class WifiMeshEngine extends ChangeNotifier {
       _appendEvent(
         isMultiHop
             ? 'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via Mesh Relay (${packet.hopsTraversed} hops) from @${packet.senderId}'
-            : 'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via TCP from @${packet.senderId} ($candidateIp)',
+            : hasDirectIp
+                ? 'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via ${isBleOrigin ? "BLE+Wi-Fi" : "TCP"} from @${packet.senderId} ($candidateIp)'
+                : 'Incoming ${isVideo ? "VIDEO" : "VOICE"} CALL_INVITE via BLE from @${packet.senderId}',
       );
       voiceCallEngine.setIncomingRinging(
         callId: packet.packetId,
@@ -5464,14 +5548,16 @@ class WifiMeshEngine extends ChangeNotifier {
         peerDisplayName: packet.senderName,
         peerAvatarBase64: avatar,
         peerIp: hasDirectIp ? candidateIp : null,
-        peerUdpPort: packet.voiceUdpPort > 0 ? packet.voiceUdpPort : voiceUdpPort,
+        peerUdpPort:
+            packet.voiceUdpPort > 0 ? packet.voiceUdpPort : activeUdpPort,
         isVideoCall: isVideo,
         isMultiHopRelay: isMultiHop,
         hopCount: packet.hopsTraversed,
+        isBleFallback: isBleFallback,
       );
     } else if (packet.type == MeshPacketType.callAccept ||
         packet.type == MeshPacketType.videoCallAccept) {
-      if (fromLinkId.startsWith('ble:')) return;
+      final isBleOrigin = fromLinkId.startsWith('ble:');
       final existing = await db.getPeer(self.username, packet.senderId);
       final normSender = packet.senderId.trim().toLowerCase();
       final isSenderFriend =
@@ -5481,35 +5567,41 @@ class WifiMeshEngine extends ChangeNotifier {
         if (isSenderFriend) normSender,
       };
       if (!isSenderFriend ||
-          !MeshRouter.areAllHopsSavedFriends(
-            packet,
-            localUsername: self.username,
-            savedFriendUsernames: friendSet,
-          )) {
+          (!(isBleOrigin && packet.hopsTraversed <= 1) &&
+              !MeshRouter.areAllHopsSavedFriends(
+                packet,
+                localUsername: self.username,
+                savedFriendUsernames: friendSet,
+              ))) {
         return;
       }
       final isVideo = packet.type == MeshPacketType.videoCallAccept;
-      final candidateIp = directSocketIp ??
-          _resolveLockedWifiIp(packet.senderId) ??
-          packet.senderIp;
-      final hasDirectIp = packet.hopsTraversed <= 1 &&
-          candidateIp != null &&
-          _isValidIpv4(candidateIp);
-      final isMultiHop = packet.hopsTraversed > 1 || !hasDirectIp;
-      if (!isMultiHop && (candidateIp == null || !_isValidIpv4(candidateIp))) {
-        return;
-      }
+      final candidateIp = [
+        directSocketIp,
+        _resolveLockedWifiIp(packet.senderId),
+        packet.senderIp,
+      ].firstWhere(
+        (ip) => ip != null && _isValidIpv4(ip),
+        orElse: () => null,
+      );
+      final hasDirectIp = candidateIp != null && _isValidIpv4(candidateIp);
+      final isMultiHop = !isBleOrigin && packet.hopsTraversed > 1 && !hasDirectIp;
+      final isBleFallback = !hasDirectIp && !isMultiHop;
       _appendEvent(
         isMultiHop
             ? 'CALL_ACCEPT received via Mesh Relay (${packet.hopsTraversed} hops) from @${packet.senderId}'
-            : 'CALL_ACCEPT received via TCP from @${packet.senderId} ($candidateIp)',
+            : hasDirectIp
+                ? 'CALL_ACCEPT received via ${isBleOrigin ? "BLE+Wi-Fi" : "TCP"} from @${packet.senderId} ($candidateIp)'
+                : 'CALL_ACCEPT received via BLE from @${packet.senderId}',
       );
       await voiceCallEngine.startActiveCall(
         remoteIp: hasDirectIp ? candidateIp : null,
-        remotePort: packet.voiceUdpPort > 0 ? packet.voiceUdpPort : voiceUdpPort,
+        remotePort:
+            packet.voiceUdpPort > 0 ? packet.voiceUdpPort : activeUdpPort,
         isVideoCall: isVideo ? true : null,
         isMultiHopRelay: isMultiHop,
         hopCount: packet.hopsTraversed,
+        isBleFallback: isBleFallback,
       );
     } else if (packet.type == MeshPacketType.callDecline ||
         packet.type == MeshPacketType.callEnd ||
@@ -9447,6 +9539,55 @@ class WifiMeshEngine extends ChangeNotifier {
     }
   }
 
+  Future<void> _sendBleCallAudioFrame({
+    required String targetPeerUsername,
+    required String callId,
+    required int seq,
+    required Uint8List compressedUlawBytes,
+  }) async {
+    final self = _account;
+    if (self == null ||
+        !_isRunning ||
+        compressedUlawBytes.isEmpty ||
+        _bleVoiceSendInFlight) {
+      return;
+    }
+    final normTarget = targetPeerUsername.trim().toLowerCase();
+    if (!_savedFriendUsernames.contains(normTarget)) return;
+    _bleVoiceSendInFlight = true;
+    try {
+      final pkt = MeshPacket(
+        type: MeshPacketType.voicePcm,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        receiverId: normTarget,
+        hopCount: 0,
+        maxHops: 1,
+        visitedNodes: [self.username],
+        pathTrace: [self.username.toLowerCase()],
+        encryptedPayload: base64Encode(compressedUlawBytes),
+        iv: 'raw',
+        ackForPacketId: callId,
+        senderIp: _localIp,
+        senderTcpPort: activeTcpPort,
+        senderUdpPort: activeUdpPort,
+        metadataJson: jsonEncode({'seq': seq, 'codec': 'ulaw8k'}),
+      );
+      await _bleService
+          .sendJsonFrameToPeer(
+            normTarget,
+            {'t': 'mesh_pkt', 'pkt': pkt.toJson()},
+            allowConnect: true,
+            bypassWifiCheck: true,
+          )
+          .timeout(const Duration(milliseconds: 1200), onTimeout: () => false);
+    } catch (_) {
+    } finally {
+      _bleVoiceSendInFlight = false;
+    }
+  }
+
   Future<void> _sendRoutedCallMediaFrame({
     required String targetPeerUsername,
     required String callId,
@@ -9459,9 +9600,21 @@ class WifiMeshEngine extends ChangeNotifier {
     final normTarget = targetPeerUsername.trim().toLowerCase();
     if (!_savedFriendUsernames.contains(normTarget)) return;
     final route = _router.getRoute(normTarget);
-    if (route == null ||
-        !route.isWifiTransport ||
-        route.nextHopLinkId.startsWith('ble:')) {
+    final hasWifiRoute = route != null &&
+        route.isWifiTransport &&
+        !route.nextHopLinkId.startsWith('ble:');
+    if (!hasWifiRoute) {
+      if (!isVideoFrame) {
+        final ulaw = VoiceCallEngine.encodePcm16ToUlaw8k(payload);
+        if (ulaw.isNotEmpty) {
+          await _sendBleCallAudioFrame(
+            targetPeerUsername: normTarget,
+            callId: callId,
+            seq: seq,
+            compressedUlawBytes: ulaw,
+          );
+        }
+      }
       return;
     }
     final pkt = MeshPacket(
@@ -9511,11 +9664,15 @@ class WifiMeshEngine extends ChangeNotifier {
     final peerIp = (lockedIp != null && _isValidIpv4(lockedIp))
         ? lockedIp
         : peer.effectiveWifiIp;
+    final hasValidWifiIp = peerIp != null && _isValidIpv4(peerIp);
     final route = _router.getRoute(peer.username);
-    final isDirectWifi = peer.reachability != PeerReachability.meshRelay &&
-        peer.hopCount <= 1 &&
-        peerIp != null &&
-        _isValidIpv4(peerIp);
+    final bleDeviceId = _bleService.deviceIdForUsername(normPeer) ??
+        peer.effectiveBleDeviceId ??
+        _discoveredPeers[normPeer]?.bleDeviceId;
+    final hasBleLink = bleDeviceId != null && bleDeviceId.isNotEmpty;
+
+    final isDirectWifi = hasValidWifiIp &&
+        (peer.reachability != PeerReachability.meshRelay || peer.hopCount <= 1);
 
     var trustedMultiHopWifi = false;
     var resolvedHopCount = 1;
@@ -9535,14 +9692,23 @@ class WifiMeshEngine extends ChangeNotifier {
       resolvedHopCount = route.hopCount < 1 ? 1 : route.hopCount;
     }
 
-    if (!isDirectWifi && !trustedMultiHopWifi) {
+    final hasWifiMeshLinks =
+        _router.resolveOutboundLinks(targetPeerId: peer.username).any((l) => !l.startsWith('ble:'));
+    final isReachableViaAny = isDirectWifi ||
+        trustedMultiHopWifi ||
+        hasValidWifiIp ||
+        hasWifiMeshLinks ||
+        hasBleLink ||
+        peer.reachability != PeerReachability.offline;
+    if (!isReachableViaAny) {
       _appendEvent(
-        '${isVideo ? "Video" : "Voice"} call requires a Wi-Fi link where all hops are Saved Friends (BLE disabled)',
+        '${isVideo ? "Video" : "Voice"} call unavailable: Saved Friend @$normPeer is offline on Wi-Fi & BLE',
       );
       notifyListeners();
       return;
     }
-    final isMultiHop = !isDirectWifi && trustedMultiHopWifi;
+    final isMultiHop = !hasValidWifiIp && trustedMultiHopWifi;
+    final isBleFallback = !hasValidWifiIp && !trustedMultiHopWifi;
 
     final permOk = isVideo
         ? await voiceCallEngine.ensureVideoPermissions()
@@ -9556,7 +9722,8 @@ class WifiMeshEngine extends ChangeNotifier {
     }
     await _ensurePersistentListenersAlive();
 
-    final port = await voiceCallEngine.ensureSocketBound();
+    await voiceCallEngine.ensureSocketBound();
+    final advertisedUdpPort = activeUdpPort;
     final callId = const Uuid().v4();
     final peerTcpPort = directTarget?.tcpPort ?? peer.tcpPort;
     final peerUdpPort = directTarget?.udpPort ?? peer.udpPort;
@@ -9566,13 +9733,16 @@ class WifiMeshEngine extends ChangeNotifier {
       peerUsername: peer.username,
       peerDisplayName: peer.displayName,
       peerAvatarBase64: peer.avatarBase64,
-      peerIp: isDirectWifi ? peerIp : null,
+      peerIp: hasValidWifiIp ? peerIp : null,
+      peerUdpPort: peerUdpPort > 0 ? peerUdpPort : advertisedUdpPort,
       isVideoCall: isVideo,
       isMultiHopRelay: isMultiHop,
       hopCount: resolvedHopCount,
+      isBleFallback: isBleFallback,
     );
 
-    if (isDirectWifi && _router.resolveOutboundLinks(targetPeerId: peer.username).isEmpty) {
+    if (hasValidWifiIp &&
+        _router.resolveOutboundLinks(targetPeerId: peer.username).isEmpty) {
       unawaited(_connectTcp(peerIp, peerTcpPort));
     }
 
@@ -9585,16 +9755,17 @@ class WifiMeshEngine extends ChangeNotifier {
       senderAvatarBase64: self.avatarBase64,
       receiverId: peer.username,
       hopCount: 0,
-      maxHops: isMultiHop ? _effectiveOutgoingMaxHops : 1,
+      maxHops: isMultiHop ? _effectiveOutgoingMaxHops : 2,
       visitedNodes: [self.username],
       pathTrace: [self.username.toLowerCase()],
       senderIp: _localIp,
       senderTcpPort: activeTcpPort,
       senderUdpPort: activeUdpPort,
-      voiceUdpPort: port,
+      voiceUdpPort: advertisedUdpPort,
     );
     _router.markPacketSeenLocally(offer.packetId);
     final tcpBytes = offer.toJsonBytes();
+    final bleFrame = {'t': 'mesh_pkt', 'pkt': offer.toJson()};
 
     final udpPayload = {
       'type': isVideo ? 'CALL_VIDEO_INVITE' : 'CALL_INVITE',
@@ -9603,13 +9774,15 @@ class WifiMeshEngine extends ChangeNotifier {
       'senderName': self.displayName,
       'senderAvatarBase64': self.avatarBase64,
       'receiverId': peer.username,
-      'voiceUdpPort': port,
+      'tcpPort': activeTcpPort,
+      'udpPort': activeUdpPort,
+      'voiceUdpPort': advertisedUdpPort,
     };
 
     // Emit urgent CALL BLE wakeup pulse so nearby sleeping phones wake immediately.
     _emitWakeupPulseForFlag(wakeFlagCall, durationMs: 7000);
 
-    // High-priority CALL_INVITE: retry 3 times over 1.5 seconds (0ms, 500ms, 1000ms)
+    // Simultaneous Wi-Fi UDP/TCP + BLE CALL_INVITE with 3 fast retries (0ms, 500ms, 1000ms)
     unawaited(() async {
       for (var attempt = 0; attempt < 3; attempt++) {
         final cur = voiceCallEngine.state;
@@ -9621,17 +9794,45 @@ class WifiMeshEngine extends ChangeNotifier {
             _sendFrame(link, tcpBytes);
           }
         }
-        if (isDirectWifi && _isValidIpv4(peerIp)) {
-          await Future.wait([
+        final futures = <Future<Object?>>[];
+        if (hasValidWifiIp) {
+          futures.addAll([
             _directTcpSendPacket(peerIp, peerTcpPort, tcpBytes),
             _sendUdpPacketToHost(peerIp, offer, udpPort: peerUdpPort),
             _sendUdpSignal(peerIp, udpPayload, port: peerUdpPort),
           ]);
+          if (peerUdpPort != meshUdpPort) {
+            futures.add(_sendUdpSignal(peerIp, udpPayload, port: meshUdpPort));
+          }
+        }
+        if (hasBleLink) {
+          futures.add(
+            _bleService.sendJsonFrame(
+              bleDeviceId,
+              bleFrame,
+              allowConnect: true,
+              bypassWifiCheck: true,
+            ),
+          );
+        } else {
+          futures.add(
+            _bleService.sendJsonFrameToPeer(
+              peer.username,
+              bleFrame,
+              allowConnect: true,
+              bypassWifiCheck: true,
+            ),
+          );
+        }
+        if (futures.isNotEmpty) {
+          await Future.wait(futures);
         }
         _appendEvent(
           isMultiHop
-              ? 'Sent Mesh ${isVideo ? "CALL_VIDEO_INVITE" : "CALL_INVITE"} (${attempt + 1}/3) -> @${peer.username} ($resolvedHopCount hops)'
-              : 'Sent ${isVideo ? "CALL_VIDEO_INVITE" : "CALL_INVITE"} (${attempt + 1}/3) -> @${peer.username} ($peerIp)',
+              ? 'Sent Mesh+BLE ${isVideo ? "CALL_VIDEO_INVITE" : "CALL_INVITE"} (${attempt + 1}/3) -> @${peer.username}'
+              : hasValidWifiIp
+                  ? 'Sent Wi-Fi+BLE ${isVideo ? "CALL_VIDEO_INVITE" : "CALL_INVITE"} (${attempt + 1}/3) -> @${peer.username} ($peerIp)'
+                  : 'Sent BLE ${isVideo ? "CALL_VIDEO_INVITE" : "CALL_INVITE"} (${attempt + 1}/3) -> @${peer.username}',
         );
         if (attempt < 2) {
           await Future.delayed(const Duration(milliseconds: 500));
@@ -9672,14 +9873,11 @@ class WifiMeshEngine extends ChangeNotifier {
     final peerTcpPort = directTarget?.tcpPort ?? meshTcpPort;
     final peerUdpPort = directTarget?.udpPort ?? meshUdpPort;
 
-    final port = await voiceCallEngine.ensureSocketBound();
+    await voiceCallEngine.ensureSocketBound();
+    final advertisedUdpPort = activeUdpPort;
 
     final hasValidDirectIp = peerIp != null && _isValidIpv4(peerIp);
-    if (!call.isMultiHopRelay && !hasValidDirectIp) {
-      _appendEvent('Incoming call cancelled: no Wi-Fi route');
-      await declineOrEndCall();
-      return;
-    }
+    final isBleFallback = !call.isMultiHopRelay && !hasValidDirectIp;
 
     final accept = MeshPacket(
       type: call.isVideoCall
@@ -9691,17 +9889,18 @@ class WifiMeshEngine extends ChangeNotifier {
       senderAvatarBase64: self.avatarBase64,
       receiverId: call.peerUsername,
       hopCount: 0,
-      maxHops: call.isMultiHopRelay ? _effectiveOutgoingMaxHops : 1,
+      maxHops: call.isMultiHopRelay ? _effectiveOutgoingMaxHops : 2,
       visitedNodes: [self.username],
       pathTrace: [self.username.toLowerCase()],
       ackForPacketId: call.callId,
       senderIp: _localIp,
       senderTcpPort: activeTcpPort,
       senderUdpPort: activeUdpPort,
-      voiceUdpPort: port,
+      voiceUdpPort: advertisedUdpPort,
     );
     _router.markPacketSeenLocally(accept.packetId);
     final bytes = accept.toJsonBytes();
+    final bleAcceptFrame = {'t': 'mesh_pkt', 'pkt': accept.toJson()};
 
     final udpAccept = {
       'type': call.isVideoCall ? 'CALL_VIDEO_ACCEPT' : 'CALL_ACCEPT',
@@ -9709,7 +9908,9 @@ class WifiMeshEngine extends ChangeNotifier {
       'senderId': self.username,
       'senderName': self.displayName,
       'receiverId': call.peerUsername,
-      'voiceUdpPort': port,
+      'tcpPort': activeTcpPort,
+      'udpPort': activeUdpPort,
+      'voiceUdpPort': advertisedUdpPort,
     };
 
     Future<void> dispatchAcceptReply() async {
@@ -9727,17 +9928,26 @@ class WifiMeshEngine extends ChangeNotifier {
       for (final link in tcpLinks) {
         _sendFrame(link, bytes);
       }
+      final futures = <Future<Object?>>[
+        _bleService.sendJsonFrameToPeer(
+          call.peerUsername,
+          bleAcceptFrame,
+          allowConnect: true,
+          bypassWifiCheck: true,
+        ),
+      ];
       if (!call.isMultiHopRelay && hasValidDirectIp) {
-        await Future.wait([
+        futures.addAll([
           _directTcpSendPacket(peerIp, peerTcpPort, bytes),
           _sendUdpPacketToHost(peerIp, accept, udpPort: peerUdpPort),
           _sendUdpSignal(peerIp, udpAccept, port: peerUdpPort),
         ]);
         final exactPort = replyRoute?.udpPort ?? 0;
         if (exactPort > 0 && exactPort != peerUdpPort) {
-          await _sendUdpSignal(peerIp, udpAccept, port: exactPort);
+          futures.add(_sendUdpSignal(peerIp, udpAccept, port: exactPort));
         }
       }
+      await Future.wait(futures);
     }
 
     // Send CALL_ACCEPT immediately BEFORE waiting on mic/camera initialization so caller stops ringing at once
@@ -9745,10 +9955,11 @@ class WifiMeshEngine extends ChangeNotifier {
 
     await voiceCallEngine.startActiveCall(
       remoteIp: call.isMultiHopRelay ? null : peerIp,
-      remotePort: call.peerUdpPort > 0 ? call.peerUdpPort : voiceUdpPort,
+      remotePort: call.peerUdpPort > 0 ? call.peerUdpPort : advertisedUdpPort,
       isVideoCall: call.isVideoCall,
       isMultiHopRelay: call.isMultiHopRelay,
       hopCount: call.hopCount,
+      isBleFallback: isBleFallback,
     );
 
     unawaited(() async {
@@ -9782,7 +9993,7 @@ class WifiMeshEngine extends ChangeNotifier {
         senderPublicKey: self.publicKeyBase64,
         receiverId: call.peerUsername,
         hopCount: 0,
-        maxHops: call.isMultiHopRelay ? _effectiveOutgoingMaxHops : 1,
+        maxHops: call.isMultiHopRelay ? _effectiveOutgoingMaxHops : 2,
         visitedNodes: [self.username],
         pathTrace: [self.username.toLowerCase()],
         ackForPacketId: call.callId,
@@ -9797,6 +10008,14 @@ class WifiMeshEngine extends ChangeNotifier {
           _sendFrame(link, bytes);
         }
       }
+      unawaited(
+        _bleService.sendJsonFrameToPeer(
+          call.peerUsername,
+          {'t': 'mesh_pkt', 'pkt': pkt.toJson()},
+          allowConnect: true,
+          bypassWifiCheck: true,
+        ),
+      );
       final directTarget = _resolvePeerDirectTarget(call.peerUsername);
       final peerIp =
           call.peerIp ?? directTarget?.ip ?? _resolveLockedWifiIp(call.peerUsername);
@@ -10046,7 +10265,38 @@ class WifiMeshEngine extends ChangeNotifier {
   }
 
   void updateOwnGpsFix(GpsFix? fix) {
-    if (fix != null && !fix.isHighPrecision) return;
+    if (fix == null) {
+      _latestOwnGps = null;
+      notifyListeners();
+      return;
+    }
+    if (!fix.isHighPrecision) return;
+    final prev = _latestOwnGps;
+    if (prev != null && !prev.isRelayed && !fix.isRelayed) {
+      final moved = OfflineLocationHelper.distanceMeters(
+        prev.lat,
+        prev.lng,
+        fix.lat,
+        fix.lng,
+      );
+      final improvedAccuracy =
+          fix.accuracy <= 5.0 && (prev.accuracy > 5.0 || fix.accuracy + 0.5 < prev.accuracy);
+      // Filter < 3m stationary GPS jitter unless accuracy improved significantly
+      if (moved < 3.0 && fix.speed < 0.4 && !improvedAccuracy) {
+        _latestOwnGps = GpsFix(
+          lat: prev.lat,
+          lng: prev.lng,
+          accuracy: fix.accuracy < prev.accuracy ? fix.accuracy : prev.accuracy,
+          altitude: fix.altitude,
+          speed: fix.speed,
+          satellites: fix.satellites > 0 ? fix.satellites : prev.satellites,
+          provider: fix.provider,
+          timestampMs: fix.timestampMs,
+        );
+        notifyListeners();
+        return;
+      }
+    }
     _latestOwnGps = fix;
     notifyListeners();
   }
@@ -10144,7 +10394,15 @@ class WifiMeshEngine extends ChangeNotifier {
     );
 
     if (!Platform.isAndroid) {
-      if (!_desktopAnchorLocked || _relayedPhoneGps == null) {
+      final hasActiveSos = _isSelfSosActive || _activeSosAlerts.isNotEmpty;
+      final currentAcc = _relayedPhoneGps?.accuracy ?? 999.0;
+      final isBetterPrecisionAnchor = !hasActiveSos &&
+          acc <= 5.0 &&
+          (currentAcc > 5.0 || acc + 0.5 < currentAcc);
+      if (!_desktopAnchorLocked ||
+          _relayedPhoneGps == null ||
+          isBetterPrecisionAnchor) {
+        final wasLocked = _desktopAnchorLocked && _relayedPhoneGps != null;
         _relayedPhoneGps = GpsFix(
           lat: lat,
           lng: lng,
@@ -10158,6 +10416,11 @@ class WifiMeshEngine extends ChangeNotifier {
           relayedFromPeer: sender,
         );
         _desktopAnchorLocked = true;
+        if (wasLocked) {
+          _appendEvent(
+            'Desktop GPS anchor refined to ±${acc.toStringAsFixed(1)}m from @$sender',
+          );
+        }
       }
     }
     notifyListeners();
@@ -10194,14 +10457,38 @@ class WifiMeshEngine extends ChangeNotifier {
         ? senderAvatarBase64
         : (existingPeer?.avatarBase64 ?? prevPin?.avatarBase64 ?? '');
 
+    var resolvedLat = lat;
+    var resolvedLng = lng;
+    var resolvedAcc = accuracy;
+    if (prevPin != null && isSos != true) {
+      final moved = OfflineLocationHelper.distanceMeters(
+        prevPin.lat,
+        prevPin.lng,
+        lat,
+        lng,
+      );
+      final betterFix = accuracy > 0.0 &&
+          accuracy <= 5.0 &&
+          (prevPin.accuracy <= 0.0 ||
+              prevPin.accuracy > 5.0 ||
+              accuracy + 0.5 < prevPin.accuracy);
+      if (moved < 3.0 && !betterFix) {
+        resolvedLat = prevPin.lat;
+        resolvedLng = prevPin.lng;
+        if (prevPin.accuracy > 0.0 && prevPin.accuracy < accuracy) {
+          resolvedAcc = prevPin.accuracy;
+        }
+      }
+    }
+
     _radarPeerPins[senderUsername] = RadarPeerPin(
       username: senderUsername,
       displayName: resolvedName,
       publicKeyBase64: resolvedPubKey,
       avatarBase64: resolvedAvatar,
-      lat: lat,
-      lng: lng,
-      accuracy: accuracy,
+      lat: resolvedLat,
+      lng: resolvedLng,
+      accuracy: resolvedAcc,
       altitude: altitude,
       lastSeenMs: timestampMs > 0 ? timestampMs : DateTime.now().millisecondsSinceEpoch,
       isOnline: true,

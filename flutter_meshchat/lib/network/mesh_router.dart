@@ -1065,8 +1065,13 @@ class MeshRouter {
       excludeLinkId: fromLinkId,
       visitedNodes: updatedVisited.map((e) => e.toLowerCase()).toSet(),
     );
-    if (isCallPacket(packet.type)) {
+    if (packet.type == MeshPacketType.videoFrame) {
       targets = targets.where((id) => !id.startsWith('ble:')).toList();
+    } else if (isCallPacket(packet.type)) {
+      final wifiTargets = targets.where((id) => !id.startsWith('ble:')).toList();
+      if (wifiTargets.isNotEmpty && packet.type == MeshPacketType.voicePcm) {
+        targets = wifiTargets;
+      }
     }
     if (targets.isEmpty) {
       if (isBroadcastOrGroup) {

@@ -705,7 +705,8 @@ class _TacticalRadarScreenState extends State<TacticalRadarScreen>
                             ownGps.lat, ownGps.lng) &&
                         OfflineLocationHelper.isValidCoordinate(
                             pin.lat, pin.lng)) {
-                      final dist = OfflineLocationHelper.distanceMeters(
+                      final dist =
+                          OfflineLocationHelper.stabilizedDisplayDistanceMeters(
                         ownGps.lat,
                         ownGps.lng,
                         pin.lat,
@@ -830,7 +831,7 @@ class _TacticalRadarPainter extends CustomPainter {
     bool clampToEdge = false,
   }) {
     if (centerLat == null || centerLng == null) return null;
-    final dist = OfflineLocationHelper.distanceMeters(
+    final dist = OfflineLocationHelper.stabilizedDisplayDistanceMeters(
       centerLat!,
       centerLng!,
       lat,
@@ -1104,7 +1105,7 @@ class _TacticalRadarPainter extends CustomPainter {
 
       final dist = centerLat != null && centerLng != null
           ? OfflineLocationHelper.formatDistance(
-              OfflineLocationHelper.distanceMeters(
+              OfflineLocationHelper.stabilizedDisplayDistanceMeters(
                 centerLat!,
                 centerLng!,
                 pin.lat,

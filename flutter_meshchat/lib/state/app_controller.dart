@@ -1623,9 +1623,12 @@ class AppController extends ChangeNotifier {
                     fix.lng,
                   ) >=
                   5.0;
+          final improvedAccuracy = prev != null &&
+              fix.accuracy <= 5.0 &&
+              (prev.accuracy > 5.0 || fix.accuracy + 0.5 < prev.accuracy);
           meshEngine.updateOwnGpsFix(fix);
           _recordBreadcrumbTick(candidateFix: fix);
-          if (hadNoFix || movedEnough) {
+          if (hadNoFix || movedEnough || improvedAccuracy) {
             unawaited(meshEngine.syncOwnGpsToMesh(force: true));
           }
           notifyListeners();

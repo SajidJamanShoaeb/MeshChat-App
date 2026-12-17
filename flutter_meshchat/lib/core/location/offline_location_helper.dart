@@ -53,6 +53,20 @@ class OfflineLocationHelper {
     return _earthRadiusMeters * c;
   }
 
+  /// Stabilized display distance for nearby radar pins so < 3m stationary GPS
+  /// jitter consistently reads 0m–2m between side-by-side devices.
+  static double stabilizedDisplayDistanceMeters(
+    double lat1,
+    double lng1,
+    double lat2,
+    double lng2,
+  ) {
+    final raw = distanceMeters(lat1, lng1, lat2, lng2);
+    if (raw < 1.2) return 0.0;
+    if (raw < 3.0) return raw.clamp(0.0, 2.0);
+    return raw;
+  }
+
   static String formatDistance(double meters) {
     if (meters < 1000) {
       return '${meters.round()} m';

@@ -1475,6 +1475,7 @@ class VoiceCallState {
   final bool isMultiHopRelay;
   final int hopCount;
   final bool isPausedForGsmCall;
+  final bool isBleFallback;
 
   const VoiceCallState({
     this.phase = VoiceCallPhase.idle,
@@ -1483,7 +1484,7 @@ class VoiceCallState {
     this.peerDisplayName = '',
     this.peerAvatarBase64 = '',
     this.peerIp,
-    this.peerUdpPort = 45457,
+    this.peerUdpPort = 45456,
     this.isMuted = false,
     this.isSpeakerOn = true,
     this.isVideoCall = false,
@@ -1499,6 +1500,7 @@ class VoiceCallState {
     this.isMultiHopRelay = false,
     this.hopCount = 1,
     this.isPausedForGsmCall = false,
+    this.isBleFallback = false,
   });
 
   VoiceCallState copyWith({
@@ -1524,6 +1526,7 @@ class VoiceCallState {
     bool? isMultiHopRelay,
     int? hopCount,
     bool? isPausedForGsmCall,
+    bool? isBleFallback,
   }) {
     return VoiceCallState(
       phase: phase ?? this.phase,
@@ -1549,6 +1552,7 @@ class VoiceCallState {
       isMultiHopRelay: isMultiHopRelay ?? this.isMultiHopRelay,
       hopCount: hopCount ?? this.hopCount,
       isPausedForGsmCall: isPausedForGsmCall ?? this.isPausedForGsmCall,
+      isBleFallback: isBleFallback ?? this.isBleFallback,
     );
   }
 }
