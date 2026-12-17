@@ -382,7 +382,7 @@ class ChatMessage {
     required this.timestamp,
     required this.isOutgoing,
     required this.status,
-    required this.hopCount,
+    this.hopCount = 0,
     this.viaPath = '',
     this.fileSizeBytes = 0,
     this.isDownloaded = false,

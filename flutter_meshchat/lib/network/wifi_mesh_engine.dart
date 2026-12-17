@@ -3791,6 +3791,7 @@ class WifiMeshEngine extends ChangeNotifier {
                 timestamp: pkt.timestamp,
                 isOutgoing: false,
                 status: DeliveryStatus.delivered,
+                hopCount: (item['hopCount'] as num?)?.toInt() ?? pkt.hopCount,
               ),
             );
             onMessagesUpdated?.call(pkt.senderId);
@@ -3798,10 +3799,9 @@ class WifiMeshEngine extends ChangeNotifier {
             continue;
           }
           await _processIncomingPacket(
-            self,
+            'bg_cache',
             pkt,
             directSocketIp: _isValidIpv4(senderIp) ? senderIp : null,
-            fromLinkId: 'bg_cache',
           );
         } else if (format == 'signal') {
           if ((nowMs - receivedAtMs) <= 45000) {
@@ -3827,6 +3827,7 @@ class WifiMeshEngine extends ChangeNotifier {
                     timestamp: receivedAtMs,
                     isOutgoing: false,
                     status: DeliveryStatus.delivered,
+                    hopCount: (item['hopCount'] as num?)?.toInt() ?? 0,
                   ),
                 );
                 onMessagesUpdated?.call(senderId);
@@ -4691,6 +4692,7 @@ class WifiMeshEngine extends ChangeNotifier {
     String fromLinkId,
     MeshPacket packet, {
     int linkRssiDbm = -50,
+    String? directSocketIp,
   }) async {
     final self = _account;
     if (self == null) return;
@@ -4700,7 +4702,10 @@ class WifiMeshEngine extends ChangeNotifier {
 
     final isBleOrigin = fromLinkId.startsWith('ble:');
     final bleOriginDeviceId = isBleOrigin ? fromLinkId.substring(4) : null;
-    final socketRemoteIp = _extractIpFromLinkId(fromLinkId);
+    final socketRemoteIp =
+        (directSocketIp != null && _isValidIpv4(directSocketIp))
+            ? directSocketIp
+            : _extractIpFromLinkId(fromLinkId);
     if (packet.type == MeshPacketType.peerOffline) {
       if (packet.senderId.isNotEmpty && packet.senderId != self.username) {
         await _markPeerOffline(
@@ -4722,20 +4727,29 @@ class WifiMeshEngine extends ChangeNotifier {
 
     if (packet.senderId.isNotEmpty && packet.senderId != self.username) {
       final normSender = packet.senderId.trim().toLowerCase();
+      final validSocketIp = (!isBleOrigin &&
+              packet.hopsTraversed <= 1 &&
+              socketRemoteIp != null &&
+              _isValidIpv4(socketRemoteIp))
+          ? socketRemoteIp
+          : null;
       _recordPeerHeartbeat(
         packet.senderId,
-        wifiIp: (!isBleOrigin &&
-                packet.hopsTraversed <= 1 &&
-                socketRemoteIp != null &&
-                _isValidIpv4(socketRemoteIp))
-            ? socketRemoteIp
-            : null,
+        wifiIp: validSocketIp,
         bleDeviceId: (isBleOrigin && packet.hopsTraversed <= 1)
             ? bleOriginDeviceId
             : null,
         tcpPort: packet.senderTcpPort > 0 ? packet.senderTcpPort : null,
         udpPort: packet.senderUdpPort > 0 ? packet.senderUdpPort : null,
       );
+      if (validSocketIp != null && directSocketIp != null) {
+        _lockWifiPeer(
+          packet.senderId,
+          validSocketIp,
+          port: packet.senderTcpPort > 0 ? packet.senderTcpPort : meshTcpPort,
+          udpPort: packet.senderUdpPort > 0 ? packet.senderUdpPort : meshUdpPort,
+        );
+      }
       if (_peersWithPendingOutbox.contains(normSender)) {
         unawaited(_flushPendingOutbox(onlyPeerId: normSender));
       }
