@@ -251,7 +251,7 @@ class WifiMeshEngine extends ChangeNotifier {
   int _boundTcpPort = meshTcpPort;
   int _boundUdpPort = meshUdpPort;
   bool _bleVoiceSendInFlight = false;
-  bool _pausedForVoiceCall = false;
+  bool _pauseDataMuleForVoiceCall = false;
 
   // Offline GPS Relay, Tactical Radar Pins & Emergency SOS State
   GpsFix? _latestOwnGps;
@@ -365,24 +365,22 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _handleVoiceCallActiveChanged(bool isActive) async {
     if (isActive) {
-      if (_pausedForVoiceCall) return;
-      _pausedForVoiceCall = true;
-      await _bleService.setVoiceCallActive(true);
+      if (_pauseDataMuleForVoiceCall) return;
+      _pauseDataMuleForVoiceCall = true;
       _appendEvent(
-        'Voice call active — paused BLE scan, Data-Mule sync & heavy mesh broadcasts',
+        'Voice call active — paused Data-Mule transfers (discovery & heartbeats stay active)',
       );
       notifyListeners();
       return;
     }
-    if (!_pausedForVoiceCall) return;
-    _pausedForVoiceCall = false;
-    await _bleService.setVoiceCallActive(false);
+    if (!_pauseDataMuleForVoiceCall) return;
+    _pauseDataMuleForVoiceCall = false;
     if (_isRunning && !_isLowPowerStandby) {
       unawaited(_flushPendingOutbox());
       unawaited(_flushPendingRelayQueue());
     }
     _appendEvent(
-      'Voice call ended — resumed BLE scan, Data-Mule sync & mesh broadcasts',
+      'Voice call ended — resumed Data-Mule transfers',
     );
     notifyListeners();
   }
@@ -456,7 +454,7 @@ class WifiMeshEngine extends ChangeNotifier {
     return 30;
   }
   int get adaptivePeerExpirySec =>
-      activeMeshPeerCount > 30 ? (adaptivePresenceIntervalSec * 2 + 12) : 14;
+      activeMeshPeerCount > 30 ? (adaptivePresenceIntervalSec * 2 + 12) : 30;
   int get seenPacketCacheSize => _router.seenCacheSize;
   int get seenPacketCacheCapacity => _router.seenCacheCapacity;
   bool get isWifiClusterHost =>
@@ -1149,7 +1147,6 @@ class WifiMeshEngine extends ChangeNotifier {
     _beaconTimer?.cancel();
     _beaconTickCount = 0;
     _beaconTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
-      if (_pausedForVoiceCall) return;
       _beaconTickCount++;
       await _ensurePersistentListenersAlive();
       final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1166,7 +1163,7 @@ class WifiMeshEngine extends ChangeNotifier {
     });
     _keepAliveTimer?.cancel();
     _keepAliveTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (!_isRunning || _isLowPowerStandby || _pausedForVoiceCall) return;
+      if (!_isRunning || _isLowPowerStandby) return;
       _runTwoSecondKeepAliveTick();
     });
     _heartbeatTimer?.cancel();
@@ -1192,7 +1189,6 @@ class WifiMeshEngine extends ChangeNotifier {
         (_) {
           if (!_isRunning ||
               _isLowPowerStandby ||
-              _pausedForVoiceCall ||
               _transferProgress.isNotEmpty ||
               _hotspotTaskRunning) {
             return;
@@ -1329,7 +1325,7 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
     final isNewlyInRange = _knownActiveNeighborIds.add(norm);
-    if ((isNewlyInRange || forceFlush) && !_pausedForVoiceCall) {
+    if ((isNewlyInRange || forceFlush) && !_pauseDataMuleForVoiceCall) {
       _appendEvent('Data-Mule range sync triggered for @$norm');
       unawaited(_flushPendingOutbox());
       unawaited(_flushPendingRelayQueue());
@@ -1539,7 +1535,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _runZeroScanAutoReconnectTick() async {
     final self = _account;
-    if (!_isRunning || self == null || _pausedForVoiceCall) return;
+    if (!_isRunning || self == null) return;
     await _refreshLocalIps();
     await _ensurePersistentListenersAlive();
     unawaited(_bleService.ensureScanningAlive());
@@ -8503,7 +8499,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _flushPendingOutbox({String? onlyPeerId}) async {
     final self = _account;
-    if (self == null || !_isRunning) return;
+    if (self == null || !_isRunning || _pauseDataMuleForVoiceCall) return;
     if (_isFlushingOutbox) {
       _outboxFlushQueued = true;
       return;
@@ -9684,7 +9680,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _flushPendingRelayQueue() async {
     final self = _account;
-    if (self == null || !_isRunning || _pausedForVoiceCall) return;
+    if (self == null || !_isRunning || _pauseDataMuleForVoiceCall) return;
     final queue = await db.getPendingRelayQueue(self.username);
     if (queue.isEmpty) return;
 
@@ -10534,7 +10530,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (self == null || fix == null) return;
     if (!fix.isCached && !fix.isHighPrecision) return;
     if (!OfflineLocationHelper.isValidCoordinate(fix.lat, fix.lng)) return;
-    if (!_settings.offlineGpsEnabled || _pausedForVoiceCall) return;
+    if (!_settings.offlineGpsEnabled) return;
     if (!force && !_settings.tacticalRadarEnabled && Platform.isAndroid == false) {
       return;
     }
@@ -10626,8 +10622,9 @@ class WifiMeshEngine extends ChangeNotifier {
     );
 
     if (!Platform.isAndroid) {
-      // Never reset or overwrite the Desktop anchor from cached or low-precision packets.
-      if (!isCached && acc > 0.0 && acc <= 15.0) {
+      // Never reset or overwrite the Desktop anchor from cached or weak GPS packets.
+      // Keep the last valid lock permanently until a new high-precision (< 15m) reading arrives.
+      if (!isCached && acc > 0.0 && acc < 15.0) {
         final curAnchor = _relayedPhoneGps;
         if (!_desktopAnchorLocked || curAnchor == null) {
           _relayedPhoneGps = GpsFix(
@@ -10654,7 +10651,7 @@ class WifiMeshEngine extends ChangeNotifier {
             lat,
             lng,
           );
-          // Smoothly update anchor ONLY if the phone moves > 5 meters with high precision (<= 15m).
+          // Smoothly update anchor ONLY if the phone moves > 5 meters with high precision (< 15m).
           if (movedMeters > 5.0) {
             final smoothedLat = curAnchor.lat * 0.35 + lat * 0.65;
             final smoothedLng = curAnchor.lng * 0.35 + lng * 0.65;

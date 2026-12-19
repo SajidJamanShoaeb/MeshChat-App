@@ -812,7 +812,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "writePcm" -> {
                         val bytes = call.argument<ByteArray>("pcm")
                         if (bytes != null && bytes.isNotEmpty() && playerRunning.get()) {
-                            while (playQueue.size >= 5) {
+                            while (playQueue.size >= 6) {
                                 playQueue.poll()
                             }
                             val item = PcmQueueItem(bytes, SystemClock.elapsedRealtime())
@@ -2409,8 +2409,8 @@ class MainActivity : FlutterFragmentActivity() {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        // Target ~60ms (3 x 20ms = 1920B) low-latency hardware buffer while honoring HAL minimum.
-        val bufSize = minBuf.coerceAtLeast(1920)
+        // Target ~80ms (4 x 20ms = 2560B) low-latency hardware buffer while honoring HAL minimum.
+        val bufSize = minBuf.coerceAtLeast(2560)
 
         val track = runCatching {
             AudioTrack.Builder()
@@ -2454,9 +2454,9 @@ class MainActivity : FlutterFragmentActivity() {
                     playQueue.poll(20, TimeUnit.MILLISECONDS)
                 }.getOrNull() ?: continue
 
-                // Drop frames older than 250ms and keep queue trimmed near ~60ms (<= 3 frames).
+                // Drop frames older than 250ms and keep queue trimmed near ~80ms (<= 4 frames).
                 var nowElapsed = SystemClock.elapsedRealtime()
-                while (nowElapsed - item.enqueuedElapsedMs > 250L || playQueue.size > 3) {
+                while (nowElapsed - item.enqueuedElapsedMs > 250L || playQueue.size > 4) {
                     val newer = playQueue.poll() ?: break
                     item = newer
                     nowElapsed = SystemClock.elapsedRealtime()

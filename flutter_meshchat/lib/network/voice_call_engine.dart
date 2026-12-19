@@ -25,9 +25,9 @@ class VoiceCallEngine extends ChangeNotifier {
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _videoMagic = 0x4D435632; // "MCV2"
   static const int _headerBytes = 8;
-  // 60ms target buffer (3 x 20ms PCM frames), capped at 100ms (5 frames); drop frames > 250ms old
-  static const int _jitterPrebufferFrames = 3;
-  static const int _maxJitterFrames = 5;
+  // 80ms target buffer (4 x 20ms PCM frames), capped at 120ms (6 frames); drop frames > 250ms old
+  static const int _jitterPrebufferFrames = 4;
+  static const int _maxJitterFrames = 6;
   static const int _maxFrameAgeMs = 250;
 
   VoiceCallState _state = const VoiceCallState();
@@ -550,7 +550,7 @@ class VoiceCallEngine extends ChangeNotifier {
         }
         return;
       }
-      // Trim excess buffered backlog down toward 60ms (3 x 20ms frames) so lag never builds up.
+      // Trim excess buffered backlog down toward 80ms (4 x 20ms frames) so lag never builds up.
       while (_voiceJitterBuffer.length > _jitterPrebufferFrames + 1) {
         final oldestSeq = _voiceJitterBuffer.firstKey()!;
         _voiceJitterBuffer.remove(oldestSeq);
@@ -815,8 +815,11 @@ class VoiceCallEngine extends ChangeNotifier {
         final seqNum = _seq++;
 
         final targetIp = _state.peerIp;
-        // Strict pure UDP transport for all live voice audio frames (no TCP/BLE audio fallback).
+        // Strict pure UDP transport on port 45456 (or peer-advertised UDP port) — no TCP/BLE audio fallback.
         if (targetIp != null && targetIp.isNotEmpty) {
+          final targetPort = _state.peerUdpPort > 0
+              ? _state.peerUdpPort
+              : defaultVoiceUdpPort;
           final frame = Uint8List(_headerBytes + payload.length);
           final bd = ByteData.sublistView(frame, 0, _headerBytes);
           bd.setInt32(0, _voiceMagic, Endian.big);
@@ -824,13 +827,13 @@ class VoiceCallEngine extends ChangeNotifier {
           frame.setRange(_headerBytes, frame.length, payload);
           try {
             final sentViaMeshUdp =
-                onSendUdpDatagram?.call(frame, targetIp, _state.peerUdpPort) ??
+                onSendUdpDatagram?.call(frame, targetIp, targetPort) ??
                     false;
             if (!sentViaMeshUdp) {
               _udpSocket?.send(
                 frame,
                 InternetAddress(targetIp),
-                _state.peerUdpPort,
+                targetPort,
               );
             }
             _state = _state.copyWith(
