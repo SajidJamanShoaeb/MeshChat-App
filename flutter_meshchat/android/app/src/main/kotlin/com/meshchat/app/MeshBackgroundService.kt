@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.KeyguardManager
 import android.app.Service
 import android.bluetooth.BluetoothManager
 import android.content.Context
@@ -1257,6 +1258,34 @@ class MeshBackgroundService : Service() {
             )
         }
 
+        private fun buildIncomingCallPendingIntent(
+            context: Context,
+            conversationKey: String,
+            callerName: String,
+            callId: String,
+            isVideo: Boolean,
+            autoAnswer: Boolean,
+            requestCode: Int,
+        ): PendingIntent {
+            val callIntent = Intent(context, IncomingCallActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                putExtra(EXTRA_LAUNCH_CONVERSATION, conversationKey)
+                putExtra(IncomingCallActivity.EXTRA_CALLER_NAME, callerName)
+                putExtra(EXTRA_CALL_ID, callId)
+                putExtra(IncomingCallActivity.EXTRA_IS_VIDEO, isVideo)
+                putExtra(IncomingCallActivity.EXTRA_AUTO_ANSWER, autoAnswer)
+            }
+            return PendingIntent.getActivity(
+                context,
+                requestCode,
+                callIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
         @SuppressLint("MissingPermission")
         fun showIncomingCallNotification(
             context: Context,
@@ -1283,21 +1312,50 @@ class MeshBackgroundService : Service() {
                 "Incoming Offline Mesh Voice Call$hopsText"
             }
 
+            val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val isLocked = km?.isKeyguardLocked == true
             val baseCode = ("call_${convKey}_$callId".hashCode() and 0x3FFF) + 2000
-            val openPending = buildLaunchPendingIntent(
+            // Always route fullScreenIntent to the isolated IncomingCallActivity so waking a locked phone
+            // NEVER exposes MainActivity, chats, or settings.
+            val isolatedOpenPending = buildIncomingCallPendingIntent(
                 context = appCtx,
                 conversationKey = convKey,
-                actionType = "call",
+                callerName = callerLabel,
                 callId = callId,
+                isVideo = isVideo,
+                autoAnswer = false,
                 requestCode = baseCode,
             )
-            val answerPending = buildLaunchPendingIntent(
-                context = appCtx,
-                conversationKey = convKey,
-                actionType = ACTION_ANSWER_CALL,
-                callId = callId,
-                requestCode = baseCode + 1,
-            )
+            val contentPending = if (isLocked) {
+                isolatedOpenPending
+            } else {
+                buildLaunchPendingIntent(
+                    context = appCtx,
+                    conversationKey = convKey,
+                    actionType = "call",
+                    callId = callId,
+                    requestCode = baseCode + 3,
+                )
+            }
+            val answerPending = if (isLocked) {
+                buildIncomingCallPendingIntent(
+                    context = appCtx,
+                    conversationKey = convKey,
+                    callerName = callerLabel,
+                    callId = callId,
+                    isVideo = isVideo,
+                    autoAnswer = true,
+                    requestCode = baseCode + 1,
+                )
+            } else {
+                buildLaunchPendingIntent(
+                    context = appCtx,
+                    conversationKey = convKey,
+                    actionType = ACTION_ANSWER_CALL,
+                    callId = callId,
+                    requestCode = baseCode + 1,
+                )
+            }
             val declineIntent = Intent(appCtx, MeshCallActionReceiver::class.java).apply {
                 action = MeshCallActionReceiver.ACTION_DECLINE_CALL
                 putExtra(EXTRA_LAUNCH_CONVERSATION, convKey)
@@ -1334,8 +1392,8 @@ class MeshBackgroundService : Service() {
                 .setOngoing(true)
                 .setAutoCancel(true)
                 .setTimeoutAfter(CALL_INVITE_EXPIRY_MS)
-                .setFullScreenIntent(openPending, true)
-                .setContentIntent(openPending)
+                .setFullScreenIntent(isolatedOpenPending, true)
+                .setContentIntent(contentPending)
             if (silent) {
                 builder.setSilent(true)
             } else {
@@ -1356,6 +1414,7 @@ class MeshBackgroundService : Service() {
             context: Context,
             senderId: String? = null,
             callId: String? = null,
+            closeLockScreenUi: Boolean = true,
         ) {
             val appCtx = context.applicationContext
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -1381,6 +1440,9 @@ class MeshBackgroundService : Service() {
                 activeCallPeerId = null
                 activeCallId = null
             }
+            if (closeLockScreenUi) {
+                IncomingCallActivity.finishIfActive(callId)
+            }
         }
 
         fun handleDeclineFromNotification(
@@ -1391,7 +1453,7 @@ class MeshBackgroundService : Service() {
         ) {
             val appCtx = context.applicationContext
             val pending = transientIncomingCall
-            cancelIncomingCallNotification(appCtx, senderId, callId)
+            cancelIncomingCallNotification(appCtx, senderId, callId, closeLockScreenUi = true)
             MainActivity.stopActiveRinging()
             if (pending != null && pending.senderIp.isNotEmpty()) {
                 val selfUser = MeshBgPacketStore.readActiveUsername(appCtx)

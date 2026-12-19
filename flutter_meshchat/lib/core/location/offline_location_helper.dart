@@ -194,3 +194,145 @@ class OfflineLocationHelper {
     return '${hrs}h ago';
   }
 }
+
+class GpsSample {
+  final double lat;
+  final double lng;
+  final double accuracy;
+  final double speed;
+  final int timestampMs;
+
+  const GpsSample({
+    required this.lat,
+    required this.lng,
+    required this.accuracy,
+    required this.speed,
+    required this.timestampMs,
+  });
+}
+
+class SmoothedGpsResult {
+  final double lat;
+  final double lng;
+  final double accuracy;
+  final bool isCached;
+
+  const SmoothedGpsResult({
+    required this.lat,
+    required this.lng,
+    required this.accuracy,
+    required this.isCached,
+  });
+}
+
+/// Strict GPS validation and 3-point weighted moving average smoother.
+/// Rejects (0,0), accuracy > 15m, and unrealistic speeds (> 40 m/s).
+class GpsSmoothingFilter {
+  static const double maxAccuracyMeters = 15.0;
+  static const double maxSpeedMps = 40.0;
+
+  final List<GpsSample> _window = [];
+  SmoothedGpsResult? _lastValid;
+
+  SmoothedGpsResult? get lastValid => _lastValid;
+
+  void reset() {
+    _window.clear();
+    _lastValid = null;
+  }
+
+  /// Validates and smooths a raw sample. When accuracy degrades (> 15m) or speed
+  /// spikes (> 40 m/s), returns the last known valid coordinate with `isCached = true`.
+  SmoothedGpsResult? ingest({
+    required double lat,
+    required double lng,
+    required double accuracy,
+    required double speed,
+    required int timestampMs,
+    bool incomingCached = false,
+  }) {
+    final validCoord = OfflineLocationHelper.isValidCoordinate(lat, lng);
+    if (!validCoord) {
+      return _cachedFallback();
+    }
+    if (incomingCached ||
+        accuracy.isNaN ||
+        accuracy.isInfinite ||
+        accuracy <= 0.0 ||
+        accuracy > maxAccuracyMeters) {
+      return _cachedFallback();
+    }
+    if (speed.isFinite && speed.abs() > maxSpeedMps) {
+      return _cachedFallback();
+    }
+
+    if (_window.isNotEmpty) {
+      final prev = _window.last;
+      final dtMs = timestampMs - prev.timestampMs;
+      if (dtMs >= 250 && dtMs <= 120000) {
+        final dist = OfflineLocationHelper.distanceMeters(
+          prev.lat,
+          prev.lng,
+          lat,
+          lng,
+        );
+        final computedSpeed = dist / (dtMs / 1000.0);
+        if (computedSpeed > maxSpeedMps) {
+          return _cachedFallback();
+        }
+      }
+    }
+
+    _window.add(
+      GpsSample(
+        lat: lat,
+        lng: lng,
+        accuracy: accuracy,
+        speed: speed.isFinite ? speed : 0.0,
+        timestampMs: timestampMs,
+      ),
+    );
+    if (_window.length > 3) {
+      _window.removeAt(0);
+    }
+
+    double sumLat = 0.0;
+    double sumLng = 0.0;
+    double sumAcc = 0.0;
+    final List<double> weights;
+    if (_window.length == 1) {
+      weights = const [1.0];
+    } else if (_window.length == 2) {
+      weights = const [0.35, 0.65];
+    } else {
+      weights = const [0.2, 0.3, 0.5];
+    }
+
+    for (var i = 0; i < _window.length; i++) {
+      final w = weights[i];
+      sumLat += _window[i].lat * w;
+      sumLng += _window[i].lng * w;
+      sumAcc += _window[i].accuracy * w;
+    }
+
+    final smoothed = SmoothedGpsResult(
+      lat: sumLat,
+      lng: sumLng,
+      accuracy: sumAcc,
+      isCached: false,
+    );
+    _lastValid = smoothed;
+    return smoothed;
+  }
+
+  SmoothedGpsResult? _cachedFallback() {
+    final prev = _lastValid;
+    if (prev == null) return null;
+    return SmoothedGpsResult(
+      lat: prev.lat,
+      lng: prev.lng,
+      accuracy: prev.accuracy,
+      isCached: true,
+    );
+  }
+}

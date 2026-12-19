@@ -342,11 +342,28 @@ class AppController extends ChangeNotifier {
         });
         _callActionSub ??= PlatformBridge.callActionStream().listen((ev) {
           final act = (ev['action'] as String? ?? '').trim();
+          final phase = voiceCallEngine.state.phase;
           if (act == 'decline') {
             _pendingAutoAcceptPeer = null;
             _pendingAutoAcceptCallId = null;
-            if (voiceCallEngine.state.phase == VoiceCallPhase.incomingRinging) {
+            if (phase == VoiceCallPhase.incomingRinging) {
               unawaited(meshEngine.declineOrEndCall());
+            }
+          } else if (act == 'accept') {
+            if (phase == VoiceCallPhase.incomingRinging) {
+              unawaited(meshEngine.acceptIncomingCall());
+            }
+          } else if (act == 'end') {
+            if (phase != VoiceCallPhase.idle) {
+              unawaited(meshEngine.declineOrEndCall());
+            }
+          } else if (act == 'toggleMute') {
+            if (phase != VoiceCallPhase.idle) {
+              voiceCallEngine.toggleMute();
+            }
+          } else if (act == 'toggleSpeaker') {
+            if (phase != VoiceCallPhase.idle) {
+              unawaited(voiceCallEngine.toggleSpeaker());
             }
           }
         });
@@ -519,6 +536,22 @@ class AppController extends ChangeNotifier {
       );
       _lastObservedCallPeer = '';
       _lastObservedCallId = '';
+    }
+    if (Platform.isAndroid &&
+        (st.phase != VoiceCallPhase.idle ||
+            _lastObservedCallPhase != VoiceCallPhase.idle)) {
+      unawaited(
+        PlatformBridge.syncIncomingCallUi(
+          phase: st.phase.name,
+          callerName: st.peerDisplayName.isNotEmpty
+              ? st.peerDisplayName
+              : st.peerUsername,
+          callId: st.callId,
+          isMuted: st.isMuted,
+          isSpeakerOn: st.isSpeakerOn,
+          durationSeconds: st.durationSeconds,
+        ),
+      );
     }
     _lastObservedCallPhase = st.phase;
     notifyListeners();
@@ -1821,8 +1854,17 @@ class AppController extends ChangeNotifier {
     if (Platform.isAndroid) {
       if (_gpsSub == null) {
         _gpsSub = PlatformBridge.gpsLocationStream().listen((fix) {
-          if (!fix.isHighPrecision) return;
           final prev = meshEngine.latestOwnGps;
+          if (fix.isCached) {
+            final cacheStateChanged = prev != null && !prev.isCached;
+            meshEngine.updateOwnGpsFix(fix);
+            if (cacheStateChanged) {
+              unawaited(meshEngine.syncOwnGpsToMesh(force: true));
+            }
+            notifyListeners();
+            return;
+          }
+          if (!fix.isHighPrecision) return;
           final hadNoFix = prev == null;
           final movedEnough = prev != null &&
               OfflineLocationHelper.distanceMeters(
@@ -1835,9 +1877,10 @@ class AppController extends ChangeNotifier {
           final improvedAccuracy = prev != null &&
               fix.accuracy <= 5.0 &&
               (prev.accuracy > 5.0 || fix.accuracy + 0.5 < prev.accuracy);
+          final recoveredFromCache = prev != null && prev.isCached;
           meshEngine.updateOwnGpsFix(fix);
-          _recordBreadcrumbTick(candidateFix: fix);
-          if (hadNoFix || movedEnough || improvedAccuracy) {
+          _recordBreadcrumbTick(candidateFix: meshEngine.latestOwnGps ?? fix);
+          if (hadNoFix || movedEnough || improvedAccuracy || recoveredFromCache) {
             unawaited(meshEngine.syncOwnGpsToMesh(force: true));
           }
           notifyListeners();

@@ -150,13 +150,19 @@ class MainActivity : FlutterFragmentActivity() {
         }
 
         fun notifyCallDeclinedFromNotification(senderId: String, callId: String) {
+            notifyCallActionFromLockScreen(action = "decline", senderId = senderId, callId = callId)
+        }
+
+        fun notifyCallActionFromLockScreen(action: String, senderId: String, callId: String) {
             val act = activeActivityRef?.get() ?: return
             act.mainHandler.post {
-                act.stopRingAndDialTones()
+                if (action == "decline" || action == "end" || action == "accept") {
+                    act.stopRingAndDialTones()
+                }
                 act.eventSink?.success(
                     mapOf(
                         "event" to "callAction",
-                        "action" to "decline",
+                        "action" to action,
                         "senderId" to senderId,
                         "callId" to callId
                     )
@@ -232,6 +238,7 @@ class MainActivity : FlutterFragmentActivity() {
     @Volatile private var gnssUsedCount: Int = 0
     @Volatile private var gnssVisibleCount: Int = 0
     @Volatile private var lastCachedGpsLocation: Location? = null
+    @Volatile private var lastCachedGpsEmitMs: Long = 0L
     private val gpsPollingActive = AtomicBoolean(false)
     private var screenReceiverRegistered = false
     private var gsmCallMonitorRegistered = false
@@ -712,6 +719,23 @@ class MainActivity : FlutterFragmentActivity() {
                         )
                         result.success(true)
                     }
+                    "syncIncomingCallUi" -> {
+                        val phase = call.argument<String>("phase").orEmpty()
+                        val callerName = call.argument<String>("callerName")
+                        val callId = call.argument<String>("callId")
+                        val isMuted = call.argument<Boolean>("isMuted") ?: false
+                        val isSpeakerOn = call.argument<Boolean>("isSpeakerOn") ?: false
+                        val durationSeconds = call.argument<Int>("durationSeconds") ?: 0
+                        IncomingCallActivity.syncCallState(
+                            phase = phase,
+                            callerName = callerName,
+                            callId = callId,
+                            isMuted = isMuted,
+                            isSpeakerOn = isSpeakerOn,
+                            durationSeconds = durationSeconds,
+                        )
+                        result.success(true)
+                    }
                     "isIgnoringBatteryOptimizations" -> {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                         result.success(pm.isIgnoringBatteryOptimizations(packageName))
@@ -788,7 +812,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "writePcm" -> {
                         val bytes = call.argument<ByteArray>("pcm")
                         if (bytes != null && bytes.isNotEmpty() && playerRunning.get()) {
-                            while (playQueue.size >= 4) {
+                            while (playQueue.size >= 5) {
                                 playQueue.poll()
                             }
                             val item = PcmQueueItem(bytes, SystemClock.elapsedRealtime())
@@ -896,7 +920,7 @@ class MainActivity : FlutterFragmentActivity() {
         // Switch HAL to MODE_IN_COMMUNICATION BEFORE creating AudioRecord so hardware AEC/NS engage cleanly.
         configureAudioRoute(speakerRoutingEnabled)
 
-        val frameBytes = 1280 // 40ms @ 16kHz 16-bit mono (25 pkt/s)
+        val frameBytes = 640 // 20ms @ 16kHz 16-bit mono (50 pkt/s)
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -2385,8 +2409,8 @@ class MainActivity : FlutterFragmentActivity() {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        // Target ~80ms (2 x 40ms = 2560B) low-latency hardware buffer while honoring HAL minimum.
-        val bufSize = minBuf.coerceAtLeast(2560)
+        // Target ~60ms (3 x 20ms = 1920B) low-latency hardware buffer while honoring HAL minimum.
+        val bufSize = minBuf.coerceAtLeast(1920)
 
         val track = runCatching {
             AudioTrack.Builder()
@@ -2427,12 +2451,12 @@ class MainActivity : FlutterFragmentActivity() {
             }
             while (playerRunning.get()) {
                 var item = runCatching {
-                    playQueue.poll(40, TimeUnit.MILLISECONDS)
+                    playQueue.poll(20, TimeUnit.MILLISECONDS)
                 }.getOrNull() ?: continue
 
-                // Drop frames older than 250ms and keep queue trimmed near ~80ms (<= 2 frames).
+                // Drop frames older than 250ms and keep queue trimmed near ~60ms (<= 3 frames).
                 var nowElapsed = SystemClock.elapsedRealtime()
-                while (nowElapsed - item.enqueuedElapsedMs > 250L || playQueue.size > 2) {
+                while (nowElapsed - item.enqueuedElapsedMs > 250L || playQueue.size > 3) {
                     val newer = playQueue.poll() ?: break
                     item = newer
                     nowElapsed = SystemClock.elapsedRealtime()
@@ -2904,7 +2928,21 @@ class MainActivity : FlutterFragmentActivity() {
         if (!isValidGpsLocation(loc) || loc == null) return false
         if (!loc.hasAccuracy()) return false
         val acc = loc.accuracy
-        return acc.isFinite() && acc > 0f && acc <= 15f
+        if (!acc.isFinite() || acc <= 0f || acc > 15f) return false
+        if (loc.hasSpeed()) {
+            val spd = loc.speed
+            if (!spd.isFinite() || spd > 40f) return false
+        }
+        val prev = lastCachedGpsLocation
+        if (prev != null && isValidGpsLocation(prev)) {
+            val dtMs = loc.time - prev.time
+            if (dtMs in 250L..120_000L) {
+                val distMeters = prev.distanceTo(loc)
+                val computedSpeed = distMeters / (dtMs / 1000.0)
+                if (computedSpeed > 40.0) return false
+            }
+        }
+        return true
     }
 
     @SuppressLint("MissingPermission")
@@ -2978,18 +3016,21 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun locationToMap(loc: Location): Map<String, Any> {
-        lastCachedGpsLocation = loc
+    private fun locationToMap(loc: Location, isCached: Boolean = false): Map<String, Any> {
+        if (!isCached) {
+            lastCachedGpsLocation = loc
+        }
         return mapOf(
             "lat" to loc.latitude,
             "lng" to loc.longitude,
             "accuracy" to loc.accuracy.toDouble(),
             "altitude" to if (loc.hasAltitude()) loc.altitude else 0.0,
-            "speed" to if (loc.hasSpeed()) loc.speed.toDouble() else 0.0,
+            "speed" to if (loc.hasSpeed() && loc.speed.isFinite()) loc.speed.toDouble() else 0.0,
             "satellites" to gnssUsedCount,
             "visibleSatellites" to gnssVisibleCount,
             "provider" to (loc.provider ?: "gps"),
-            "timestampMs" to loc.time
+            "timestampMs" to loc.time,
+            "cached" to isCached
         )
     }
 
@@ -3028,8 +3069,19 @@ class MainActivity : FlutterFragmentActivity() {
 
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                if (!isHighPrecisionGpsLocation(location)) return
-                val payload = locationToMap(location)
+                if (!isHighPrecisionGpsLocation(location)) {
+                    val prev = lastCachedGpsLocation
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (prev != null && isValidGpsLocation(prev) && nowMs - lastCachedGpsEmitMs >= 3000L) {
+                        lastCachedGpsEmitMs = nowMs
+                        val cachedPayload = locationToMap(prev, isCached = true)
+                        mainHandler.post {
+                            gpsEventSink?.success(cachedPayload)
+                        }
+                    }
+                    return
+                }
+                val payload = locationToMap(location, isCached = false)
                 mainHandler.post {
                     gpsEventSink?.success(payload)
                 }

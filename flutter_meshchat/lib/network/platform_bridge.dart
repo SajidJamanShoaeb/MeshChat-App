@@ -451,6 +451,25 @@ class PlatformBridge {
     });
   }
 
+  static Future<void> syncIncomingCallUi({
+    required String phase,
+    String? callerName,
+    String? callId,
+    required bool isMuted,
+    required bool isSpeakerOn,
+    required int durationSeconds,
+  }) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_serviceChannel, 'syncIncomingCallUi', {
+      'phase': phase,
+      if (callerName != null) 'callerName': callerName,
+      if (callId != null) 'callId': callId,
+      'isMuted': isMuted,
+      'isSpeakerOn': isSpeakerOn,
+      'durationSeconds': durationSeconds,
+    });
+  }
+
   static Future<bool> isIgnoringBatteryOptimizations() async {
     if (!Platform.isAndroid) return true;
     try {

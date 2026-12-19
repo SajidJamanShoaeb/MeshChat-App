@@ -21,13 +21,13 @@ class VoiceCallEngine extends ChangeNotifier {
   static const int legacyVoiceUdpPort = 45457;
   static const List<int> voiceUdpFallbackPorts = [45457, 45462, 45463, 0];
   static const int sampleRate = 16000;
-  static const int pcmFrameBytes = 1280; // 40ms @ 16kHz 16-bit mono (25 pkt/s)
+  static const int pcmFrameBytes = 640; // 20ms @ 16kHz 16-bit mono (50 pkt/s)
   static const int _voiceMagic = 0x4D435631; // "MCV1"
   static const int _videoMagic = 0x4D435632; // "MCV2"
   static const int _headerBytes = 8;
-  // 80ms target buffer (2 x 40ms PCM frames), capped at 160ms; drop frames > 250ms old
-  static const int _jitterPrebufferFrames = 2;
-  static const int _maxJitterFrames = 4;
+  // 60ms target buffer (3 x 20ms PCM frames), capped at 100ms (5 frames); drop frames > 250ms old
+  static const int _jitterPrebufferFrames = 3;
+  static const int _maxJitterFrames = 5;
   static const int _maxFrameAgeMs = 250;
 
   VoiceCallState _state = const VoiceCallState();
@@ -54,6 +54,8 @@ class VoiceCallEngine extends ChangeNotifier {
     int seq,
     Uint8List compressedUlawBytes,
   )? onSendBleAudioFrame;
+
+  void Function(bool isActive)? onCallActiveChanged;
 
   RawDatagramSocket? _udpSocket;
   StreamSubscription<RawSocketEvent>? _udpSub;
@@ -365,12 +367,13 @@ class VoiceCallEngine extends ChangeNotifier {
       packetsReceived: 0,
       videoFramesSent: 0,
       videoFramesReceived: 0,
-      statusNote: resolvedMultiHop
-          ? 'Connected (Mesh Relay • ${resolvedHops < 2 ? 2 : resolvedHops} Hops)'
-          : hasWifiIp
-              ? 'Connected (Wi-Fi UDP • $resolvedIp:$resolvedPort)'
-              : 'Connected (BLE Audio Fallback)',
+      statusNote: hasWifiIp
+          ? 'Connected (Pure UDP • $resolvedIp:$resolvedPort)'
+          : resolvedMultiHop
+              ? 'Waiting for direct UDP audio route...'
+              : 'Waiting for Wi-Fi UDP audio path...',
     );
+    onCallActiveChanged?.call(true);
     notifyListeners();
 
     await _stopAllTones();
@@ -518,7 +521,7 @@ class VoiceCallEngine extends ChangeNotifier {
 
   void _startJitterPlayoutLoop() {
     _jitterPlayoutTimer?.cancel();
-    _jitterPlayoutTimer = Timer.periodic(const Duration(milliseconds: 40), (_) {
+    _jitterPlayoutTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
       if (_state.phase != VoiceCallPhase.active) {
         _jitterPlayoutTimer?.cancel();
         _jitterPlayoutTimer = null;
@@ -540,14 +543,14 @@ class VoiceCallEngine extends ChangeNotifier {
       }
       if (_voiceJitterBuffer.isEmpty) {
         _idlePlayoutTicks++;
-        if (_idlePlayoutTicks >= 6) {
+        if (_idlePlayoutTicks >= 10) {
           _jitterPrebuffered = false;
           _nextExpectedVoiceSeq = null;
           _missingSeqWaitTicks = 0;
         }
         return;
       }
-      // Trim excess buffered backlog down toward 80ms (2 frames) so lag never builds up.
+      // Trim excess buffered backlog down toward 60ms (3 x 20ms frames) so lag never builds up.
       while (_voiceJitterBuffer.length > _jitterPrebufferFrames + 1) {
         final oldestSeq = _voiceJitterBuffer.firstKey()!;
         _voiceJitterBuffer.remove(oldestSeq);
@@ -565,7 +568,7 @@ class VoiceCallEngine extends ChangeNotifier {
           unawaited(PlatformBridge.writeAudioPcm(frame.pcm));
         }
       } else if (firstSeq - expected <= 1 && _missingSeqWaitTicks == 0) {
-        // Wait at most 1 tick (40ms) for an out-of-order UDP packet
+        // Wait at most 1 tick (20ms) for an out-of-order UDP packet
         _missingSeqWaitTicks = 1;
       } else {
         final frame = _voiceJitterBuffer.remove(firstSeq)!;
@@ -643,6 +646,7 @@ class VoiceCallEngine extends ChangeNotifier {
     await PlatformBridge.stopAudioPlayer();
 
     _state = VoiceCallState(statusNote: reason);
+    onCallActiveChanged?.call(false);
     notifyListeners();
   }
 
@@ -810,22 +814,8 @@ class VoiceCallEngine extends ChangeNotifier {
             _state.isMuted ? Uint8List(pcmFrameBytes) : chunk;
         final seqNum = _seq++;
 
-        if (_state.isMultiHopRelay &&
-            onSendRoutedMediaFrame != null &&
-            _state.peerUsername.isNotEmpty) {
-          onSendRoutedMediaFrame!.call(
-            _state.peerUsername,
-            _state.callId,
-            false,
-            seqNum,
-            payload,
-          );
-          _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
-          _dirtyCounters = true;
-          continue;
-        }
-
         final targetIp = _state.peerIp;
+        // Strict pure UDP transport for all live voice audio frames (no TCP/BLE audio fallback).
         if (targetIp != null && targetIp.isNotEmpty) {
           final frame = Uint8List(_headerBytes + payload.length);
           final bd = ByteData.sublistView(frame, 0, _headerBytes);
@@ -843,31 +833,12 @@ class VoiceCallEngine extends ChangeNotifier {
                 _state.peerUdpPort,
               );
             }
-            _state = _state.copyWith(packetsSent: _state.packetsSent + 1);
-            _dirtyCounters = true;
-          } catch (_) {}
-        } else if (onSendBleAudioFrame != null &&
-            _state.peerUsername.isNotEmpty) {
-          // Automatic compressed 8kHz mu-law BLE fallback when Wi-Fi IP is unavailable
-          if (_bleAudioBatchBuf.length == 0) {
-            _bleBatchStartSeq = seqNum;
-          }
-          _bleAudioBatchBuf.add(payload);
-          if (_bleAudioBatchBuf.length >= pcmFrameBytes * 2) {
-            final raw80ms = _bleAudioBatchBuf.takeBytes();
-            final compressed = encodePcm16ToUlaw8k(raw80ms);
-            onSendBleAudioFrame!.call(
-              _state.peerUsername,
-              _state.callId,
-              _bleBatchStartSeq,
-              compressed,
-            );
             _state = _state.copyWith(
               packetsSent: _state.packetsSent + 1,
-              isBleFallback: true,
+              isBleFallback: false,
             );
             _dirtyCounters = true;
-          }
+          } catch (_) {}
         }
       }
     });

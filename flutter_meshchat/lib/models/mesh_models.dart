@@ -1690,6 +1690,7 @@ class GpsFix {
   final int timestampMs;
   final bool isRelayed;
   final String? relayedFromPeer;
+  final bool isCached;
 
   const GpsFix({
     required this.lat,
@@ -1703,9 +1704,18 @@ class GpsFix {
     required this.timestampMs,
     this.isRelayed = false,
     this.relayedFromPeer,
+    this.isCached = false,
   });
 
-  bool get isHighPrecision => accuracy > 0 && accuracy <= 15.0;
+  bool get isHighPrecision =>
+      accuracy > 0 &&
+      accuracy <= 15.0 &&
+      !lat.isNaN &&
+      !lng.isNaN &&
+      lat.isFinite &&
+      lng.isFinite &&
+      (lat.abs() >= 0.0001 || lng.abs() >= 0.0001) &&
+      (speed.isNaN || speed.isInfinite || speed.abs() <= 40.0);
 
   Map<String, double> toSimpleMap() => {
         'lat': lat,
@@ -1727,6 +1737,7 @@ class GpsFix {
     int? timestampMs,
     bool? isRelayed,
     String? relayedFromPeer,
+    bool? isCached,
   }) {
     return GpsFix(
       lat: lat ?? this.lat,
@@ -1740,6 +1751,7 @@ class GpsFix {
       timestampMs: timestampMs ?? this.timestampMs,
       isRelayed: isRelayed ?? this.isRelayed,
       relayedFromPeer: relayedFromPeer ?? this.relayedFromPeer,
+      isCached: isCached ?? this.isCached,
     );
   }
 
@@ -1754,6 +1766,7 @@ class GpsFix {
         'provider': provider,
         'timestampMs': timestampMs,
         'isRelayed': isRelayed,
+        'cached': isCached,
         if (relayedFromPeer != null) 'relayedFromPeer': relayedFromPeer,
       };
 
@@ -1786,6 +1799,7 @@ class GpsFix {
           DateTime.now().millisecondsSinceEpoch,
       isRelayed: (map['isRelayed'] as bool?) ?? false,
       relayedFromPeer: map['relayedFromPeer'] as String?,
+      isCached: (map['cached'] as bool?) ?? (map['isCached'] as bool?) ?? false,
     );
   }
 }

@@ -251,11 +251,13 @@ class WifiMeshEngine extends ChangeNotifier {
   int _boundTcpPort = meshTcpPort;
   int _boundUdpPort = meshUdpPort;
   bool _bleVoiceSendInFlight = false;
+  bool _pausedForVoiceCall = false;
 
   // Offline GPS Relay, Tactical Radar Pins & Emergency SOS State
   GpsFix? _latestOwnGps;
   GpsFix? _relayedPhoneGps;
   bool _desktopAnchorLocked = false;
+  final GpsSmoothingFilter _ownGpsFilter = GpsSmoothingFilter();
   final Map<String, RadarPeerPin> _radarPeerPins = {};
   final Map<String, SosAlertInfo> _activeSosAlerts = {};
   Timer? _gpsSyncTimer;
@@ -356,6 +358,33 @@ class WifiMeshEngine extends ChangeNotifier {
         ),
       );
     };
+    voiceCallEngine.onCallActiveChanged = (isActive) {
+      unawaited(_handleVoiceCallActiveChanged(isActive));
+    };
+  }
+
+  Future<void> _handleVoiceCallActiveChanged(bool isActive) async {
+    if (isActive) {
+      if (_pausedForVoiceCall) return;
+      _pausedForVoiceCall = true;
+      await _bleService.setVoiceCallActive(true);
+      _appendEvent(
+        'Voice call active — paused BLE scan, Data-Mule sync & heavy mesh broadcasts',
+      );
+      notifyListeners();
+      return;
+    }
+    if (!_pausedForVoiceCall) return;
+    _pausedForVoiceCall = false;
+    await _bleService.setVoiceCallActive(false);
+    if (_isRunning && !_isLowPowerStandby) {
+      unawaited(_flushPendingOutbox());
+      unawaited(_flushPendingRelayQueue());
+    }
+    _appendEvent(
+      'Voice call ended — resumed BLE scan, Data-Mule sync & mesh broadcasts',
+    );
+    notifyListeners();
   }
 
   bool get isRunning => _isRunning;
@@ -651,7 +680,7 @@ class WifiMeshEngine extends ChangeNotifier {
   void recalibrateDesktopAnchor() {
     _desktopAnchorLocked = false;
     _relayedPhoneGps = null;
-    _appendEvent('Desktop radar anchor reset — awaiting next high-precision phone GPS lock');
+    _appendEvent('Manual desktop radar recalibration requested — awaiting next high-precision GPS fix');
     notifyListeners();
   }
 
@@ -1120,6 +1149,7 @@ class WifiMeshEngine extends ChangeNotifier {
     _beaconTimer?.cancel();
     _beaconTickCount = 0;
     _beaconTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+      if (_pausedForVoiceCall) return;
       _beaconTickCount++;
       await _ensurePersistentListenersAlive();
       final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1136,7 +1166,7 @@ class WifiMeshEngine extends ChangeNotifier {
     });
     _keepAliveTimer?.cancel();
     _keepAliveTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (!_isRunning || _isLowPowerStandby) return;
+      if (!_isRunning || _isLowPowerStandby || _pausedForVoiceCall) return;
       _runTwoSecondKeepAliveTick();
     });
     _heartbeatTimer?.cancel();
@@ -1162,6 +1192,7 @@ class WifiMeshEngine extends ChangeNotifier {
         (_) {
           if (!_isRunning ||
               _isLowPowerStandby ||
+              _pausedForVoiceCall ||
               _transferProgress.isNotEmpty ||
               _hotspotTaskRunning) {
             return;
@@ -1298,7 +1329,7 @@ class WifiMeshEngine extends ChangeNotifier {
       return;
     }
     final isNewlyInRange = _knownActiveNeighborIds.add(norm);
-    if (isNewlyInRange || forceFlush) {
+    if ((isNewlyInRange || forceFlush) && !_pausedForVoiceCall) {
       _appendEvent('Data-Mule range sync triggered for @$norm');
       unawaited(_flushPendingOutbox());
       unawaited(_flushPendingRelayQueue());
@@ -1508,7 +1539,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _runZeroScanAutoReconnectTick() async {
     final self = _account;
-    if (!_isRunning || self == null) return;
+    if (!_isRunning || self == null || _pausedForVoiceCall) return;
     await _refreshLocalIps();
     await _ensurePersistentListenersAlive();
     unawaited(_bleService.ensureScanningAlive());
@@ -9653,7 +9684,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _flushPendingRelayQueue() async {
     final self = _account;
-    if (self == null || !_isRunning) return;
+    if (self == null || !_isRunning || _pausedForVoiceCall) return;
     final queue = await db.getPendingRelayQueue(self.username);
     if (queue.isEmpty) return;
 
@@ -9769,6 +9800,8 @@ class WifiMeshEngine extends ChangeNotifier {
     required int seq,
     required Uint8List payload,
   }) async {
+    // Live voice audio frames strictly use pure UDP (no TCP fallback allowed).
+    if (!isVideoFrame) return;
     final self = _account;
     if (self == null || !_isRunning || payload.isEmpty) return;
     final normTarget = targetPeerUsername.trim().toLowerCase();
@@ -10454,46 +10487,54 @@ class WifiMeshEngine extends ChangeNotifier {
 
   void updateOwnGpsFix(GpsFix? fix) {
     if (fix == null) {
+      _ownGpsFilter.reset();
       _latestOwnGps = null;
       notifyListeners();
       return;
     }
-    if (!fix.isHighPrecision) return;
-    final prev = _latestOwnGps;
-    if (prev != null && !prev.isRelayed && !fix.isRelayed) {
-      final moved = OfflineLocationHelper.distanceMeters(
-        prev.lat,
-        prev.lng,
-        fix.lat,
-        fix.lng,
-      );
-      final improvedAccuracy =
-          fix.accuracy <= 5.0 && (prev.accuracy > 5.0 || fix.accuracy + 0.5 < prev.accuracy);
-      // Filter < 3m stationary GPS jitter unless accuracy improved significantly
-      if (moved < 3.0 && fix.speed < 0.4 && !improvedAccuracy) {
-        _latestOwnGps = GpsFix(
-          lat: prev.lat,
-          lng: prev.lng,
-          accuracy: fix.accuracy < prev.accuracy ? fix.accuracy : prev.accuracy,
-          altitude: fix.altitude,
-          speed: fix.speed,
-          satellites: fix.satellites > 0 ? fix.satellites : prev.satellites,
-          provider: fix.provider,
-          timestampMs: fix.timestampMs,
-        );
+    final smoothed = _ownGpsFilter.ingest(
+      lat: fix.lat,
+      lng: fix.lng,
+      accuracy: fix.accuracy,
+      speed: fix.speed,
+      timestampMs: fix.timestampMs,
+      incomingCached: fix.isCached,
+    );
+    if (smoothed == null) return;
+    if (smoothed.isCached) {
+      final prev = _latestOwnGps;
+      if (prev != null && !prev.isCached) {
+        _latestOwnGps = prev.copyWith(isCached: true);
         notifyListeners();
-        return;
       }
+      return;
     }
-    _latestOwnGps = fix;
+    _latestOwnGps = GpsFix(
+      lat: smoothed.lat,
+      lng: smoothed.lng,
+      accuracy: smoothed.accuracy,
+      altitude: fix.altitude,
+      speed: fix.speed.isFinite ? fix.speed : 0.0,
+      satellites: fix.satellites > 0 ? fix.satellites : (_latestOwnGps?.satellites ?? 0),
+      visibleSatellites: fix.visibleSatellites > 0
+          ? fix.visibleSatellites
+          : (_latestOwnGps?.visibleSatellites ?? 0),
+      provider: fix.provider,
+      timestampMs: fix.timestampMs,
+      isRelayed: fix.isRelayed,
+      relayedFromPeer: fix.relayedFromPeer,
+      isCached: false,
+    );
     notifyListeners();
   }
 
   Future<void> syncOwnGpsToMesh({bool force = false}) async {
     final self = _account;
     final fix = _latestOwnGps;
-    if (self == null || fix == null || !fix.isHighPrecision) return;
-    if (!_settings.offlineGpsEnabled) return;
+    if (self == null || fix == null) return;
+    if (!fix.isCached && !fix.isHighPrecision) return;
+    if (!OfflineLocationHelper.isValidCoordinate(fix.lat, fix.lng)) return;
+    if (!_settings.offlineGpsEnabled || _pausedForVoiceCall) return;
     if (!force && !_settings.tacticalRadarEnabled && Platform.isAndroid == false) {
       return;
     }
@@ -10529,6 +10570,7 @@ class WifiMeshEngine extends ChangeNotifier {
           'satellites': fix.satellites,
           'provider': fix.provider,
           'timestampMs': fix.timestampMs,
+          'cached': fix.isCached,
         }),
       ),
     );
@@ -10554,12 +10596,14 @@ class WifiMeshEngine extends ChangeNotifier {
     final meta = _decodeMetadata(packet.metadataJson);
     final lat = (meta['lat'] as num?)?.toDouble();
     final lng = (meta['lng'] as num?)?.toDouble();
-    if (lat == null || lng == null) return;
+    if (!OfflineLocationHelper.isValidCoordinate(lat, lng)) return;
     final acc = (meta['accuracy'] as num?)?.toDouble() ?? 0.0;
-    // Reject coarse cell/network GPS fixes (> 15m or missing accuracy)
-    if (acc <= 0.0 || acc > 15.0) return;
-    final alt = (meta['altitude'] as num?)?.toDouble() ?? 0.0;
     final speed = (meta['speed'] as num?)?.toDouble() ?? 0.0;
+    final isCached = (meta['cached'] as bool?) ?? (meta['isCached'] as bool?) ?? false;
+    // Reject coarse cell/network GPS fixes (> 15m or missing accuracy) and unrealistic speed spikes (> 40 m/s)
+    if (acc.isNaN || acc.isInfinite || acc <= 0.0 || acc > 15.0) return;
+    if (!isCached && speed.isFinite && speed.abs() > 40.0) return;
+    final alt = (meta['altitude'] as num?)?.toDouble() ?? 0.0;
     final sats = (meta['satellites'] as num?)?.toInt() ?? 0;
     final provider = (meta['provider'] as String?) ?? 'gps';
     final ts = (meta['timestampMs'] as num?)?.toInt() ?? packet.timestamp;
@@ -10570,8 +10614,8 @@ class WifiMeshEngine extends ChangeNotifier {
       senderDisplayName: packet.senderName,
       senderPublicKeyBase64: packet.senderPublicKey,
       senderAvatarBase64: packet.senderAvatarBase64,
-      lat: lat,
-      lng: lng,
+      lat: lat!,
+      lng: lng!,
       accuracy: acc,
       altitude: alt,
       timestampMs: ts,
@@ -10582,32 +10626,55 @@ class WifiMeshEngine extends ChangeNotifier {
     );
 
     if (!Platform.isAndroid) {
-      final hasActiveSos = _isSelfSosActive || _activeSosAlerts.isNotEmpty;
-      final currentAcc = _relayedPhoneGps?.accuracy ?? 999.0;
-      final isBetterPrecisionAnchor = !hasActiveSos &&
-          acc <= 5.0 &&
-          (currentAcc > 5.0 || acc + 0.5 < currentAcc);
-      if (!_desktopAnchorLocked ||
-          _relayedPhoneGps == null ||
-          isBetterPrecisionAnchor) {
-        final wasLocked = _desktopAnchorLocked && _relayedPhoneGps != null;
-        _relayedPhoneGps = GpsFix(
-          lat: lat,
-          lng: lng,
-          accuracy: acc,
-          altitude: alt,
-          speed: speed,
-          satellites: sats,
-          provider: provider,
-          timestampMs: DateTime.now().millisecondsSinceEpoch,
-          isRelayed: true,
-          relayedFromPeer: sender,
-        );
-        _desktopAnchorLocked = true;
-        if (wasLocked) {
-          _appendEvent(
-            'Desktop GPS anchor refined to ±${acc.toStringAsFixed(1)}m from @$sender',
+      // Never reset or overwrite the Desktop anchor from cached or low-precision packets.
+      if (!isCached && acc > 0.0 && acc <= 15.0) {
+        final curAnchor = _relayedPhoneGps;
+        if (!_desktopAnchorLocked || curAnchor == null) {
+          _relayedPhoneGps = GpsFix(
+            lat: lat,
+            lng: lng,
+            accuracy: acc,
+            altitude: alt,
+            speed: speed,
+            satellites: sats,
+            provider: provider,
+            timestampMs: DateTime.now().millisecondsSinceEpoch,
+            isRelayed: true,
+            relayedFromPeer: sender,
+            isCached: false,
           );
+          _desktopAnchorLocked = true;
+          _appendEvent(
+            'Desktop GPS anchor locked (±${acc.toStringAsFixed(1)}m from @$sender)',
+          );
+        } else {
+          final movedMeters = OfflineLocationHelper.distanceMeters(
+            curAnchor.lat,
+            curAnchor.lng,
+            lat,
+            lng,
+          );
+          // Smoothly update anchor ONLY if the phone moves > 5 meters with high precision (<= 15m).
+          if (movedMeters > 5.0) {
+            final smoothedLat = curAnchor.lat * 0.35 + lat * 0.65;
+            final smoothedLng = curAnchor.lng * 0.35 + lng * 0.65;
+            _relayedPhoneGps = GpsFix(
+              lat: smoothedLat,
+              lng: smoothedLng,
+              accuracy: acc,
+              altitude: alt,
+              speed: speed,
+              satellites: sats,
+              provider: provider,
+              timestampMs: DateTime.now().millisecondsSinceEpoch,
+              isRelayed: true,
+              relayedFromPeer: sender,
+              isCached: false,
+            );
+            _appendEvent(
+              'Desktop GPS anchor smoothly updated (+${movedMeters.toStringAsFixed(1)}m, ±${acc.toStringAsFixed(1)}m)',
+            );
+          }
         }
       }
     }

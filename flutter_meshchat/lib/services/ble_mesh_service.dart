@@ -65,6 +65,8 @@ class BleMeshService {
   bool _peripheralInitialized = false;
   bool _advertising = false;
   bool _scanning = false;
+  bool _pausedForVoiceCall = false;
+  bool _wasScanningBeforeCall = false;
   bool _linuxBtPrompted = false;
   int _linuxBleAdvBackoffUntilMs = 0;
   int _linuxBleScanBackoffUntilMs = 0;
@@ -261,6 +263,7 @@ class BleMeshService {
 
   Future<void> ensureScanningAlive() async {
     if (_selfUsername.isEmpty) return;
+    if (_pausedForVoiceCall) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (!_advertising &&
         (!Platform.isLinux || nowMs >= _linuxBleAdvBackoffUntilMs)) {
@@ -282,6 +285,29 @@ class BleMeshService {
 
   Future<void> resumeActive() async {
     await ensureScanningAlive();
+  }
+
+  /// Immediately pauses BLE scanning during live voice calls to eliminate radio
+  /// contention and audio stuttering, then resumes as soon as the call ends.
+  Future<void> setVoiceCallActive(bool active) async {
+    if (active) {
+      if (_pausedForVoiceCall) return;
+      _pausedForVoiceCall = true;
+      _wasScanningBeforeCall = _scanning;
+      if (_scanning) {
+        await stopScan();
+        onTelemetry?.call('BLE Scan paused during live voice call');
+      }
+      return;
+    }
+    if (!_pausedForVoiceCall) return;
+    _pausedForVoiceCall = false;
+    final shouldResume = _wasScanningBeforeCall || _selfUsername.isNotEmpty;
+    _wasScanningBeforeCall = false;
+    if (shouldResume) {
+      onTelemetry?.call('BLE Scan resumed after voice call ended');
+      unawaited(ensureScanningAlive());
+    }
   }
 
   void injectExternalBlePeer({
@@ -584,6 +610,7 @@ class BleMeshService {
   }
 
   Future<void> startScan() async {
+    if (_pausedForVoiceCall) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (Platform.isLinux && nowMs < _linuxBleScanBackoffUntilMs) {
       return;
