@@ -96,7 +96,8 @@ class _WinMmAudio {
   static const int _whdrDone = 0x00000001;
   static const int _whdrPrepared = 0x00000002;
   static const int _frameBytes = 640; // 20ms @ 16kHz 16-bit mono
-  static const int _bufCount = 8;
+  static const int _outBufCount = 4; // max 80ms hardware playback queue
+  static const int _inBufCount = 8;
 
   ffi.DynamicLibrary? _winmm;
   late _WaveOutOpenDart _waveOutOpen;
@@ -211,7 +212,7 @@ class _WinMmAudio {
       _hWaveOut = hPtr.value;
       _outIdx = 0;
 
-      for (var i = 0; i < _bufCount; i++) {
+      for (var i = 0; i < _outBufCount; i++) {
         final hdr = calloc<_WaveHdr>();
         hdr.ref
           ..lpData = calloc<ffi.Uint8>(4096)
@@ -286,7 +287,7 @@ class _WinMmAudio {
       }
       _hWaveIn = hPtr.value;
 
-      for (var i = 0; i < _bufCount; i++) {
+      for (var i = 0; i < _inBufCount; i++) {
         final hdr = calloc<_WaveHdr>();
         hdr.ref
           ..lpData = calloc<ffi.Uint8>(_frameBytes)
@@ -459,7 +460,19 @@ class DesktopAudioBridge {
         ),
         (
           'aplay',
-          ['-q', '-t', 'raw', '-f', 'S16_LE', '-r', '$sampleRate', '-c', '1', '-'],
+          [
+            '-q',
+            '-t',
+            'raw',
+            '-f',
+            'S16_LE',
+            '-r',
+            '$sampleRate',
+            '-c',
+            '1',
+            '--buffer-time=60000',
+            '-',
+          ],
         ),
       ]);
       if (cmd == null) {

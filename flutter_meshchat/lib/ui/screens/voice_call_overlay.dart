@@ -51,7 +51,7 @@ class _VoiceCallOverlayState extends State<VoiceCallOverlay> {
         ? 'BLE Audio Fallback (${call.packetsSent} tx / ${call.packetsReceived} rx)'
         : (call.isMultiHopRelay || call.hopCount > 1)
             ? 'Connected (Mesh Relay • ${call.hopCount} Hops)'
-            : 'Wi-Fi UDP 45456 (${call.packetsSent} tx / ${call.packetsReceived} rx)';
+            : 'UDP:45460 (${call.packetsSent} tx / ${call.packetsReceived} rx)';
 
     return Material(
       color: theme.colorScheme.surface.withValues(alpha: 0.97),
@@ -86,6 +86,18 @@ class _VoiceCallOverlayState extends State<VoiceCallOverlay> {
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
+                if (call.phase == VoiceCallPhase.active) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'UDP:45460 • Q: ${call.queueDepth}/${call.queueCapacity} • Dropped: ${call.droppedPackets}',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant
+                          .withValues(alpha: 0.85),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
                 if (call.isPausedForGsmCall) ...[
                   const SizedBox(height: 10),
                   Container(
@@ -408,6 +420,20 @@ class _VideoCallView extends StatelessWidget {
                           : call.statusNote,
                       style: const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
+                    if (call.phase == VoiceCallPhase.active)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          'UDP:45460 • Q: ${call.queueDepth}/${call.queueCapacity} • Dropped: ${call.droppedPackets}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 10,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
                     if (call.isPausedForGsmCall)
                       const Padding(
                         padding: EdgeInsets.only(top: 4),

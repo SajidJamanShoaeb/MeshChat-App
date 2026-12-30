@@ -862,6 +862,78 @@ class PlatformBridge {
     await _safeInvoke(_audioChannel, 'stop');
   }
 
+  static Future<int> startNativeVoiceUdp({
+    required String? targetIp,
+    required int targetPort,
+    int sampleRate = 16000,
+    bool isSpeakerOn = true,
+    bool isMuted = false,
+  }) async {
+    if (!Platform.isAndroid) return targetPort;
+    try {
+      final port = await _audioChannel.invokeMethod<int>(
+        'startNativeVoiceUdp',
+        {
+          'targetIp': targetIp,
+          'targetPort': targetPort,
+          'sampleRate': sampleRate,
+          'isSpeakerOn': isSpeakerOn,
+          'isMuted': isMuted,
+        },
+      );
+      return (port != null && port > 0) ? port : targetPort;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  static Future<void> updateNativeVoiceEndpoint({
+    required String targetIp,
+    required int targetPort,
+  }) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(
+      _audioChannel,
+      'updateNativeVoiceEndpoint',
+      {'targetIp': targetIp, 'targetPort': targetPort},
+    );
+  }
+
+  static Future<void> setNativeVoiceMuted(bool muted) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_audioChannel, 'setNativeVoiceMuted', {'muted': muted});
+  }
+
+  static Future<void> setNativeVoiceSpeaker(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(
+      _audioChannel,
+      'setNativeVoiceSpeaker',
+      {'enabled': enabled},
+    );
+  }
+
+  static Future<void> setNativeVoicePaused(bool paused) async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_audioChannel, 'setNativeVoicePaused', {'paused': paused});
+  }
+
+  static Future<Map<String, dynamic>> getNativeVoiceStats() async {
+    if (!Platform.isAndroid) return const {};
+    try {
+      final raw = await _audioChannel.invokeMethod<Map>('getNativeVoiceStats');
+      if (raw == null) return const {};
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  static Future<void> stopNativeVoiceUdp() async {
+    if (!Platform.isAndroid) return;
+    await _safeInvoke(_audioChannel, 'stopNativeVoiceUdp');
+  }
+
   static Future<void> startIncomingRingtone() async {
     if (!Platform.isAndroid) return;
     await _safeInvoke(_audioChannel, 'startIncomingRingtone');

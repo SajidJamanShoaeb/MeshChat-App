@@ -1476,6 +1476,9 @@ class VoiceCallState {
   final int hopCount;
   final bool isPausedForGsmCall;
   final bool isBleFallback;
+  final int queueDepth;
+  final int queueCapacity;
+  final int droppedPackets;
 
   const VoiceCallState({
     this.phase = VoiceCallPhase.idle,
@@ -1484,7 +1487,7 @@ class VoiceCallState {
     this.peerDisplayName = '',
     this.peerAvatarBase64 = '',
     this.peerIp,
-    this.peerUdpPort = 45456,
+    this.peerUdpPort = 45460,
     this.isMuted = false,
     this.isSpeakerOn = true,
     this.isVideoCall = false,
@@ -1501,6 +1504,9 @@ class VoiceCallState {
     this.hopCount = 1,
     this.isPausedForGsmCall = false,
     this.isBleFallback = false,
+    this.queueDepth = 0,
+    this.queueCapacity = 3,
+    this.droppedPackets = 0,
   });
 
   VoiceCallState copyWith({
@@ -1527,6 +1533,9 @@ class VoiceCallState {
     int? hopCount,
     bool? isPausedForGsmCall,
     bool? isBleFallback,
+    int? queueDepth,
+    int? queueCapacity,
+    int? droppedPackets,
   }) {
     return VoiceCallState(
       phase: phase ?? this.phase,
@@ -1553,6 +1562,9 @@ class VoiceCallState {
       hopCount: hopCount ?? this.hopCount,
       isPausedForGsmCall: isPausedForGsmCall ?? this.isPausedForGsmCall,
       isBleFallback: isBleFallback ?? this.isBleFallback,
+      queueDepth: queueDepth ?? this.queueDepth,
+      queueCapacity: queueCapacity ?? this.queueCapacity,
+      droppedPackets: droppedPackets ?? this.droppedPackets,
     );
   }
 }

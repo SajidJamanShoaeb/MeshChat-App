@@ -138,7 +138,7 @@ class WifiMeshEngine extends ChangeNotifier {
   static const int meshUdpPort = 45456;
   static const List<int> tcpFallbackPorts = [45455, 45458, 45460, 0];
   static const List<int> udpFallbackPorts = [45456, 45459, 45461, 0];
-  static const int voiceUdpPort = VoiceCallEngine.defaultVoiceUdpPort; // 45457
+  static const int voiceUdpPort = VoiceCallEngine.defaultVoiceUdpPort; // 45460
   static const String multicastGroup = '239.255.77.77';
   static const String mdnsServiceType = '_meshchat._tcp';
   static const int maxClusterClients = 8;
@@ -330,6 +330,12 @@ class WifiMeshEngine extends ChangeNotifier {
       );
     };
     voiceCallEngine.onSendUdpDatagram = (datagram, targetIp, targetPort) {
+      // Strictly reject MVC1 raw voice packets on the shared 45456 signaling socket.
+      if (datagram.length >= 4 &&
+          ByteData.sublistView(datagram, 0, 4).getUint32(0, Endian.big) ==
+              0x4D564331) {
+        return false;
+      }
       final sock = _udpSocket;
       if (sock == null || !_isValidIpv4(targetIp)) return false;
       try {
@@ -343,21 +349,7 @@ class WifiMeshEngine extends ChangeNotifier {
         return false;
       }
     };
-    voiceCallEngine.onSendBleAudioFrame = (
-      targetPeerUsername,
-      callId,
-      seq,
-      compressedUlawBytes,
-    ) {
-      unawaited(
-        _sendBleCallAudioFrame(
-          targetPeerUsername: targetPeerUsername,
-          callId: callId,
-          seq: seq,
-          compressedUlawBytes: compressedUlawBytes,
-        ),
-      );
-    };
+    voiceCallEngine.onSendBleAudioFrame = null;
     voiceCallEngine.onCallActiveChanged = (isActive) {
       unawaited(_handleVoiceCallActiveChanged(isActive));
     };
@@ -4136,8 +4128,8 @@ class WifiMeshEngine extends ChangeNotifier {
 
       final senderName = (map['senderName'] as String? ?? senderId).trim();
       final callId = map['callId'] as String? ?? '';
-      final udpAudioPort =
-          (map['voiceUdpPort'] as num?)?.toInt() ?? activeUdpPort;
+      final udpAudioPort = (map['voiceUdpPort'] as num?)?.toInt() ??
+          VoiceCallEngine.defaultVoiceUdpPort;
       final avatar = map['senderAvatarBase64'] as String? ?? '';
 
       if (type == 'CALL_INVITE' || type == 'CALL_VIDEO_INVITE') {
@@ -4169,7 +4161,9 @@ class WifiMeshEngine extends ChangeNotifier {
           peerDisplayName: senderName,
           peerAvatarBase64: avatar,
           peerIp: senderIp,
-          peerUdpPort: udpAudioPort > 0 ? udpAudioPort : activeUdpPort,
+          peerUdpPort: udpAudioPort > 0
+              ? udpAudioPort
+              : VoiceCallEngine.defaultVoiceUdpPort,
           isVideoCall: isVideo,
           isBleFallback: false,
         );
@@ -4180,7 +4174,9 @@ class WifiMeshEngine extends ChangeNotifier {
         unawaited(
           voiceCallEngine.startActiveCall(
             remoteIp: senderIp,
-            remotePort: udpAudioPort > 0 ? udpAudioPort : activeUdpPort,
+            remotePort: udpAudioPort > 0
+                ? udpAudioPort
+                : VoiceCallEngine.defaultVoiceUdpPort,
             isVideoCall: isVideo ? true : null,
             isBleFallback: false,
           ),
@@ -5054,10 +5050,12 @@ class WifiMeshEngine extends ChangeNotifier {
       );
     }
 
-    if (packet.type == MeshPacketType.voicePcm ||
-        packet.type == MeshPacketType.videoFrame) {
-      if (packet.type == MeshPacketType.videoFrame &&
-          fromLinkId.startsWith('ble:')) {
+    if (packet.type == MeshPacketType.voicePcm) {
+      // Live voice strictly uses dedicated raw binary UDP port 45460 — ignore JSON/Base64 voice.
+      return;
+    }
+    if (packet.type == MeshPacketType.videoFrame) {
+      if (fromLinkId.startsWith('ble:')) {
         return;
       }
       final normSender = packet.senderId.trim().toLowerCase();
@@ -5065,42 +5063,14 @@ class WifiMeshEngine extends ChangeNotifier {
       try {
         final meta = _decodeMetadata(packet.metadataJson);
         final seq = (meta['seq'] as num?)?.toInt() ?? 0;
-        final codec = (meta['codec'] as String?) ?? 'pcm16';
         final rawBytes = base64Decode(packet.encryptedPayload);
-        if (packet.type == MeshPacketType.voicePcm && codec == 'ulaw8k') {
-          final pcm16 = VoiceCallEngine.decodeUlaw8kToPcm16(rawBytes);
-          const frameBytes = VoiceCallEngine.pcmFrameBytes;
-          var frameIdx = 0;
-          for (var offset = 0;
-              offset + frameBytes <= pcm16.length;
-              offset += frameBytes) {
-            voiceCallEngine.feedRelayedCallFrame(
-              callId: packet.ackForPacketId,
-              senderUsername: packet.senderId,
-              isVideoFrame: false,
-              seq: seq + frameIdx,
-              payload: Uint8List.sublistView(pcm16, offset, offset + frameBytes),
-            );
-            frameIdx++;
-          }
-          if (frameIdx == 0 && pcm16.isNotEmpty) {
-            voiceCallEngine.feedRelayedCallFrame(
-              callId: packet.ackForPacketId,
-              senderUsername: packet.senderId,
-              isVideoFrame: false,
-              seq: seq,
-              payload: pcm16,
-            );
-          }
-        } else {
-          voiceCallEngine.feedRelayedCallFrame(
-            callId: packet.ackForPacketId,
-            senderUsername: packet.senderId,
-            isVideoFrame: packet.type == MeshPacketType.videoFrame,
-            seq: seq,
-            payload: rawBytes,
-          );
-        }
+        voiceCallEngine.feedRelayedCallFrame(
+          callId: packet.ackForPacketId,
+          senderUsername: packet.senderId,
+          isVideoFrame: true,
+          seq: seq,
+          payload: rawBytes,
+        );
       } catch (_) {}
       return;
     }
@@ -5731,8 +5701,9 @@ class WifiMeshEngine extends ChangeNotifier {
         peerDisplayName: packet.senderName,
         peerAvatarBase64: avatar,
         peerIp: hasDirectIp ? candidateIp : null,
-        peerUdpPort:
-            packet.voiceUdpPort > 0 ? packet.voiceUdpPort : activeUdpPort,
+        peerUdpPort: packet.voiceUdpPort > 0
+            ? packet.voiceUdpPort
+            : VoiceCallEngine.defaultVoiceUdpPort,
         isVideoCall: isVideo,
         isMultiHopRelay: isMultiHop,
         hopCount: packet.hopsTraversed,
@@ -5779,8 +5750,9 @@ class WifiMeshEngine extends ChangeNotifier {
       );
       await voiceCallEngine.startActiveCall(
         remoteIp: hasDirectIp ? candidateIp : null,
-        remotePort:
-            packet.voiceUdpPort > 0 ? packet.voiceUdpPort : activeUdpPort,
+        remotePort: packet.voiceUdpPort > 0
+            ? packet.voiceUdpPort
+            : VoiceCallEngine.defaultVoiceUdpPort,
         isVideoCall: isVideo ? true : null,
         isMultiHopRelay: isMultiHop,
         hopCount: packet.hopsTraversed,
@@ -9926,7 +9898,7 @@ class WifiMeshEngine extends ChangeNotifier {
     await _ensurePersistentListenersAlive();
 
     await voiceCallEngine.ensureSocketBound();
-    final advertisedUdpPort = activeUdpPort;
+    final advertisedVoicePort = voiceCallEngine.boundVoicePort;
     final callId = const Uuid().v4();
     final peerTcpPort = directTarget?.tcpPort ?? peer.tcpPort;
     final peerUdpPort = directTarget?.udpPort ?? peer.udpPort;
@@ -9937,7 +9909,7 @@ class WifiMeshEngine extends ChangeNotifier {
       peerDisplayName: peer.displayName,
       peerAvatarBase64: peer.avatarBase64,
       peerIp: hasValidWifiIp ? peerIp : null,
-      peerUdpPort: peerUdpPort > 0 ? peerUdpPort : advertisedUdpPort,
+      peerUdpPort: VoiceCallEngine.defaultVoiceUdpPort,
       isVideoCall: isVideo,
       isMultiHopRelay: isMultiHop,
       hopCount: resolvedHopCount,
@@ -9964,7 +9936,7 @@ class WifiMeshEngine extends ChangeNotifier {
       senderIp: _localIp,
       senderTcpPort: activeTcpPort,
       senderUdpPort: activeUdpPort,
-      voiceUdpPort: advertisedUdpPort,
+      voiceUdpPort: advertisedVoicePort,
     );
     _router.markPacketSeenLocally(offer.packetId);
     final tcpBytes = offer.toJsonBytes();
@@ -9979,7 +9951,7 @@ class WifiMeshEngine extends ChangeNotifier {
       'receiverId': peer.username,
       'tcpPort': activeTcpPort,
       'udpPort': activeUdpPort,
-      'voiceUdpPort': advertisedUdpPort,
+      'voiceUdpPort': advertisedVoicePort,
       'timestamp': DateTime.now().millisecondsSinceEpoch,
     };
 
@@ -10085,7 +10057,7 @@ class WifiMeshEngine extends ChangeNotifier {
     final peerUdpPort = directTarget?.udpPort ?? meshUdpPort;
 
     await voiceCallEngine.ensureSocketBound();
-    final advertisedUdpPort = activeUdpPort;
+    final advertisedVoicePort = voiceCallEngine.boundVoicePort;
 
     final hasValidDirectIp = peerIp != null && _isValidIpv4(peerIp);
     final isBleFallback = !call.isMultiHopRelay && !hasValidDirectIp;
@@ -10107,7 +10079,7 @@ class WifiMeshEngine extends ChangeNotifier {
       senderIp: _localIp,
       senderTcpPort: activeTcpPort,
       senderUdpPort: activeUdpPort,
-      voiceUdpPort: advertisedUdpPort,
+      voiceUdpPort: advertisedVoicePort,
     );
     _router.markPacketSeenLocally(accept.packetId);
     final bytes = accept.toJsonBytes();
@@ -10121,7 +10093,7 @@ class WifiMeshEngine extends ChangeNotifier {
       'receiverId': call.peerUsername,
       'tcpPort': activeTcpPort,
       'udpPort': activeUdpPort,
-      'voiceUdpPort': advertisedUdpPort,
+      'voiceUdpPort': advertisedVoicePort,
     };
 
     Future<void> dispatchAcceptReply() async {
@@ -10166,7 +10138,9 @@ class WifiMeshEngine extends ChangeNotifier {
 
     await voiceCallEngine.startActiveCall(
       remoteIp: call.isMultiHopRelay ? null : peerIp,
-      remotePort: call.peerUdpPort > 0 ? call.peerUdpPort : advertisedUdpPort,
+      remotePort: call.peerUdpPort > 0
+          ? call.peerUdpPort
+          : VoiceCallEngine.defaultVoiceUdpPort,
       isVideoCall: call.isVideoCall,
       isMultiHopRelay: call.isMultiHopRelay,
       hopCount: call.hopCount,

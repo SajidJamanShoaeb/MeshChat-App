@@ -187,6 +187,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val playQueue = ArrayBlockingQueue<PcmQueueItem>(12)
     private var audioFocusRequest: AudioFocusRequest? = null
     private var speakerRoutingEnabled = true
+    private val nativeVoiceEngine by lazy { NativeVoiceUdpEngine(this) }
 
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -826,7 +827,59 @@ class MainActivity : FlutterFragmentActivity() {
                     "setSpeakerphone" -> {
                         val enabled = call.argument<Boolean>("enabled") ?: true
                         speakerRoutingEnabled = enabled
-                        configureAudioRoute(enabled)
+                        if (nativeVoiceEngine.isActive()) {
+                            nativeVoiceEngine.setSpeaker(enabled)
+                        } else {
+                            configureAudioRoute(enabled)
+                        }
+                        result.success(true)
+                    }
+                    "startNativeVoiceUdp" -> {
+                        val targetIp = call.argument<String>("targetIp")
+                        val targetPort = call.argument<Int>("targetPort")
+                            ?: NativeVoiceUdpEngine.VOICE_PORT
+                        val sampleRate = call.argument<Int>("sampleRate")
+                            ?: NativeVoiceUdpEngine.SAMPLE_RATE_DEFAULT
+                        val isSpeakerOn = call.argument<Boolean>("isSpeakerOn") ?: true
+                        val isMuted = call.argument<Boolean>("isMuted") ?: false
+                        speakerRoutingEnabled = isSpeakerOn
+                        val bound = nativeVoiceEngine.start(
+                            targetIp = targetIp,
+                            targetPort = targetPort,
+                            sampleRate = sampleRate,
+                            isSpeakerOn = isSpeakerOn,
+                            isMuted = isMuted,
+                        )
+                        result.success(bound)
+                    }
+                    "updateNativeVoiceEndpoint" -> {
+                        val targetIp = call.argument<String>("targetIp")
+                        val targetPort = call.argument<Int>("targetPort")
+                            ?: NativeVoiceUdpEngine.VOICE_PORT
+                        nativeVoiceEngine.updateEndpoint(targetIp, targetPort)
+                        result.success(true)
+                    }
+                    "setNativeVoiceMuted" -> {
+                        val muted = call.argument<Boolean>("muted") ?: false
+                        nativeVoiceEngine.setMuted(muted)
+                        result.success(true)
+                    }
+                    "setNativeVoiceSpeaker" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        speakerRoutingEnabled = enabled
+                        nativeVoiceEngine.setSpeaker(enabled)
+                        result.success(true)
+                    }
+                    "setNativeVoicePaused" -> {
+                        val paused = call.argument<Boolean>("paused") ?: false
+                        nativeVoiceEngine.setPaused(paused)
+                        result.success(true)
+                    }
+                    "getNativeVoiceStats" -> {
+                        result.success(nativeVoiceEngine.getStats())
+                    }
+                    "stopNativeVoiceUdp" -> {
+                        nativeVoiceEngine.stop()
                         result.success(true)
                     }
                     "stop" -> {
@@ -3517,6 +3570,7 @@ class MainActivity : FlutterFragmentActivity() {
         stopRescueWhistle()
         if (torchActive) setTorchEnabled(false)
         stopRingAndDialTones()
+        nativeVoiceEngine.stop()
         stopAudioRecord()
         stopAudioTrack()
         removeWifiDirectGroup()
