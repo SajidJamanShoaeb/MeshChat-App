@@ -8953,7 +8953,7 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> startGroupVoiceCall(MeshGroup group) async {
     final self = _account;
     if (self == null) return;
-    final hasMic = await voiceCallEngine.ensureMicPermission();
+    final hasMic = await voiceCallEngine.ensureMicrophonePermission();
     if (!hasMic) {
       _appendEvent('Group voice call blocked: microphone permission denied');
       return;
