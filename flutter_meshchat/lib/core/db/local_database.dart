@@ -52,7 +52,7 @@ class LocalDatabase {
       final dbPath = p.join(dir.path, 'meshchat_local.db');
       _db = await openDatabase(
         dbPath,
-        version: 7,
+        version: 8,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE local_accounts (
@@ -137,6 +137,7 @@ class LocalDatabase {
               owner_username TEXT NOT NULL,
               group_name TEXT NOT NULL,
               creator_username TEXT NOT NULL DEFAULT '',
+              admin_peer_id TEXT NOT NULL DEFAULT '',
               members_json TEXT NOT NULL,
               last_message_preview TEXT NOT NULL DEFAULT '',
               last_activity_ms INTEGER NOT NULL,
@@ -307,6 +308,18 @@ class LocalDatabase {
               ''');
             } catch (_) {}
           }
+          if (oldVersion < 8) {
+            try {
+              await db.execute(
+                "ALTER TABLE groups ADD COLUMN admin_peer_id TEXT NOT NULL DEFAULT ''",
+              );
+            } catch (_) {}
+            try {
+              await db.execute(
+                "UPDATE groups SET admin_peer_id = LOWER(creator_username) WHERE admin_peer_id = ''",
+              );
+            } catch (_) {}
+          }
         },
       ).timeout(_ioTimeout);
       return _db;
@@ -459,7 +472,7 @@ class LocalDatabase {
               'peers',
               where: 'owner_username = ?',
               whereArgs: [ownerUsername],
-              orderBy: 'is_friend DESC, last_seen_ms DESC',
+              orderBy: 'is_friend DESC, LOWER(username) ASC',
             )
             .timeout(_ioTimeout);
         return rows.map(PeerContact.fromDb).toList();
@@ -515,7 +528,7 @@ class LocalDatabase {
               'peers',
               where: whereBuf.toString(),
               whereArgs: args,
-              orderBy: 'is_friend DESC, last_seen_ms DESC',
+              orderBy: 'is_friend DESC, LOWER(username) ASC',
               limit: limit,
               offset: offset,
             )
@@ -1445,13 +1458,33 @@ class LocalDatabase {
               orderBy: 'last_activity_ms DESC',
             )
             .timeout(_ioTimeout);
-        return rows.map(MeshGroup.fromDb).toList();
+        final groups = <MeshGroup>[];
+        for (final row in rows) {
+          final group = MeshGroup.fromDb(row);
+          groups.add(group);
+          final rawJson = (row['members_json'] as String?) ?? '[]';
+          final cleanJson = jsonEncode(group.members);
+          if (rawJson != cleanJson) {
+            try {
+              await db
+                  .update(
+                    'groups',
+                    {'members_json': cleanJson},
+                    where: 'owner_username = ? AND group_id = ?',
+                    whereArgs: [ownerUsername, group.groupId],
+                  )
+                  .timeout(_ioTimeout);
+            } catch (_) {}
+          }
+        }
+        return groups;
       } catch (_) {
         _sqliteUnavailable = true;
       }
     }
     return _memGroups.values
         .where((g) => g.ownerUsername == ownerUsername)
+        .map((g) => g.copyWith(members: MeshGroup.sanitizeMembers(g.members)))
         .toList()
       ..sort((a, b) => b.lastActivityMs.compareTo(a.lastActivityMs));
   }
@@ -1469,23 +1502,43 @@ class LocalDatabase {
             )
             .timeout(_ioTimeout);
         if (rows.isEmpty) return null;
-        return MeshGroup.fromDb(rows.first);
+        final row = rows.first;
+        final group = MeshGroup.fromDb(row);
+        final rawJson = (row['members_json'] as String?) ?? '[]';
+        final cleanJson = jsonEncode(group.members);
+        if (rawJson != cleanJson) {
+          try {
+            await db
+                .update(
+                  'groups',
+                  {'members_json': cleanJson},
+                  where: 'owner_username = ? AND group_id = ?',
+                  whereArgs: [ownerUsername, groupId],
+                )
+                .timeout(_ioTimeout);
+          } catch (_) {}
+        }
+        return group;
       } catch (_) {
         _sqliteUnavailable = true;
       }
     }
-    return _memGroups['$ownerUsername:$groupId'];
+    final mem = _memGroups['$ownerUsername:$groupId'];
+    return mem?.copyWith(members: MeshGroup.sanitizeMembers(mem.members));
   }
 
   Future<void> upsertGroup(MeshGroup group) async {
-    _memGroups['${group.ownerUsername}:${group.groupId}'] = group;
+    final cleanGroup = group.copyWith(
+      members: MeshGroup.sanitizeMembers(group.members),
+    );
+    _memGroups['${cleanGroup.ownerUsername}:${cleanGroup.groupId}'] = cleanGroup;
     final db = await _getSqliteDb();
     if (db != null) {
       try {
         await db
             .insert(
               'groups',
-              group.toDb(),
+              cleanGroup.toDb(),
               conflictAlgorithm: ConflictAlgorithm.replace,
             )
             .timeout(_ioTimeout);

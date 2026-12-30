@@ -114,8 +114,28 @@ class BleMeshService {
   void bindUsernameToDevice(String username, String deviceId) {
     final norm = username.trim().toLowerCase();
     if (norm.isEmpty || deviceId.isEmpty) return;
+    final isPlaceholder = norm.startsWith('ble_');
+    final existingUser = _usernameByDeviceId[deviceId];
+    if (isPlaceholder &&
+        existingUser != null &&
+        existingUser.isNotEmpty &&
+        !existingUser.startsWith('ble_')) {
+      return;
+    }
+    if (!isPlaceholder) {
+      _deviceIdByUsername.removeWhere(
+        (key, id) => id == deviceId && key.startsWith('ble_'),
+      );
+    }
     _deviceIdByUsername[norm] = deviceId;
     _usernameByDeviceId[deviceId] = norm;
+  }
+
+  /// Returns the canonical (non-`ble_`) username bound to [deviceId], if known.
+  String? canonicalUsernameForDevice(String deviceId) {
+    final user = _usernameByDeviceId[deviceId];
+    if (user == null || user.isEmpty || user.startsWith('ble_')) return null;
+    return user;
   }
 
   bool _hasWifiRouteForDevice(String deviceId) {
@@ -692,8 +712,10 @@ class BleMeshService {
       }
     }
 
-    if (peerUser.isEmpty) {
-      peerUser = 'ble_${device.deviceId.replaceAll(':', '').toLowerCase()}';
+    if (peerUser.isEmpty || peerUser.startsWith('ble_')) {
+      final knownCanonical = canonicalUsernameForDevice(device.deviceId);
+      peerUser = knownCanonical ??
+          'ble_${device.deviceId.replaceAll(':', '').toLowerCase()}';
     }
     if (peerUser == _selfUsername.toLowerCase()) return;
 

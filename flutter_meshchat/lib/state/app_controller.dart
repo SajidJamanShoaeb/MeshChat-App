@@ -88,6 +88,12 @@ class AppController extends ChangeNotifier {
       ..addListener(notifyListeners);
     meshEngine.onPeersUpdated = _reloadPeers;
     meshEngine.onGroupsUpdated = _reloadGroups;
+    meshEngine.onGroupDeleted = (groupId) {
+      if (_selectedGroupId == groupId) {
+        closeChat();
+      }
+      unawaited(_reloadGroups());
+    };
     meshEngine.onStoriesUpdated = _reloadStories;
     meshEngine.onMessagesUpdated = (convKey) {
       if (_selectedPeerUsername == convKey ||
@@ -1274,19 +1280,20 @@ class AppController extends ChangeNotifier {
     final cleanName = groupName.trim();
     if (cleanName.isEmpty) return;
 
-    final memberSet = <String>{self.username.trim().toLowerCase()};
-    for (final m in memberUsernames) {
-      final norm = m.trim().toLowerCase();
-      if (norm.isNotEmpty) memberSet.add(norm);
-    }
+    final memberSet = MeshGroup.sanitizeMembers([
+      self.username,
+      ...memberUsernames,
+    ]);
 
     final now = DateTime.now().millisecondsSinceEpoch;
+    final adminId = self.username.trim().toLowerCase();
     final group = MeshGroup(
       groupId: const Uuid().v4(),
       ownerUsername: self.username,
       groupName: cleanName,
       creatorUsername: self.username,
-      members: memberSet.toList(),
+      adminPeerId: adminId,
+      members: memberSet,
       lastMessagePreview: 'Group created (${memberSet.length} members)',
       lastActivityMs: now,
     );
@@ -1305,12 +1312,10 @@ class AppController extends ChangeNotifier {
     final existing = await db.getGroup(self.username, groupId);
     if (existing == null) return;
 
-    final merged = <String>{
-      ...existing.members.map((e) => e.trim().toLowerCase()),
-      ...newMembers
-          .map((e) => e.trim().toLowerCase())
-          .where((e) => e.isNotEmpty),
-    }.toList();
+    final merged = MeshGroup.sanitizeMembers([
+      ...existing.members,
+      ...newMembers,
+    ]);
 
     final updated = existing.copyWith(
       members: merged,
@@ -1350,6 +1355,16 @@ class AppController extends ChangeNotifier {
       closeChat();
     }
     await _reloadGroups();
+  }
+
+  Future<void> deleteGroupForEveryone(MeshGroup group) async {
+    final self = _account;
+    if (self == null) return;
+    if (self.username.trim().toLowerCase() != group.effectiveAdminPeerId) {
+      return;
+    }
+    await meshEngine.sendGroupDelete(group);
+    await deleteGroupAndChat(group.groupId);
   }
 
   Future<void> updateSettings(UserMeshSettings updated) async {
@@ -1782,26 +1797,51 @@ class AppController extends ChangeNotifier {
     );
     final blockedSet = _blockedPeers.map((e) => e.blockedUsername).toSet();
     final filteredPage = page
-        .where((p) => !blockedSet.contains(p.username.trim().toLowerCase()))
-        .toList();
+        .where((p) {
+          final norm = p.username.trim().toLowerCase();
+          return !blockedSet.contains(norm) &&
+              !MeshGroup.isTemporaryBleId(norm);
+        })
+        .toList()
+      ..sort(
+        (a, b) => a.username
+            .trim()
+            .toLowerCase()
+            .compareTo(b.username.trim().toLowerCase()),
+      );
     final filteredRequests = rawRequests
         .where((p) {
           final norm = p.username.trim().toLowerCase();
-          if (blockedSet.contains(norm) || p.isFriend) return false;
+          if (blockedSet.contains(norm) ||
+              p.isFriend ||
+              MeshGroup.isTemporaryBleId(norm)) {
+            return false;
+          }
           return p.lastMessagePreview.isNotEmpty || p.unreadCount > 0;
         })
-        .toList();
+        .toList()
+      ..sort(
+        (a, b) => a.username
+            .trim()
+            .toLowerCase()
+            .compareTo(b.username.trim().toLowerCase()),
+      );
     _verifiedFriendUsernames
       ..clear()
-      ..addAll(allFriendsForLookup.map((p) => p.username.trim().toLowerCase()));
+      ..addAll(
+        allFriendsForLookup
+            .map((p) => p.username.trim().toLowerCase())
+            .where((u) => !MeshGroup.isTemporaryBleId(u)),
+      );
     meshEngine.updateSavedFriends(_verifiedFriendUsernames);
     _peersByUsername.clear();
     for (final p in filteredRequests) {
       _peersByUsername[p.username.trim().toLowerCase()] = p;
     }
     for (final p in allFriendsForLookup) {
-      if (!blockedSet.contains(p.username.trim().toLowerCase())) {
-        _peersByUsername[p.username.trim().toLowerCase()] = p;
+      final norm = p.username.trim().toLowerCase();
+      if (!blockedSet.contains(norm) && !MeshGroup.isTemporaryBleId(norm)) {
+        _peersByUsername[norm] = p;
       }
     }
     for (final p in filteredPage) {

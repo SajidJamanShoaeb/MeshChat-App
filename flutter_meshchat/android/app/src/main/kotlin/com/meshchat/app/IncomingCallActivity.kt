@@ -7,7 +7,10 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -48,6 +51,7 @@ class IncomingCallActivity : Activity() {
     private var elapsedSeconds: Int = 0
     private var isClosing: Boolean = false
     private var backInvokedCallback: Any? = null
+    private var ringtone: Ringtone? = null
 
     private lateinit var callerText: TextView
     private lateinit var statusTimerText: TextView
@@ -55,6 +59,19 @@ class IncomingCallActivity : Activity() {
     private lateinit var speakerBtn: Button
     private lateinit var acceptBtn: Button
     private lateinit var declineEndBtn: Button
+
+    private val autoExpireRunnable = Runnable {
+        if (!isActive && !isClosing) {
+            stopNativeRingtone()
+            MeshBackgroundService.cancelIncomingCallNotification(
+                context = applicationContext,
+                senderId = senderId,
+                callId = callId,
+                closeLockScreenUi = false,
+            )
+            closeAndReturnToLockScreen()
+        }
+    }
 
     private val timerTick = object : Runnable {
         override fun run() {
@@ -76,6 +93,8 @@ class IncomingCallActivity : Activity() {
 
         if (intent?.getBooleanExtra(EXTRA_AUTO_ANSWER, false) == true && !isActive) {
             handleAcceptClicked()
+        } else if (!isActive) {
+            startNativeRingtoneAndExpiry()
         }
     }
 
@@ -87,16 +106,46 @@ class IncomingCallActivity : Activity() {
         applyUiState()
         if (intent.getBooleanExtra(EXTRA_AUTO_ANSWER, false) && !isActive) {
             handleAcceptClicked()
+        } else if (!isActive) {
+            startNativeRingtoneAndExpiry()
         }
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(timerTick)
+        uiHandler.removeCallbacks(autoExpireRunnable)
+        stopNativeRingtone()
         unregisterBackGuard()
         if (activeInstanceRef?.get() === this) {
             activeInstanceRef = null
         }
         super.onDestroy()
+    }
+
+    private fun startNativeRingtoneAndExpiry() {
+        uiHandler.removeCallbacks(autoExpireRunnable)
+        uiHandler.postDelayed(autoExpireRunnable, 25_000L)
+        runCatching {
+            if (ringtone?.isPlaying == true) return
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            ringtone = RingtoneManager.getRingtone(applicationContext, uri)?.apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    isLooping = true
+                }
+                audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                play()
+            }
+        }
+    }
+
+    private fun stopNativeRingtone() {
+        uiHandler.removeCallbacks(autoExpireRunnable)
+        runCatching { ringtone?.stop() }
+        ringtone = null
     }
 
     @Suppress("DEPRECATION")
@@ -328,7 +377,9 @@ class IncomingCallActivity : Activity() {
         if (isClosing) return
         isActive = true
         elapsedSeconds = 0
+        stopNativeRingtone()
         MainActivity.stopActiveRinging()
+        MeshBackgroundService.stopBackgroundRingtone()
         MeshBackgroundService.cancelIncomingCallNotification(
             context = applicationContext,
             senderId = senderId,
@@ -347,7 +398,9 @@ class IncomingCallActivity : Activity() {
         if (isClosing) return
         isClosing = true
         uiHandler.removeCallbacks(timerTick)
+        stopNativeRingtone()
         MainActivity.stopActiveRinging()
+        MeshBackgroundService.stopBackgroundRingtone()
         if (!isActive) {
             MeshBackgroundService.handleDeclineFromNotification(
                 context = applicationContext,

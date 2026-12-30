@@ -32,6 +32,7 @@ enum MeshPacketType {
   voiceNote,
   groupCreate,
   groupMsg,
+  groupDelete,
   deleteMsg,
   msgReact,
   msgEdit,
@@ -541,6 +542,7 @@ class MeshGroup {
   final String ownerUsername;
   final String groupName;
   final String creatorUsername;
+  final String adminPeerId;
   final List<String> members;
   final String lastMessagePreview;
   final int lastActivityMs;
@@ -552,6 +554,7 @@ class MeshGroup {
     required this.ownerUsername,
     required this.groupName,
     required this.creatorUsername,
+    this.adminPeerId = '',
     required this.members,
     this.lastMessagePreview = '',
     required this.lastActivityMs,
@@ -561,8 +564,32 @@ class MeshGroup {
 
   String get peerKey => 'group:$groupId';
 
+  /// Returns true for temporary BLE transport placeholder IDs (e.g. ble_4cb7a3c0bc2c).
+  static bool isTemporaryBleId(String id) =>
+      id.trim().toLowerCase().startsWith('ble_');
+
+  /// Normalizes, deduplicates, and strips empty or raw ble_* transport IDs from group members.
+  static List<String> sanitizeMembers(Iterable<String> raw) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final entry in raw) {
+      final norm = entry.trim().toLowerCase();
+      if (norm.isEmpty || isTemporaryBleId(norm)) continue;
+      if (seen.add(norm)) out.add(norm);
+    }
+    return out;
+  }
+
+  /// Immutable creator/admin peerId (falls back to creatorUsername for legacy rows).
+  String get effectiveAdminPeerId => (adminPeerId.trim().isNotEmpty
+          ? adminPeerId
+          : creatorUsername)
+      .trim()
+      .toLowerCase();
+
   MeshGroup copyWith({
     String? groupName,
+    String? adminPeerId,
     List<String>? members,
     String? lastMessagePreview,
     int? lastActivityMs,
@@ -574,7 +601,8 @@ class MeshGroup {
       ownerUsername: ownerUsername,
       groupName: groupName ?? this.groupName,
       creatorUsername: creatorUsername,
-      members: members ?? this.members,
+      adminPeerId: adminPeerId ?? this.adminPeerId,
+      members: sanitizeMembers(members ?? this.members),
       lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
       lastActivityMs: lastActivityMs ?? this.lastActivityMs,
       unreadCount: unreadCount ?? this.unreadCount,
@@ -587,7 +615,8 @@ class MeshGroup {
         'owner_username': ownerUsername,
         'group_name': groupName,
         'creator_username': creatorUsername,
-        'members_json': jsonEncode(members),
+        'admin_peer_id': effectiveAdminPeerId,
+        'members_json': jsonEncode(sanitizeMembers(members)),
         'last_message_preview': lastMessagePreview,
         'last_activity_ms': lastActivityMs,
         'unread_count': unreadCount,
@@ -598,16 +627,18 @@ class MeshGroup {
     final rawMembers = map['members_json'] as String? ?? '[]';
     List<String> parsedMembers = const [];
     try {
-      parsedMembers = (jsonDecode(rawMembers) as List<dynamic>)
-          .map((e) => e.toString().trim().toLowerCase())
-          .where((e) => e.isNotEmpty)
-          .toList();
+      parsedMembers = sanitizeMembers(
+        (jsonDecode(rawMembers) as List<dynamic>).map((e) => e.toString()),
+      );
     } catch (_) {}
+    final creator = (map['creator_username'] as String?) ?? '';
+    final admin = (map['admin_peer_id'] as String?)?.trim() ?? '';
     return MeshGroup(
       groupId: map['group_id'] as String,
       ownerUsername: map['owner_username'] as String,
       groupName: map['group_name'] as String,
-      creatorUsername: (map['creator_username'] as String?) ?? '',
+      creatorUsername: creator,
+      adminPeerId: admin.isNotEmpty ? admin.toLowerCase() : creator.trim().toLowerCase(),
       members: parsedMembers,
       lastMessagePreview: (map['last_message_preview'] as String?) ?? '',
       lastActivityMs: (map['last_activity_ms'] as int?) ?? 0,
@@ -1479,6 +1510,9 @@ class VoiceCallState {
   final int queueDepth;
   final int queueCapacity;
   final int droppedPackets;
+  final bool isGroupCall;
+  final String groupId;
+  final int maxGroupCallHops;
 
   const VoiceCallState({
     this.phase = VoiceCallPhase.idle,
@@ -1505,8 +1539,11 @@ class VoiceCallState {
     this.isPausedForGsmCall = false,
     this.isBleFallback = false,
     this.queueDepth = 0,
-    this.queueCapacity = 3,
+    this.queueCapacity = 2,
     this.droppedPackets = 0,
+    this.isGroupCall = false,
+    this.groupId = '',
+    this.maxGroupCallHops = 2,
   });
 
   VoiceCallState copyWith({
@@ -1536,6 +1573,9 @@ class VoiceCallState {
     int? queueDepth,
     int? queueCapacity,
     int? droppedPackets,
+    bool? isGroupCall,
+    String? groupId,
+    int? maxGroupCallHops,
   }) {
     return VoiceCallState(
       phase: phase ?? this.phase,
@@ -1565,6 +1605,9 @@ class VoiceCallState {
       queueDepth: queueDepth ?? this.queueDepth,
       queueCapacity: queueCapacity ?? this.queueCapacity,
       droppedPackets: droppedPackets ?? this.droppedPackets,
+      isGroupCall: isGroupCall ?? this.isGroupCall,
+      groupId: groupId ?? this.groupId,
+      maxGroupCallHops: maxGroupCallHops ?? this.maxGroupCallHops,
     );
   }
 }

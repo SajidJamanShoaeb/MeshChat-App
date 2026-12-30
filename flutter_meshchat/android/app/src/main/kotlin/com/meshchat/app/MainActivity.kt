@@ -2977,11 +2977,27 @@ class MainActivity : FlutterFragmentActivity() {
         return kotlin.math.abs(lat) >= 0.0001 || kotlin.math.abs(lng) >= 0.0001
     }
 
-    private fun isHighPrecisionGpsLocation(loc: Location?): Boolean {
+    private fun isFreshGpsLocation(loc: Location?): Boolean {
         if (!isValidGpsLocation(loc) || loc == null) return false
+        val provider = loc.provider
+        if (!provider.isNullOrEmpty() && provider != LocationManager.GPS_PROVIDER) {
+            return false
+        }
+        val ageMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 &&
+            loc.elapsedRealtimeNanos > 0L
+        ) {
+            (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
+        } else {
+            System.currentTimeMillis() - loc.time
+        }
+        return ageMs in -2_000L..10_000L
+    }
+
+    private fun isHighPrecisionGpsLocation(loc: Location?): Boolean {
+        if (!isFreshGpsLocation(loc) || loc == null) return false
         if (!loc.hasAccuracy()) return false
         val acc = loc.accuracy
-        if (!acc.isFinite() || acc <= 0f || acc > 15f) return false
+        if (!acc.isFinite() || acc <= 0f || acc > 20f) return false
         if (loc.hasSpeed()) {
             val spd = loc.speed
             if (!spd.isFinite() || spd > 40f) return false
@@ -3023,49 +3039,26 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
-        fun tryLocationManager(): Location? {
+        fun tryFreshLocationManager(): Location? {
             val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
-            val gps = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+            // Read strictly from GPS_PROVIDER; reject any cached fix older than 10s or accuracy > 20m.
+            return runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
                 ?.takeIf { isHighPrecisionGpsLocation(it) }
-            return gps
         }
-
-        val fused = LocationServices.getFusedLocationProviderClient(this)
-        val cts = CancellationTokenSource()
 
         mainHandler.postDelayed({
             if (!replied.get()) {
-                cts.cancel()
-                complete(tryLocationManager())
+                complete(tryFreshLocationManager())
             }
         }, 5500)
 
-        runCatching {
-            fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
-                .addOnSuccessListener { loc ->
-                    if (isHighPrecisionGpsLocation(loc)) {
-                        complete(loc)
-                    } else {
-                        fused.lastLocation
-                            .addOnSuccessListener { last ->
-                                if (isHighPrecisionGpsLocation(last)) {
-                                    complete(last)
-                                } else {
-                                    requestSingleShotLocationManager { lmLoc ->
-                                        complete(lmLoc?.takeIf { isHighPrecisionGpsLocation(it) } ?: tryLocationManager())
-                                    }
-                                }
-                            }
-                            .addOnFailureListener {
-                                complete(tryLocationManager())
-                            }
-                    }
-                }
-                .addOnFailureListener {
-                    complete(tryLocationManager())
-                }
-        }.onFailure {
-            complete(tryLocationManager())
+        // Request fresh satellite fix directly from native GPS_PROVIDER (bypassing fused/network caches).
+        requestSingleShotLocationManager { lmLoc ->
+            if (isHighPrecisionGpsLocation(lmLoc)) {
+                complete(lmLoc)
+            } else {
+                complete(tryFreshLocationManager())
+            }
         }
     }
 
@@ -3125,7 +3118,8 @@ class MainActivity : FlutterFragmentActivity() {
                 if (!isHighPrecisionGpsLocation(location)) {
                     val prev = lastCachedGpsLocation
                     val nowMs = SystemClock.elapsedRealtime()
-                    if (prev != null && isValidGpsLocation(prev) && nowMs - lastCachedGpsEmitMs >= 3000L) {
+                    // Only reuse cached GPS if it is strictly fresh (<= 10s) and accurate (<= 20m).
+                    if (prev != null && isHighPrecisionGpsLocation(prev) && nowMs - lastCachedGpsEmitMs >= 3000L) {
                         lastCachedGpsEmitMs = nowMs
                         val cachedPayload = locationToMap(prev, isCached = true)
                         mainHandler.post {

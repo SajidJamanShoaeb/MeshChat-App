@@ -43,8 +43,8 @@ class NativeVoiceUdpEngine(private val context: Context) {
         const val PCM_FRAME_BYTES = 640 // 20ms @ 16kHz 16-bit mono
         const val PACKET_BYTES = HEADER_BYTES + PCM_FRAME_BYTES // 652 bytes
         const val MAGIC_MVC1 = 0x4D564331 // "MVC1"
-        const val MAX_QUEUE_FRAMES = 3 // 60ms hard cap
-        private const val TARGET_AFTER_OVERFLOW = 2 // drop oldest down to newest 2 frames
+        const val MAX_QUEUE_FRAMES = 2 // 40ms hard cap
+        private const val TARGET_AFTER_OVERFLOW = 1 // drop oldest down to newest 1 frame
         private const val SOCKET_BUFFER_BYTES = 16 * 1024
         private const val SOCKET_TIMEOUT_MS = 200
         private const val KEEPALIVE_INTERVAL_MS = 500L
@@ -310,10 +310,10 @@ class NativeVoiceUdpEngine(private val context: Context) {
                     return
                 }
             }
-            // Hard drop-oldest cap: if queue is already full (3 frames / 60ms),
-            // discard oldest frames immediately so only the newest 2 remain before inserting.
+            // Hard drop-oldest cap: when queue reaches 2 frames (40ms),
+            // discard oldest frame so only the newest previous + incoming remain (40ms max).
             if (queueCount >= MAX_QUEUE_FRAMES) {
-                val dropCount = (queueCount - (TARGET_AFTER_OVERFLOW - 1)).coerceAtLeast(1)
+                val dropCount = (queueCount - TARGET_AFTER_OVERFLOW).coerceAtLeast(1).coerceAtMost(queueCount)
                 val remaining = queueCount - dropCount
                 for (i in 0 until remaining) {
                     val dst = queueSlots[i]
@@ -548,7 +548,7 @@ class NativeVoiceUdpEngine(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuf <= 0) return null
-        val bufSize = (minBuf * 2).coerceAtLeast(PCM_FRAME_BYTES * 2)
+        val bufSize = minBuf.coerceAtLeast(PCM_FRAME_BYTES * 2)
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)

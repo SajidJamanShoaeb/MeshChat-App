@@ -26,9 +26,10 @@ class VoiceCallEngine extends ChangeNotifier {
   static const int _videoMagic = 0x4D435632; // "MCV2"
   static const int _headerBytes = 12; // magic(4) + seq(4) + timestampMs(4)
   static const int _videoHeaderBytes = 8; // magic(4) + seq(4)
-  // Hard 3-frame (60ms) drop-oldest ring buffer so delay can never build up.
-  static const int _maxJitterFrames = 3;
-  static const int _targetAfterOverflow = 2;
+  // Hard 2-frame (40ms) drop-oldest ring buffer so delay can never build up.
+  static const int _maxJitterFrames = 2;
+  static const int _targetAfterOverflow = 1;
+  static const int maxGroupCallHops = 2;
 
   VoiceCallState _state = const VoiceCallState();
   VoiceCallState get state => _state;
@@ -83,6 +84,8 @@ class VoiceCallEngine extends ChangeNotifier {
   int _seq = 0;
   bool _dirtyCounters = false;
   final Set<String> _handledCallIds = {};
+  final List<({String ip, int port})> _groupEndpoints = [];
+  final LinkedHashSet<String> _seenGroupAudioKeys = LinkedHashSet<String>();
 
   Uint8List _buildMvc1Packet(int seq, Uint8List? pcm) {
     final payloadLen = pcm?.length ?? 0;
@@ -124,6 +127,53 @@ class VoiceCallEngine extends ChangeNotifier {
 
   Future<bool> ensureVideoPermissions() {
     return PermissionService.requestVideoCallPermissions();
+  }
+
+  void setGroupCallActive({
+    required String callId,
+    required String groupId,
+    required String groupName,
+    required List<({String ip, int port})> endpoints,
+    String statusNote = '',
+  }) {
+    _groupEndpoints
+      ..clear()
+      ..addAll(endpoints);
+    _seenGroupAudioKeys.clear();
+    final primary = endpoints.isNotEmpty ? endpoints.first : null;
+    _state = VoiceCallState(
+      phase: VoiceCallPhase.outgoingRinging,
+      callId: callId,
+      peerUsername: 'group:$groupId',
+      peerDisplayName: groupName,
+      peerIp: primary?.ip,
+      peerUdpPort: primary?.port ?? defaultVoiceUdpPort,
+      isGroupCall: true,
+      groupId: groupId,
+      maxGroupCallHops: maxGroupCallHops,
+      hopCount: 1,
+      queueDepth: 0,
+      queueCapacity: _maxJitterFrames,
+      droppedPackets: 0,
+      statusNote: statusNote.isNotEmpty
+          ? statusNote
+          : 'Group call active (max $maxGroupCallHops hops)',
+    );
+    notifyListeners();
+    unawaited(
+      startActiveCall(
+        remoteIp: primary?.ip,
+        remotePort: primary?.port ?? defaultVoiceUdpPort,
+        isVideoCall: false,
+        isBleFallback: false,
+      ),
+    );
+  }
+
+  void updateGroupEndpoints(List<({String ip, int port})> endpoints) {
+    _groupEndpoints
+      ..clear()
+      ..addAll(endpoints);
   }
 
   void setOutgoingRinging({
@@ -664,6 +714,8 @@ class VoiceCallEngine extends ChangeNotifier {
     _pcmAccumBuf.clear();
     _bleAudioBatchBuf.clear();
     _bleBatchStartSeq = 0;
+    _groupEndpoints.clear();
+    _seenGroupAudioKeys.clear();
     _resetJitterBuffer();
     _lastVideoReceivedAt = null;
 
@@ -836,6 +888,16 @@ class VoiceCallEngine extends ChangeNotifier {
       }
 
       if (data.length > _headerBytes) {
+        if (_state.isGroupCall) {
+          final frameKey = '$remoteAddr:$packetSeq';
+          if (!_seenGroupAudioKeys.add(frameKey)) {
+            _droppedPackets++;
+            return true;
+          }
+          if (_seenGroupAudioKeys.length > 256) {
+            _seenGroupAudioKeys.remove(_seenGroupAudioKeys.first);
+          }
+        }
         final payload = Uint8List.sublistView(data, _headerBytes);
         if (!_state.isPausedForGsmCall) {
           _enqueueVoiceJitterFrame(packetSeq, payload);
@@ -903,7 +965,28 @@ class VoiceCallEngine extends ChangeNotifier {
 
         final targetIp = _state.peerIp;
         // Strict dedicated raw binary UDP on port 45460 — zero JSON, zero Base64, zero fallback.
-        if (targetIp != null && targetIp.isNotEmpty) {
+        if (_state.isGroupCall && _groupEndpoints.isNotEmpty) {
+          final frame = _buildMvc1Packet(seqNum, payload);
+          var anySent = false;
+          for (final ep in _groupEndpoints.toList()) {
+            try {
+              final sentBytes = _udpSocket?.send(
+                    frame,
+                    InternetAddress(ep.ip),
+                    ep.port > 0 ? ep.port : defaultVoiceUdpPort,
+                  ) ??
+                  0;
+              if (sentBytes > 0) anySent = true;
+            } catch (_) {}
+          }
+          if (anySent) {
+            _state = _state.copyWith(
+              packetsSent: _state.packetsSent + 1,
+              isBleFallback: false,
+            );
+            _dirtyCounters = true;
+          }
+        } else if (targetIp != null && targetIp.isNotEmpty) {
           final targetPort = _state.peerUdpPort > 0
               ? _state.peerUdpPort
               : defaultVoiceUdpPort;

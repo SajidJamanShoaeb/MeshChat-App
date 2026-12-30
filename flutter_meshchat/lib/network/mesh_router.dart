@@ -144,6 +144,7 @@ class MeshRouter {
         type == MeshPacketType.sosStop ||
         type == MeshPacketType.text ||
         type == MeshPacketType.groupMsg ||
+        type == MeshPacketType.groupDelete ||
         type == MeshPacketType.presence ||
         type == MeshPacketType.presencePing ||
         type == MeshPacketType.routeReq ||
@@ -162,6 +163,7 @@ class MeshRouter {
         packet.type == MeshPacketType.routeReq ||
         packet.type == MeshPacketType.groupCreate ||
         packet.type == MeshPacketType.groupMsg ||
+        packet.type == MeshPacketType.groupDelete ||
         packet.type == MeshPacketType.storyPost ||
         packet.type == MeshPacketType.storyView ||
         packet.type == MeshPacketType.peerGpsSync ||

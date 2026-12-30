@@ -773,13 +773,15 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _showAddMembersDialog(MeshGroup group) async {
-    final existing = group.members.map((e) => e.toLowerCase()).toSet();
-    final selfUser = widget.controller.account?.username.toLowerCase() ?? '';
+    final existing = MeshGroup.sanitizeMembers(group.members).toSet();
+    final selfUser = widget.controller.account?.username.trim().toLowerCase() ?? '';
     final candidateMap =
         <String, ({String displayName, String tag, bool verified})>{};
     for (final p in widget.controller.peers) {
-      final u = p.username.toLowerCase();
-      if (u != selfUser && !existing.contains(u)) {
+      final u = p.username.trim().toLowerCase();
+      if (u != selfUser &&
+          !MeshGroup.isTemporaryBleId(u) &&
+          !existing.contains(u)) {
         candidateMap[u] = (
           displayName: p.displayName,
           tag: p.shortTag,
@@ -788,8 +790,10 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     }
     for (final d in widget.controller.meshEngine.discoveredPeers) {
-      final u = d.username.toLowerCase();
-      if (u != selfUser && !u.startsWith('ble_') && !existing.contains(u)) {
+      final u = d.username.trim().toLowerCase();
+      if (u != selfUser &&
+          !MeshGroup.isTemporaryBleId(u) &&
+          !existing.contains(u)) {
         candidateMap.putIfAbsent(
           u,
           () => (
@@ -917,53 +921,91 @@ class _ChatScreenState extends State<ChatScreen> {
       if (action == 'add_members') {
         await _showAddMembersDialog(group);
       } else if (action == 'group_info') {
-        await showDialog<void>(
+        final cleanMembers = MeshGroup.sanitizeMembers(group.members);
+        final selfLower =
+            widget.controller.account?.username.trim().toLowerCase() ?? '';
+        final isAdmin = selfLower.isNotEmpty &&
+            selfLower == group.effectiveAdminPeerId;
+        final deleteForAll = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: Text('${group.groupName} (${group.members.length} members)'),
+            title: Text('${group.groupName} (${cleanMembers.length} members)'),
             content: SizedBox(
               width: 320,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 320),
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: group.members.length,
-                  itemBuilder: (ctx, idx) {
-                    final m = group.members[idx];
-                    final peer = widget.controller.findPeer(m);
-                    final isSelf = m.toLowerCase() ==
-                        (widget.controller.account?.username.toLowerCase() ?? '');
-                    final displayName = isSelf
-                        ? (widget.controller.account?.displayName ?? m)
-                        : (peer?.displayName ?? m);
-                    final tag = isSelf
-                        ? (widget.controller.account?.shortTag ??
-                            widget.controller.tagForPeer(m))
-                        : widget.controller.tagForPeer(m);
-                    final verified = isSelf || widget.controller.isVerifiedPeer(m);
-                    return ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.person_outline),
-                      title: PeerIdentityTitle(
-                        displayName: displayName,
-                        shortTag: tag,
-                        isVerified: verified,
-                        compactBadge: true,
-                      ),
-                      subtitle: Text(isSelf ? '@$m (You)' : '@$m'),
-                    );
-                  },
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 280),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: cleanMembers.length,
+                      itemBuilder: (ctx, idx) {
+                        final m = cleanMembers[idx];
+                        final peer = widget.controller.findPeer(m);
+                        final isSelf = m == selfLower;
+                        final isMemberAdmin = m == group.effectiveAdminPeerId;
+                        final displayName = isSelf
+                            ? (widget.controller.account?.displayName ?? m)
+                            : (peer?.displayName ?? m);
+                        final tag = isSelf
+                            ? (widget.controller.account?.shortTag ??
+                                widget.controller.tagForPeer(m))
+                            : widget.controller.tagForPeer(m);
+                        final verified =
+                            isSelf || widget.controller.isVerifiedPeer(m);
+                        return ListTile(
+                          dense: true,
+                          leading: Icon(
+                            isMemberAdmin
+                                ? Icons.admin_panel_settings_outlined
+                                : Icons.person_outline,
+                          ),
+                          title: PeerIdentityTitle(
+                            displayName: displayName,
+                            shortTag: tag,
+                            isVerified: verified,
+                            compactBadge: true,
+                          ),
+                          subtitle: Text(
+                            isSelf
+                                ? (isMemberAdmin ? '@$m (You • Admin)' : '@$m (You)')
+                                : (isMemberAdmin ? '@$m (Admin)' : '@$m'),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Group call limited to 2 hops',
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                ],
               ),
             ),
             actions: [
+              if (isAdmin)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Theme.of(ctx).colorScheme.error,
+                  ),
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('Delete Group for Everyone'),
+                ),
               TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
+                onPressed: () => Navigator.of(ctx).pop(false),
                 child: const Text('Close'),
               ),
             ],
           ),
         );
+        if (deleteForAll == true && mounted) {
+          await _handleChatMenu('delete_group_everyone');
+        }
       } else if (action == 'clear') {
         final confirm = await showDialog<bool>(
           context: context,
@@ -986,6 +1028,36 @@ class _ChatScreenState extends State<ChatScreen> {
         );
         if (confirm == true) {
           await widget.controller.clearGroupChat(group.groupId);
+        }
+      } else if (action == 'delete_group_everyone') {
+        final selfLower =
+            widget.controller.account?.username.trim().toLowerCase() ?? '';
+        if (selfLower != group.effectiveAdminPeerId) return;
+        final confirm = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Delete Group for Everyone?'),
+            content: Text(
+              'This broadcasts a signed deletion notice so "${group.groupName}" and its chat are removed on all reachable members\' devices.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(ctx).colorScheme.error,
+                  foregroundColor: Theme.of(ctx).colorScheme.onError,
+                ),
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Delete for Everyone'),
+              ),
+            ],
+          ),
+        );
+        if (confirm == true) {
+          await widget.controller.deleteGroupForEveryone(group);
         }
       } else if (action == 'delete_group') {
         final confirm = await showDialog<bool>(
@@ -1312,7 +1384,12 @@ class _ChatScreenState extends State<ChatScreen> {
                             : (groupTyping != null)
                                 ? groupTyping
                                 : group != null
-                                    ? '${group.members.length} members • @${group.members.take(4).join(", @")}${group.members.length > 4 ? "…" : ""}'
+                                    ? () {
+                                        final clean = MeshGroup.sanitizeMembers(
+                                          group.members,
+                                        );
+                                        return '${clean.length} members • @${clean.take(4).join(", @")}${clean.length > 4 ? "…" : ""}';
+                                      }()
                                     : peer!.reachability ==
                                             PeerReachability.directWifi
                                         ? '@${peer.username} • Online (Wi-Fi)'
@@ -1411,6 +1488,13 @@ class _ChatScreenState extends State<ChatScreen> {
                       );
                     },
                   ),
+                ] else if (group != null) ...[
+                  IconButton(
+                    tooltip: 'Group Voice Call (Max 2 Hops)',
+                    icon: const Icon(Icons.call),
+                    onPressed: () => widget.controller.meshEngine
+                        .startGroupVoiceCall(group),
+                  ),
                 ],
                 PopupMenuButton<String>(
                   tooltip: 'Chat Options',
@@ -1473,21 +1557,47 @@ class _ChatScreenState extends State<ChatScreen> {
                         title: Text('Clear Chat'),
                       ),
                     ),
-                    if (group != null)
-                      const PopupMenuItem(
+                    if (group != null) ...[
+                      if ((widget.controller.account?.username
+                                  .trim()
+                                  .toLowerCase() ??
+                              '') ==
+                          group.effectiveAdminPeerId)
+                        const PopupMenuItem(
+                          value: 'delete_group_everyone',
+                          child: ListTile(
+                            dense: true,
+                            leading: Icon(
+                              Icons.delete_sweep_outlined,
+                              color: Colors.red,
+                            ),
+                            title: Text(
+                              'Delete Group for Everyone',
+                              style: TextStyle(color: Colors.red),
+                            ),
+                          ),
+                        ),
+                      PopupMenuItem(
                         value: 'delete_group',
                         child: ListTile(
                           dense: true,
-                          leading: Icon(
+                          leading: const Icon(
                             Icons.delete_forever_outlined,
                             color: Colors.red,
                           ),
                           title: Text(
-                            'Delete Group & Chat',
-                            style: TextStyle(color: Colors.red),
+                            (widget.controller.account?.username
+                                        .trim()
+                                        .toLowerCase() ??
+                                    '') ==
+                                group.effectiveAdminPeerId
+                                ? 'Delete Local Copy'
+                                : 'Delete Group & Chat',
+                            style: const TextStyle(color: Colors.red),
                           ),
                         ),
-                      )
+                      ),
+                    ]
                     else ...[
                       const PopupMenuItem(
                         value: 'block_user',

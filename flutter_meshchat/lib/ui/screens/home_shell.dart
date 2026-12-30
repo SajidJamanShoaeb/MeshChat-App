@@ -1248,8 +1248,8 @@ class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
     final selfUser = controller.account?.username.toLowerCase() ?? '';
     final candidateMap = <String, ({String displayName, String tag, bool verified})>{};
     for (final p in controller.friends) {
-      final u = p.username.toLowerCase();
-      if (u != selfUser) {
+      final u = p.username.trim().toLowerCase();
+      if (u != selfUser && !MeshGroup.isTemporaryBleId(u)) {
         candidateMap[u] = (
           displayName: p.displayName,
           tag: p.shortTag,
@@ -1258,8 +1258,8 @@ class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
       }
     }
     for (final d in controller.meshEngine.discoveredPeers) {
-      final u = d.username.toLowerCase();
-      if (u != selfUser && !u.startsWith('ble_')) {
+      final u = d.username.trim().toLowerCase();
+      if (u != selfUser && !MeshGroup.isTemporaryBleId(u)) {
         candidateMap.putIfAbsent(
           u,
           () => (
@@ -1270,7 +1270,8 @@ class _ChatsAndFriendsPaneState extends State<_ChatsAndFriendsPane> {
         );
       }
     }
-    final candidateEntries = candidateMap.entries.toList();
+    final candidateEntries = candidateMap.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
     final selected = <String>{};
 
     await showDialog<void>(
@@ -1489,7 +1490,7 @@ class _GroupTile extends StatelessWidget {
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Text(
-                '${group.members.length} members',
+                '${MeshGroup.sanitizeMembers(group.members).length} members',
                 style: theme.textTheme.labelSmall?.copyWith(fontSize: 10),
               ),
             ),
@@ -1499,7 +1500,7 @@ class _GroupTile extends StatelessWidget {
           typingSummary ??
               (group.lastMessagePreview.isNotEmpty
                   ? group.lastMessagePreview
-                  : '@${group.members.join(", @")}'),
+                  : '@${MeshGroup.sanitizeMembers(group.members).join(", @")}'),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: typingSummary != null

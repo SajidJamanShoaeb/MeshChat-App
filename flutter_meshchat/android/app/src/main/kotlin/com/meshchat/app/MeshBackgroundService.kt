@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -371,6 +372,7 @@ class MeshBackgroundService : Service() {
             if (remoteIp.isEmpty() || isLocalInterfaceIp(remoteIp)) continue
             val len = packet.length
             if (len <= 0) continue
+            acquireWakeLock(durationMs = 4_000L)
             val raw = String(packet.data, packet.offset, len, Charsets.UTF_8)
             handleWireTextMessage(raw, remoteIp, packet.port)
         }
@@ -432,6 +434,7 @@ class MeshBackgroundService : Service() {
                 if (frameLen <= 0 || frameLen > MAX_TCP_FRAME_BYTES) break
                 val payloadBytes = ByteArray(frameLen)
                 input.readFully(payloadBytes)
+                acquireWakeLock(durationMs = 4_000L)
                 val jsonStr = String(payloadBytes, Charsets.UTF_8)
                 handleMeshPacketJson(jsonStr, remoteIp, remotePort)
             }
@@ -1150,6 +1153,58 @@ class MeshBackgroundService : Service() {
         private var lastBleAlertMs: Long = 0L
 
         @Volatile
+        private var bgRingtone: Ringtone? = null
+
+        @Volatile
+        private var screenWakeLock: PowerManager.WakeLock? = null
+
+        fun stopBackgroundRingtone() {
+            runCatching { bgRingtone?.stop() }
+            bgRingtone = null
+            runCatching {
+                if (screenWakeLock?.isHeld == true) screenWakeLock?.release()
+            }
+            screenWakeLock = null
+        }
+
+        private fun startBackgroundRingtone(context: Context) {
+            runCatching {
+                if (bgRingtone?.isPlaying == true) return
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                bgRingtone = RingtoneManager.getRingtone(context.applicationContext, uri)?.apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        isLooping = true
+                    }
+                    audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    play()
+                }
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun wakeScreenForIncomingCall(context: Context) {
+            runCatching {
+                val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    ?: return
+                if (screenWakeLock == null) {
+                    screenWakeLock = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                            PowerManager.ON_AFTER_RELEASE,
+                        "MeshChat::IncomingCallScreenWake"
+                    ).apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                screenWakeLock?.acquire(8_000L)
+            }
+        }
+
+        @Volatile
         private var transientIncomingCall: TransientIncomingCall? = null
 
         @Volatile
@@ -1408,6 +1463,29 @@ class MeshBackgroundService : Service() {
             activeCallPeerId = cleanSenderId
             activeCallId = callId
             nm.notify(notifId, builder.build())
+
+            if (!silent) {
+                startBackgroundRingtone(appCtx)
+            }
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val screenOff = pm != null && !pm.isInteractive
+            if (isLocked || screenOff || !isFlutterUiActive) {
+                wakeScreenForIncomingCall(appCtx)
+                runCatching {
+                    val fullScreenIntent = Intent(appCtx, IncomingCallActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                        putExtra(EXTRA_LAUNCH_CONVERSATION, convKey)
+                        putExtra(IncomingCallActivity.EXTRA_CALLER_NAME, callerLabel)
+                        putExtra(EXTRA_CALL_ID, callId)
+                        putExtra(IncomingCallActivity.EXTRA_IS_VIDEO, isVideo)
+                        putExtra(IncomingCallActivity.EXTRA_AUTO_ANSWER, false)
+                    }
+                    appCtx.startActivity(fullScreenIntent)
+                }
+            }
         }
 
         fun cancelIncomingCallNotification(
@@ -1416,6 +1494,7 @@ class MeshBackgroundService : Service() {
             callId: String? = null,
             closeLockScreenUi: Boolean = true,
         ) {
+            stopBackgroundRingtone()
             val appCtx = context.applicationContext
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val cleanSender = senderId?.trim()?.lowercase().orEmpty()

@@ -97,6 +97,17 @@ class _VoiceCallOverlayState extends State<VoiceCallOverlay> {
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
+                  if (call.isGroupCall) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Group call limited to ${call.maxGroupCallHops} hops',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant
+                            .withValues(alpha: 0.72),
+                      ),
+                    ),
+                  ],
                 ],
                 if (call.isPausedForGsmCall) ...[
                   const SizedBox(height: 10),

@@ -149,6 +149,7 @@ class WifiMeshEngine extends ChangeNotifier {
   static const int mediaRelayBurstLimitBytes = MeshPacket.relaySegmentSizeBytes;
   static const int mediaRelayCooldownMs = 20000;
   static const int callInviteMaxAgeMs = 25000;
+  static const int maxGroupCallHops = 2;
   static const int wakeFlagChat = 1;
   static const int wakeFlagMedia = 2;
   static const int wakeFlagCall = 3;
@@ -188,6 +189,10 @@ class WifiMeshEngine extends ChangeNotifier {
   final Map<String, int> _fullClusterGoExpiryMs = {};
   final Map<String, int> _lastPeerDbWriteMs = {};
   final Set<String> _inFlightTcpConnects = {};
+  final Set<String> _inFlightTcpHosts = {};
+  final Set<String> _seenGroupCallKeys = {};
+  Timer? _peerListNotifyTimer;
+  bool _peerListNotifyPending = false;
   final Map<String, int> _lastTcpAttemptMs = {};
   final Map<String, int> _lastUdpReplyMs = {};
 
@@ -289,6 +294,7 @@ class WifiMeshEngine extends ChangeNotifier {
   Function(String peerUsername)? onMessagesUpdated;
   Function()? onPeersUpdated;
   Function()? onGroupsUpdated;
+  Function(String groupId)? onGroupDeleted;
   Function()? onStoriesUpdated;
   Function(SosAlertInfo alert)? onSosAlertReceived;
   Function(String senderUsername)? onSosStopReceived;
@@ -488,7 +494,12 @@ class WifiMeshEngine extends ChangeNotifier {
               now.difference(p.lastSeen).inSeconds <= expiry,
         )
         .toList()
-      ..sort((a, b) => b.lastSeenMs.compareTo(a.lastSeenMs));
+      ..sort(
+        (a, b) => a.username
+            .trim()
+            .toLowerCase()
+            .compareTo(b.username.trim().toLowerCase()),
+      );
   }
   List<MeshRouteEntry> get activeRoutes => _router.allRoutes;
   int get queuedRelayCount => _relayIngressQueue.length;
@@ -1356,6 +1367,11 @@ class WifiMeshEngine extends ChangeNotifier {
     _sosBroadcastTimer = null;
     _wakeupWindowTimer?.cancel();
     _wakeupWindowTimer = null;
+    _peerListNotifyTimer?.cancel();
+    _peerListNotifyTimer = null;
+    _peerListNotifyPending = false;
+    _inFlightTcpHosts.clear();
+    _seenGroupCallKeys.clear();
     for (final t in _probabilisticRelayTimers.values) {
       t.cancel();
     }
@@ -2436,14 +2452,25 @@ class WifiMeshEngine extends ChangeNotifier {
 
     var targetKey = normUser;
     if (bleDeviceId != null && bleDeviceId.isNotEmpty) {
-      for (final entry in _discoveredPeers.entries) {
-        if (entry.key == normUser) break;
-        if (entry.value.bleDeviceId == bleDeviceId ||
-            (!normUser.startsWith('ble_') &&
-                normUser.length >= 16 &&
-                entry.key.startsWith(normUser))) {
-          targetKey = entry.key;
-          break;
+      if (normUser.startsWith('ble_')) {
+        final canonical = _bleService.canonicalUsernameForDevice(bleDeviceId);
+        if (canonical != null && canonical.isNotEmpty) {
+          targetKey = canonical;
+          _discoveredPeers.remove(normUser);
+        }
+      }
+      if (targetKey == normUser) {
+        for (final entry in _discoveredPeers.entries.toList()) {
+          if (entry.key == normUser) break;
+          if (entry.value.bleDeviceId == bleDeviceId ||
+              (!normUser.startsWith('ble_') &&
+                  normUser.length >= 16 &&
+                  entry.key.startsWith(normUser))) {
+            if (!entry.key.startsWith('ble_')) {
+              targetKey = entry.key;
+              break;
+            }
+          }
         }
       }
     }
@@ -2563,7 +2590,25 @@ class WifiMeshEngine extends ChangeNotifier {
         tcpPort: (tcpPort ?? 0) > 0 ? tcpPort : null,
         udpPort: (udpPort ?? 0) > 0 ? udpPort : null,
       );
+      _schedulePeerListNotify();
     }
+  }
+
+  /// Throttles peer list UI rebuilds to at most once every 500ms so cards stay stable.
+  void _schedulePeerListNotify() {
+    if (_peerListNotifyTimer != null) {
+      _peerListNotifyPending = true;
+      return;
+    }
+    notifyListeners();
+    _peerListNotifyPending = false;
+    _peerListNotifyTimer = Timer(const Duration(milliseconds: 500), () {
+      _peerListNotifyTimer = null;
+      if (_peerListNotifyPending) {
+        _peerListNotifyPending = false;
+        notifyListeners();
+      }
+    });
   }
 
   Future<void> _checkPeerHeartbeats() async {
@@ -2872,45 +2917,61 @@ class WifiMeshEngine extends ChangeNotifier {
 
   Future<void> _onBlePeerDiscovered(BleDiscoveredPeer peer) async {
     final self = _account;
-    if (self == null ||
-        peer.username == self.username ||
-        isPeerBlocked(peer.username)) {
+    if (self == null) return;
+    final rawUser = peer.username.trim().toLowerCase();
+    final canonical = MeshGroup.isTemporaryBleId(rawUser)
+        ? _bleService.canonicalUsernameForDevice(peer.deviceId)
+        : rawUser;
+    final effectiveUser = (canonical != null && canonical.isNotEmpty)
+        ? canonical
+        : rawUser;
+    if (effectiveUser.isEmpty ||
+        effectiveUser == self.username.toLowerCase() ||
+        isPeerBlocked(effectiveUser)) {
       return;
     }
-    _mergeDiscoveredPeer(
-      username: peer.username,
-      displayName: peer.displayName,
-      bleDeviceId: peer.deviceId,
-      transportTag: 'BLE',
-      tcpPort: 0,
-    );
+    final isPlaceholder = MeshGroup.isTemporaryBleId(effectiveUser);
+    if (!isPlaceholder) {
+      _mergeDiscoveredPeer(
+        username: effectiveUser,
+        displayName: peer.displayName == rawUser ? effectiveUser : peer.displayName,
+        bleDeviceId: peer.deviceId,
+        transportTag: 'BLE',
+        tcpPort: 0,
+      );
+    }
     // Keep BLE strictly isolated from Wi-Fi routes: update ONLY bleDeviceId while
     // preserving locked/existing wifiIp and active Wi-Fi reachability.
-    final lockedIp = _resolveLockedWifiIp(peer.username);
-    final hasWifiOrSocket = lockedIp != null ||
-        _hasWifiRouteForPeer(peer.username) ||
-        _hasLiveTcpSocketForPeer(peer.username);
-    final existing = await db.getPeer(self.username, peer.username);
-    if (existing != null) {
-      await _upsertPeerReachability(
-        username: peer.username,
-        displayName: peer.displayName,
-        publicKey: '',
-        reachability: existing.reachability == PeerReachability.meshRelay
-            ? PeerReachability.meshRelay
-            : PeerReachability.directWifi,
-        hopCount: existing.hopCount > 0 ? existing.hopCount : 1,
-        wifiIp: lockedIp ?? existing.effectiveWifiIp,
-        bleDeviceId: peer.deviceId,
-        deviceAddress: existing.deviceAddress ?? 'ble:${peer.deviceId}',
-      );
+    final lockedIp = isPlaceholder ? null : _resolveLockedWifiIp(effectiveUser);
+    final hasWifiOrSocket = !isPlaceholder &&
+        (lockedIp != null ||
+            _hasWifiRouteForPeer(effectiveUser) ||
+            _hasLiveTcpSocketForPeer(effectiveUser));
+    if (!isPlaceholder) {
+      final existing = await db.getPeer(self.username, effectiveUser);
+      if (existing != null) {
+        await _upsertPeerReachability(
+          username: effectiveUser,
+          displayName: peer.displayName == rawUser ? existing.displayName : peer.displayName,
+          publicKey: '',
+          reachability: existing.reachability == PeerReachability.meshRelay
+              ? PeerReachability.meshRelay
+              : PeerReachability.directWifi,
+          hopCount: existing.hopCount > 0 ? existing.hopCount : 1,
+          wifiIp: lockedIp ?? existing.effectiveWifiIp,
+          bleDeviceId: peer.deviceId,
+          deviceAddress: existing.deviceAddress ?? 'ble:${peer.deviceId}',
+        );
+      }
     }
     if (Platform.isAndroid && !hasWifiOrSocket) {
       unawaited(_bleService.connectAndHandshake(peer.deviceId, force: false));
     }
-    _notifyNeighborInRange(peer.username);
-    unawaited(_flushPendingRelayQueue());
-    notifyListeners();
+    if (!isPlaceholder) {
+      _notifyNeighborInRange(effectiveUser);
+      unawaited(_flushPendingRelayQueue());
+      _schedulePeerListNotify();
+    }
   }
 
   Future<void> _onBleFrameReceived(BleIncomingFrame frame) async {
@@ -3576,8 +3637,14 @@ class WifiMeshEngine extends ChangeNotifier {
         (event) {
           if (event != RawSocketEvent.read) return;
           while (true) {
-            final dg = boundSock.receive();
+            Datagram? dg;
+            try {
+              dg = boundSock.receive();
+            } catch (_) {
+              break;
+            }
             if (dg == null) break;
+            try {
             final senderIp = dg.address.address;
             if (_localIps.contains(senderIp)) continue;
             final self = _account;
@@ -3764,6 +3831,7 @@ class WifiMeshEngine extends ChangeNotifier {
                 );
               }
             }
+            } catch (_) {}
           }
         },
         onError: (_) {},
@@ -4194,6 +4262,86 @@ class WifiMeshEngine extends ChangeNotifier {
         );
         unawaited(voiceCallEngine.endCall('Call ended by @$senderId'));
         notifyListeners();
+      } else if (type == 'GROUP_CALL_INVITE') {
+        final hopCount = (map['hopCount'] as num?)?.toInt() ?? 0;
+        if (hopCount >= maxGroupCallHops) {
+          return;
+        }
+        final groupId = (map['groupId'] as String? ?? '').trim();
+        final groupName = (map['groupName'] as String? ?? 'Group Call').trim();
+        if (groupId.isEmpty || callId.isEmpty) return;
+        final dedupKey = '$callId:$senderId';
+        if (_seenGroupCallKeys.contains(dedupKey)) return;
+        _seenGroupCallKeys.add(dedupKey);
+        if (_seenGroupCallKeys.length > 256) {
+          _seenGroupCallKeys.remove(_seenGroupCallKeys.first);
+        }
+        final sigTs = (map['timestamp'] as num?)?.toInt() ?? 0;
+        if (sigTs > 0 &&
+            (DateTime.now().millisecondsSinceEpoch - sigTs) > callInviteMaxAgeMs) {
+          return;
+        }
+        unawaited(() async {
+          final group = await db.getGroup(self.username, groupId);
+          if (group == null) return;
+          final endpointIp = senderIp;
+          final endpointPort = udpAudioPort > 0
+              ? udpAudioPort
+              : VoiceCallEngine.defaultVoiceUdpPort;
+          final cur = voiceCallEngine.state;
+          if (cur.phase == VoiceCallPhase.idle) {
+            await voiceCallEngine.ensureSocketBound();
+            voiceCallEngine.setGroupCallActive(
+              callId: callId,
+              groupId: groupId,
+              groupName: group.groupName.isNotEmpty ? group.groupName : groupName,
+              endpoints: [(ip: endpointIp, port: endpointPort)],
+              statusNote: 'Group call active • Max $maxGroupCallHops hops',
+            );
+            notifyListeners();
+          } else if (cur.isGroupCall && cur.groupId == groupId) {
+            voiceCallEngine.updateGroupEndpoints(
+              [(ip: endpointIp, port: endpointPort)],
+            );
+          }
+          // Relay at most once more when strictly below maxGroupCallHops (2)
+          if (hopCount + 1 < maxGroupCallHops) {
+            final relayPayload = Map<String, dynamic>.from(map)
+              ..['hopCount'] = hopCount + 1;
+            for (final member in MeshGroup.sanitizeMembers(group.members)) {
+              if (member == self.username.toLowerCase() || member == senderId) {
+                continue;
+              }
+              final target = _resolvePeerDirectTarget(member);
+              if (target != null && _isValidIpv4(target.ip)) {
+                unawaited(
+                  _sendUdpSignal(
+                    target.ip,
+                    relayPayload,
+                    port: target.udpPort,
+                  ),
+                );
+              }
+            }
+          }
+        }());
+      } else if (type == 'GROUP_CALL_END') {
+        final hopCount = (map['hopCount'] as num?)?.toInt() ?? 0;
+        if (hopCount >= maxGroupCallHops) return;
+        final groupId = (map['groupId'] as String? ?? '').trim();
+        final dedupKey = 'end:$callId:$senderId';
+        if (_seenGroupCallKeys.contains(dedupKey)) return;
+        _seenGroupCallKeys.add(dedupKey);
+        if (_seenGroupCallKeys.length > 256) {
+          _seenGroupCallKeys.remove(_seenGroupCallKeys.first);
+        }
+        final cur = voiceCallEngine.state;
+        if (cur.isGroupCall &&
+            (cur.callId == callId ||
+                (groupId.isNotEmpty && cur.groupId == groupId))) {
+          unawaited(voiceCallEngine.endCall('Group call ended by @$senderId'));
+          notifyListeners();
+        }
       }
     } catch (_) {}
   }
@@ -4330,6 +4478,8 @@ class WifiMeshEngine extends ChangeNotifier {
     if (_activeSockets.values.any((s) => !s.closed && s.remoteIp == host)) {
       return true;
     }
+    // Cap concurrent outbound TCP connects per peer IP to 1 to prevent 3+ node storms.
+    if (_inFlightTcpHosts.contains(host)) return false;
     final key = '$host:$port';
     if (_inFlightTcpConnects.contains(key)) return false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -4337,6 +4487,7 @@ class WifiMeshEngine extends ChangeNotifier {
     if (nowMs - lastAttempt < 2000) return false;
     _lastTcpAttemptMs[key] = nowMs;
     _inFlightTcpConnects.add(key);
+    _inFlightTcpHosts.add(host);
     try {
       final socket = await Socket.connect(
         host,
@@ -4349,6 +4500,7 @@ class WifiMeshEngine extends ChangeNotifier {
       return false;
     } finally {
       _inFlightTcpConnects.remove(key);
+      _inFlightTcpHosts.remove(host);
     }
   }
 
@@ -4375,6 +4527,20 @@ class WifiMeshEngine extends ChangeNotifier {
 
     final remoteIp = socket.remoteAddress.address;
     final linkId = '$remoteIp:${socket.remotePort}';
+    // Cap to 1 active TCP session per peer IP so 3+ devices never duplicate connections.
+    final staleLinks = _activeSockets.entries
+        .where((e) => e.key != linkId && e.value.remoteIp == remoteIp)
+        .map((e) => e.key)
+        .toList();
+    for (final oldLink in staleLinks) {
+      final oldSession = _activeSockets.remove(oldLink);
+      if (oldSession != null) {
+        oldSession.closed = true;
+        try {
+          oldSession.socket.destroy();
+        } catch (_) {}
+      }
+    }
     final session = _SocketSession(
       linkId: linkId,
       socket: socket,
@@ -4389,6 +4555,7 @@ class WifiMeshEngine extends ChangeNotifier {
 
     socket.listen(
       (chunk) {
+        try {
         buffer.add(chunk);
         final decodedPackets = <MeshPacket>[];
 
@@ -4440,7 +4607,8 @@ class WifiMeshEngine extends ChangeNotifier {
                       packet.type == MeshPacketType.sosAlert ||
                       packet.type == MeshPacketType.sosStop ||
                       packet.type == MeshPacketType.groupMsg ||
-                      packet.type == MeshPacketType.groupCreate));
+                      packet.type == MeshPacketType.groupCreate ||
+                      packet.type == MeshPacketType.groupDelete));
           if (isDirectOrSession) {
             session.queue = session.queue
                 .then((_) => _processIncomingPacket(linkId, packet))
@@ -4453,6 +4621,7 @@ class WifiMeshEngine extends ChangeNotifier {
             _enqueueRateLimitedRelay(fromLinkId: linkId, packet: packet);
           }
         }
+        } catch (_) {}
       },
       onDone: () => _onSocketClosed(linkId),
       onError: (_) => _onSocketClosed(linkId),
@@ -4700,9 +4869,33 @@ class WifiMeshEngine extends ChangeNotifier {
     int linkRssiDbm = -50,
     String? directSocketIp,
   }) async {
+    try {
+      await _processIncomingPacketGuarded(
+        fromLinkId,
+        packet,
+        linkRssiDbm: linkRssiDbm,
+        directSocketIp: directSocketIp,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _processIncomingPacketGuarded(
+    String fromLinkId,
+    MeshPacket packet, {
+    int linkRssiDbm = -50,
+    String? directSocketIp,
+  }) async {
     final self = _account;
     if (self == null) return;
     if (packet.senderId.isNotEmpty && isPeerBlocked(packet.senderId)) {
+      return;
+    }
+    // Enforce strict packet deduplication BEFORE echoing/forwarding across 3+ nodes.
+    if (packet.type != MeshPacketType.hello &&
+        packet.type != MeshPacketType.heartbeat &&
+        packet.type != MeshPacketType.peerOffline &&
+        packet.packetId.isNotEmpty &&
+        _router.hasSeenRecently(packet.packetId)) {
       return;
     }
 
@@ -5233,6 +5426,11 @@ class WifiMeshEngine extends ChangeNotifier {
 
     if (packet.type == MeshPacketType.groupCreate) {
       await _handleIncomingGroupCreate(self, packet);
+      return;
+    }
+
+    if (packet.type == MeshPacketType.groupDelete) {
+      await _handleIncomingGroupDelete(self, packet);
       return;
     }
 
@@ -6484,17 +6682,19 @@ class WifiMeshEngine extends ChangeNotifier {
     MeshPacket packet,
   ) async {
     if (packet.groupId.isEmpty) return;
-    final members = packet.groupMembers
-        .map((e) => e.trim().toLowerCase())
-        .where((e) => e.isNotEmpty)
-        .toSet();
+    final members = MeshGroup.sanitizeMembers(packet.groupMembers).toSet();
     if (!members.contains(self.username.toLowerCase())) return;
 
     final existing = await db.getGroup(self.username, packet.groupId);
-    final mergedMembers = <String>{
+    final mergedMembers = MeshGroup.sanitizeMembers([
       ...?existing?.members,
       ...members,
-    }.toList();
+    ]);
+    final meta = _decodeMetadata(packet.metadataJson);
+    final metaAdmin = (meta['adminPeerId'] as String?)?.trim().toLowerCase() ?? '';
+    final resolvedAdmin = existing != null && existing.effectiveAdminPeerId.isNotEmpty
+        ? existing.effectiveAdminPeerId
+        : (metaAdmin.isNotEmpty ? metaAdmin : packet.senderId.trim().toLowerCase());
     await db.upsertGroup(
       MeshGroup(
         groupId: packet.groupId,
@@ -6503,6 +6703,7 @@ class WifiMeshEngine extends ChangeNotifier {
             ? packet.groupName
             : (existing?.groupName ?? 'Mesh Group'),
         creatorUsername: existing?.creatorUsername ?? packet.senderId,
+        adminPeerId: resolvedAdmin,
         members: mergedMembers,
         lastMessagePreview: existing?.lastMessagePreview ?? 'Group created',
         lastActivityMs: existing?.lastActivityMs ?? packet.timestamp,
@@ -6513,6 +6714,37 @@ class WifiMeshEngine extends ChangeNotifier {
     _appendEvent(
       'Group synced: ${packet.groupName} (${mergedMembers.length} members)',
     );
+    onGroupsUpdated?.call();
+    notifyListeners();
+  }
+
+  Future<void> _handleIncomingGroupDelete(
+    LocalAccount self,
+    MeshPacket packet,
+  ) async {
+    final meta = _decodeMetadata(packet.metadataJson);
+    final groupId = (packet.groupId.isNotEmpty
+            ? packet.groupId
+            : (meta['groupId'] as String? ?? ''))
+        .trim();
+    if (groupId.isEmpty) return;
+    final existing = await db.getGroup(self.username, groupId);
+    if (existing == null) return;
+    final metaAdmin = (meta['adminPeerId'] as String?)?.trim().toLowerCase() ?? '';
+    final senderNorm = packet.senderId.trim().toLowerCase();
+    final storedAdmin = existing.effectiveAdminPeerId;
+    if (storedAdmin.isEmpty || senderNorm != storedAdmin || metaAdmin != storedAdmin) {
+      _appendEvent(
+        'Ignored unauthorized GROUP_DELETE for $groupId from @$senderNorm',
+      );
+      return;
+    }
+    await db.deleteGroupAndChat(
+      ownerUsername: self.username,
+      groupId: groupId,
+    );
+    _appendEvent('Group "${existing.groupName}" deleted by admin @$senderNorm');
+    onGroupDeleted?.call(groupId);
     onGroupsUpdated?.call();
     notifyListeners();
   }
@@ -6630,10 +6862,10 @@ class WifiMeshEngine extends ChangeNotifier {
       }
     }
 
-    final mergedMembers = <String>{
+    final mergedMembers = MeshGroup.sanitizeMembers([
       ...?existing?.members,
       ...members,
-    }.toList();
+    ]);
     final unread = _activeChatPeerId == groupKey
         ? 0
         : (existing?.unreadCount ?? 0) + 1;
@@ -6645,6 +6877,7 @@ class WifiMeshEngine extends ChangeNotifier {
             ? packet.groupName
             : (existing?.groupName ?? 'Mesh Group'),
         creatorUsername: existing?.creatorUsername ?? packet.senderId,
+        adminPeerId: existing?.effectiveAdminPeerId ?? packet.senderId,
         members: mergedMembers,
         lastMessagePreview: '@${packet.senderId}: ${_previewForKind(kind, previewText)}',
         lastActivityMs: packet.timestamp,
@@ -8615,6 +8848,7 @@ class WifiMeshEngine extends ChangeNotifier {
   Future<void> sendGroupCreate(MeshGroup group) async {
     final self = _account;
     if (self == null) return;
+    final cleanMembers = MeshGroup.sanitizeMembers(group.members);
     final pkt = await _signPacket(
       self,
       MeshPacket(
@@ -8631,7 +8865,8 @@ class WifiMeshEngine extends ChangeNotifier {
         pathTrace: [self.username.toLowerCase()],
         groupId: group.groupId,
         groupName: group.groupName,
-        groupMembers: group.members,
+        groupMembers: cleanMembers,
+        metadataJson: jsonEncode({'adminPeerId': group.effectiveAdminPeerId}),
         senderIp: _localIp,
         senderTcpPort: meshTcpPort,
         senderUdpPort: meshUdpPort,
@@ -8643,8 +8878,8 @@ class WifiMeshEngine extends ChangeNotifier {
     for (final linkId in _activeSockets.keys.toList()) {
       _sendFrame(linkId, tcpBytes);
     }
-    for (final member in group.members) {
-      if (member == self.username) continue;
+    for (final member in cleanMembers) {
+      if (member == self.username.toLowerCase()) continue;
       unawaited(_sendPacketToDirectTarget(member, pkt));
     }
     unawaited(
@@ -8654,8 +8889,8 @@ class WifiMeshEngine extends ChangeNotifier {
       }),
     );
 
-    for (final member in group.members) {
-      if (member == self.username) continue;
+    for (final member in cleanMembers) {
+      if (member == self.username.toLowerCase()) continue;
       final online = _router.getRoute(member) != null ||
           _hasWifiRouteForPeer(member) ||
           _bleService.deviceIdForUsername(member) != null;
@@ -8663,6 +8898,136 @@ class WifiMeshEngine extends ChangeNotifier {
         await _enqueuePendingRelayPacket(pkt, targetPeerId: member);
       }
     }
+  }
+
+  Future<void> sendGroupDelete(MeshGroup group) async {
+    final self = _account;
+    if (self == null) return;
+    final adminId = group.effectiveAdminPeerId;
+    if (self.username.trim().toLowerCase() != adminId) return;
+    final cleanMembers = MeshGroup.sanitizeMembers(group.members);
+    final pkt = await _signPacket(
+      self,
+      MeshPacket(
+        packetId: 'grpdel_${group.groupId}_${DateTime.now().millisecondsSinceEpoch}',
+        type: MeshPacketType.groupDelete,
+        senderId: self.username,
+        senderName: self.displayName,
+        senderPublicKey: self.publicKeyBase64,
+        receiverId: 'ALL',
+        hopCount: 0,
+        maxHops: _effectiveOutgoingMaxHops,
+        visitedNodes: [self.username],
+        pathTrace: [self.username.toLowerCase()],
+        groupId: group.groupId,
+        groupName: group.groupName,
+        groupMembers: cleanMembers,
+        metadataJson: jsonEncode({
+          'groupId': group.groupId,
+          'adminPeerId': adminId,
+        }),
+        senderIp: _localIp,
+        senderTcpPort: meshTcpPort,
+        senderUdpPort: meshUdpPort,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    _router.markPacketSeenLocally(pkt.packetId);
+    final tcpBytes = pkt.toJsonBytes();
+    for (final linkId in _activeSockets.keys.toList()) {
+      _sendFrame(linkId, tcpBytes);
+    }
+    for (final member in cleanMembers) {
+      if (member == self.username.toLowerCase()) continue;
+      unawaited(_sendPacketToDirectTarget(member, pkt));
+    }
+    unawaited(
+      _bleService.broadcastRawFrameToBleOnlyPeers({
+        't': 'mesh_pkt',
+        'pkt': pkt.toJson(),
+      }),
+    );
+    _appendEvent('Broadcast GROUP_DELETE for "${group.groupName}"');
+  }
+
+  Future<void> startGroupVoiceCall(MeshGroup group) async {
+    final self = _account;
+    if (self == null) return;
+    final hasMic = await voiceCallEngine.ensureMicPermission();
+    if (!hasMic) {
+      _appendEvent('Group voice call blocked: microphone permission denied');
+      return;
+    }
+    final localVoicePort = await voiceCallEngine.ensureSocketBound();
+    final callId = const Uuid().v4();
+    final selfLower = self.username.trim().toLowerCase();
+    final members = MeshGroup.sanitizeMembers(group.members)
+        .where((m) => m != selfLower)
+        .toList();
+
+    final endpoints = <({String ip, int port})>[];
+    var skippedBeyondTwoHops = false;
+    for (final member in members) {
+      final route = _router.getRoute(member);
+      if (route != null && route.hopCount > maxGroupCallHops) {
+        skippedBeyondTwoHops = true;
+        continue;
+      }
+      final target = _resolvePeerDirectTarget(member);
+      final ip = target?.ip ?? _resolveLockedWifiIp(member);
+      if (ip != null && _isValidIpv4(ip)) {
+        endpoints.add((ip: ip, port: VoiceCallEngine.defaultVoiceUdpPort));
+      } else {
+        skippedBeyondTwoHops = true;
+      }
+    }
+
+    final statusNote = skippedBeyondTwoHops
+        ? 'Group call active • Group call limited to $maxGroupCallHops hops'
+        : 'Group call active (${endpoints.length} ready • max $maxGroupCallHops hops)';
+
+    voiceCallEngine.setGroupCallActive(
+      callId: callId,
+      groupId: group.groupId,
+      groupName: group.groupName,
+      endpoints: endpoints,
+      statusNote: statusNote,
+    );
+    notifyListeners();
+
+    final signalPayload = <String, dynamic>{
+      'type': 'GROUP_CALL_INVITE',
+      'callId': callId,
+      'groupId': group.groupId,
+      'groupName': group.groupName,
+      'senderId': self.username,
+      'senderName': self.displayName,
+      'voiceUdpPort': localVoicePort,
+      'tcpPort': activeTcpPort,
+      'udpPort': activeUdpPort,
+      'hopCount': 0,
+      'maxHops': maxGroupCallHops,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    };
+
+    for (final member in members) {
+      final route = _router.getRoute(member);
+      if (route != null && route.hopCount > maxGroupCallHops) continue;
+      final target = _resolvePeerDirectTarget(member);
+      final ip = target?.ip ?? _resolveLockedWifiIp(member);
+      if (ip != null && _isValidIpv4(ip)) {
+        unawaited(
+          _sendUdpSignal(
+            ip,
+            signalPayload,
+            port: target?.udpPort ?? meshUdpPort,
+          ),
+        );
+      }
+    }
+    _appendEvent(
+      'Started group voice call "${group.groupName}" (${endpoints.length} Wi-Fi targets, max $maxGroupCallHops hops)',
+    );
   }
 
   Future<void> sendGroupTextMessage(
@@ -10170,6 +10535,37 @@ class WifiMeshEngine extends ChangeNotifier {
     if (call.callId.isNotEmpty) {
       _incomingCallReplyRoutes.remove(call.callId);
     }
+    if (self != null && call.isGroupCall && call.groupId.isNotEmpty) {
+      final group = await db.getGroup(self.username, call.groupId);
+      if (group != null) {
+        final endPayload = <String, dynamic>{
+          'type': 'GROUP_CALL_END',
+          'callId': call.callId,
+          'groupId': call.groupId,
+          'senderId': self.username,
+          'hopCount': 0,
+          'maxHops': maxGroupCallHops,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        };
+        for (final member in MeshGroup.sanitizeMembers(group.members)) {
+          if (member == self.username.toLowerCase()) continue;
+          final target = _resolvePeerDirectTarget(member);
+          final ip = target?.ip ?? _resolveLockedWifiIp(member);
+          if (ip != null && _isValidIpv4(ip)) {
+            unawaited(
+              _sendUdpSignal(
+                ip,
+                endPayload,
+                port: target?.udpPort ?? meshUdpPort,
+              ),
+            );
+          }
+        }
+      }
+      await voiceCallEngine.endCall('Group call ended');
+      notifyListeners();
+      return;
+    }
     if (self != null && call.peerUsername.isNotEmpty) {
       final isDecline = call.phase == VoiceCallPhase.incomingRinging;
       final type = call.isVideoCall
@@ -10570,13 +10966,15 @@ class WifiMeshEngine extends ChangeNotifier {
     final acc = (meta['accuracy'] as num?)?.toDouble() ?? 0.0;
     final speed = (meta['speed'] as num?)?.toDouble() ?? 0.0;
     final isCached = (meta['cached'] as bool?) ?? (meta['isCached'] as bool?) ?? false;
-    // Reject coarse cell/network GPS fixes (> 15m or missing accuracy) and unrealistic speed spikes (> 40 m/s)
-    if (acc.isNaN || acc.isInfinite || acc <= 0.0 || acc > 15.0) return;
+    // Reject coarse cell/network GPS fixes (> 20m or missing accuracy), stale (> 10s), and speed spikes (> 40 m/s)
+    if (acc.isNaN || acc.isInfinite || acc <= 0.0 || acc > 20.0) return;
     if (!isCached && speed.isFinite && speed.abs() > 40.0) return;
     final alt = (meta['altitude'] as num?)?.toDouble() ?? 0.0;
     final sats = (meta['satellites'] as num?)?.toInt() ?? 0;
     final provider = (meta['provider'] as String?) ?? 'gps';
     final ts = (meta['timestampMs'] as num?)?.toInt() ?? packet.timestamp;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isCached && ts > 0 && (nowMs - ts).abs() > 10000) return;
 
     await _recordPeerGpsPin(
       self: self,
@@ -10597,8 +10995,8 @@ class WifiMeshEngine extends ChangeNotifier {
 
     if (!Platform.isAndroid) {
       // Never reset or overwrite the Desktop anchor from cached or weak GPS packets.
-      // Keep the last valid lock permanently until a new high-precision (< 15m) reading arrives.
-      if (!isCached && acc > 0.0 && acc < 15.0) {
+      // Keep the last valid lock permanently until a new fresh high-precision (<= 20m, <= 10s) reading arrives.
+      if (!isCached && acc > 0.0 && acc <= 20.0) {
         final curAnchor = _relayedPhoneGps;
         if (!_desktopAnchorLocked || curAnchor == null) {
           _relayedPhoneGps = GpsFix(
@@ -10609,7 +11007,7 @@ class WifiMeshEngine extends ChangeNotifier {
             speed: speed,
             satellites: sats,
             provider: provider,
-            timestampMs: DateTime.now().millisecondsSinceEpoch,
+            timestampMs: ts,
             isRelayed: true,
             relayedFromPeer: sender,
             isCached: false,
@@ -10625,7 +11023,7 @@ class WifiMeshEngine extends ChangeNotifier {
             lat,
             lng,
           );
-          // Smoothly update anchor ONLY if the phone moves > 5 meters with high precision (< 15m).
+          // Smoothly update anchor ONLY if the phone moves > 5 meters with high precision (<= 20m).
           if (movedMeters > 5.0) {
             final smoothedLat = curAnchor.lat * 0.35 + lat * 0.65;
             final smoothedLng = curAnchor.lng * 0.35 + lng * 0.65;
@@ -10637,7 +11035,7 @@ class WifiMeshEngine extends ChangeNotifier {
               speed: speed,
               satellites: sats,
               provider: provider,
-              timestampMs: DateTime.now().millisecondsSinceEpoch,
+              timestampMs: ts,
               isRelayed: true,
               relayedFromPeer: sender,
               isCached: false,

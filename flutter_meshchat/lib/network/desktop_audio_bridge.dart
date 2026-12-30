@@ -96,7 +96,7 @@ class _WinMmAudio {
   static const int _whdrDone = 0x00000001;
   static const int _whdrPrepared = 0x00000002;
   static const int _frameBytes = 640; // 20ms @ 16kHz 16-bit mono
-  static const int _outBufCount = 4; // max 80ms hardware playback queue
+  static const int _outBufCount = 3; // max 60ms hardware playback queue
   static const int _inBufCount = 8;
 
   ffi.DynamicLibrary? _winmm;
@@ -451,7 +451,8 @@ class DesktopAudioBridge {
             '--format=s16le',
             '--rate=$sampleRate',
             '--channels=1',
-            '--latency-msec=40',
+            '--latency-msec=25',
+            '--process-time-msec=10',
           ],
         ),
         (
@@ -470,7 +471,7 @@ class DesktopAudioBridge {
             '$sampleRate',
             '-c',
             '1',
-            '--buffer-time=60000',
+            '--buffer-time=40000',
             '-',
           ],
         ),
